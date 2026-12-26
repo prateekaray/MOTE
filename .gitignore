@@ -1,0 +1,6 @@
+/target/
+/.mote/
+invariants/.lake/
+invariants/lake-packages/
+*.log
+.DS_Store

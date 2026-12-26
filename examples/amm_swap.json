@@ -1,0 +1,11 @@
+{
+  "object_id": "pool-mote-usdc",
+  "fee": 100,
+  "fee_bps": 30,
+  "lp_shares": 100000,
+  "prior_x": 1000000,
+  "prior_y": 2000000,
+  "next_x": 1100000,
+  "next_y": 1818678,
+  "dx_in": 100000
+}

@@ -1,0 +1,18 @@
+[package]
+name = "mote-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CLI developer tool, local devnet node, and adversarial slashing simulator for Mote"
+
+[[bin]]
+name = "mote"
+path = "src/main.rs"
+
+[dependencies]
+mote-kernel = { path = "../kernel" }
+mote-prover = { path = "../prover" }
+mote-consensus = { path = "../consensus" }
+
+[lints]
+workspace = true

@@ -1,0 +1,11 @@
+{
+  "object_id": "acct-alice",
+  "fee": 100,
+  "fee_burned": 70,
+  "prior_balance_a": 10000,
+  "prior_balance_b": 5000,
+  "prior_total_supply": 15000,
+  "next_balance_a": 7930,
+  "next_balance_b": 7000,
+  "next_total_supply": 14930
+}

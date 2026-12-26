@@ -1,0 +1,9 @@
+[package]
+name = "mote-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Minimal post-quantum verifier kernel for the Mote protocol (BLAKE3, WOTS+/MSS, predicates, Goldilocks STARK/FRI verifier)"
+
+[lints]
+workspace = true

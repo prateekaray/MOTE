@@ -1,0 +1,895 @@
+//! `mote` developer & stateless node CLI (`v0.1.0-alpha`).
+//!
+//! Commands:
+//! - `mote init [--out <dir>]`
+//! - `mote check <file.lean>`
+//! - `mote prove --invariant <token|amm|lp> --witness <json>`
+//! - `mote fold [--blocks <n>] [--txs-per-block <m>]`
+//! - `mote node --verify-from-genesis [--slots <n>]`
+//! - `mote simulate-attack --type <equivocation|censorship>`
+
+mod json;
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::time::Instant;
+
+use json::parse_json;
+use mote_consensus::causal::{CausalFastPath, CausalTransfer};
+use mote_consensus::slashing::{
+    apply_censorship_slash, apply_equivocation_slash, GossipWitness, IncludedTxRecord,
+    OmissionFraudProof, PPM_DENOM,
+};
+use mote_consensus::weights::{compute_fee_split, compute_weight, FolderState, DEFAULT_KAPPA};
+use mote_kernel::hash::{domain_hash, Digest, MerkleTree, Nullifier, OwnershipMode, StateObject};
+use mote_kernel::pq_sig::{PqKeypair, PqSignature, DEFAULT_MSS_HEIGHT};
+use mote_kernel::predicate::{
+    AmmPoolState, InvariantId, LpBondAction, LpBondState, TokenState, TransitionPayload,
+};
+use mote_kernel::verifier::{verify_block_proof, verify_transition, BlockProof, ProofBackend};
+use mote_prover::folder::{fold_block, FolderVote, ValidatorEntry};
+use mote_prover::stark::{prove_transition, HashStarkBackend};
+use mote_prover::witness::LocalStateStore;
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" {
+        print_usage();
+        return ExitCode::SUCCESS;
+    }
+
+    let result = match args[0].as_str() {
+        "init" => cmd_init(&args[1..]),
+        "check" => cmd_check(&args[1..]),
+        "prove" => cmd_prove(&args[1..]),
+        "fold" => cmd_fold(&args[1..]),
+        "node" => cmd_node(&args[1..]),
+        "simulate-attack" => cmd_simulate_attack(&args[1..]),
+        other => Err(format!("unknown command '{other}'\nRun `mote --help` for usage.")),
+    };
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn print_usage() {
+    println!("mote v0.1.0-alpha — Post-quantum, stateless, invariant-first PoF blockchain CLI");
+    println!();
+    println!("USAGE:");
+    println!("  mote init [--out <dir>]");
+    println!("  mote check <file.lean>");
+    println!("  mote prove --invariant <token|amm|lp> --witness <json>");
+    println!("  mote fold [--blocks <n>] [--txs-per-block <m>]");
+    println!("  mote node --verify-from-genesis [--slots <n>]");
+    println!("  mote simulate-attack --type <equivocation|censorship>");
+}
+
+fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag {
+            return args.get(i + 1).map(String::as_str);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a == flag)
+}
+
+fn sign_transition_digest(
+    kp: &mut PqKeypair,
+    inv: InvariantId,
+    obj_id: &Digest,
+    prior_comm: &Digest,
+    next_comm: &Digest,
+    nullifier: &Nullifier,
+    fee: u64,
+) -> Result<PqSignature, String> {
+    let msg = domain_hash(
+        b"MOTE:SIGN_TX:V1",
+        &[
+            &inv.as_u32().to_le_bytes(),
+            obj_id.as_bytes(),
+            prior_comm.as_bytes(),
+            next_comm.as_bytes(),
+            nullifier.digest().as_bytes(),
+            &fee.to_le_bytes(),
+        ],
+    );
+    kp.sign(&msg).map_err(|e| e.to_string())
+}
+
+fn cmd_init(args: &[String]) -> Result<(), String> {
+    let out_dir = PathBuf::from(flag_value(args, "--out").unwrap_or(".mote"));
+    fs::create_dir_all(&out_dir)
+        .map_err(|e| format!("failed creating {}: {e}", out_dir.display()))?;
+
+    let seed = domain_hash(b"MOTE:GENESIS_KEY:V1", &[b"devnet-operator-0"]).0;
+    let kp = PqKeypair::from_seed(seed, DEFAULT_MSS_HEIGHT).map_err(|e| e.to_string())?;
+    let pk = kp.public_key();
+    let pk_hash = pk.key_hash();
+
+    let mut store = LocalStateStore::new_default().map_err(|e| e.to_string())?;
+    let genesis_token = StateObject {
+        id: domain_hash(b"MOTE:OBJ:GENESIS", &[b"treasury"]),
+        owner: pk_hash,
+        invariant_id: InvariantId::TokenConservation.as_u32(),
+        ownership: OwnershipMode::Owned,
+        version: 0,
+        payload: TokenState {
+            balance_a: 1_000_000_000,
+            balance_b: 0,
+            total_supply: 1_000_000_000,
+        }
+        .encode(),
+    };
+    let genesis_amm = StateObject {
+        id: domain_hash(b"MOTE:OBJ:GENESIS", &[b"amm-mote-usdc"]),
+        owner: pk_hash,
+        invariant_id: InvariantId::AmmConstantProduct.as_u32(),
+        ownership: OwnershipMode::Shared,
+        version: 0,
+        payload: AmmPoolState {
+            reserve_x: 10_000_000,
+            reserve_y: 20_000_000,
+            fee_bps: 30,
+            lp_shares: 1_000_000,
+        }
+        .encode(),
+    };
+    store.put_object(0, genesis_token).map_err(|e| e.to_string())?;
+    let genesis_root = store.put_object(1, genesis_amm).map_err(|e| e.to_string())?;
+
+    let manifest = format!(
+        "{{\n  \"version\": \"0.1.0-alpha\",\n  \"merkle_depth\": {},\n  \"genesis_state_root\": \"{}\",\n  \"operator_pk_hash\": \"{}\",\n  \"mss_tree_height\": {},\n  \"mss_root\": \"{}\",\n  \"mss_pub_seed\": \"{}\",\n  \"kappa\": {}\n}}\n",
+        MerkleTree::DEFAULT_DEPTH,
+        genesis_root,
+        pk_hash,
+        pk.tree_height,
+        pk.root,
+        pk.pub_seed,
+        DEFAULT_KAPPA,
+    );
+    let genesis_path = out_dir.join("genesis.json");
+    fs::write(&genesis_path, &manifest)
+        .map_err(|e| format!("failed writing {}: {e}", genesis_path.display()))?;
+
+    println!("Initialized Mote devnet genesis at {}", genesis_path.display());
+    println!("  StateRoot        : {genesis_root}");
+    println!("  Operator PQ Hash : {pk_hash}");
+    println!("  MSS Height / Keys: {} ({} WOTS+ OTS keys)", pk.tree_height, 1u32 << pk.tree_height);
+    println!("  Leverage Cap (κ) : {DEFAULT_KAPPA}");
+    Ok(())
+}
+
+fn cmd_check(args: &[String]) -> Result<(), String> {
+    let path_str = args
+        .first()
+        .ok_or_else(|| "usage: mote check <file.lean>".to_string())?;
+    let path = Path::new(path_str);
+    let source = fs::read_to_string(path)
+        .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
+
+    // Static axiom audit (always runs, even when Lean 4 compiler is not installed).
+    let forbidden = ["sorryAx", "sorry", "admit", "axiom ", "unsafe ", "extern ", "implemented_by"];
+    let mut violations = Vec::new();
+    let mut theorems = Vec::new();
+    let mut in_block_comment = false;
+
+    for (line_idx, raw_line) in source.lines().enumerate() {
+        let mut line = raw_line;
+        if in_block_comment {
+            if let Some(end) = line.find("-/") {
+                in_block_comment = false;
+                line = &line[end + 2..];
+            } else {
+                continue;
+            }
+        }
+        // Strip single-line comments and inline block comments.
+        if let Some(start) = line.find("/-") {
+            if let Some(end) = line[start..].find("-/") {
+                let mut cleaned = String::from(&line[..start]);
+                cleaned.push_str(&line[start + end + 2..]);
+                if let Some(t) = extract_theorem_name(&cleaned) {
+                    theorems.push(t);
+                }
+                for tok in &forbidden {
+                    if contains_word(&cleaned, tok) {
+                        violations.push(format!("line {}: forbidden token '{}'", line_idx + 1, tok.trim()));
+                    }
+                }
+                continue;
+            } else {
+                in_block_comment = true;
+                line = &line[..start];
+            }
+        }
+        let code = line.split("--").next().unwrap_or("");
+        if let Some(t) = extract_theorem_name(code) {
+            theorems.push(t);
+        }
+        for tok in &forbidden {
+            if contains_word(code, tok) {
+                violations.push(format!("line {}: forbidden token '{}'", line_idx + 1, tok.trim()));
+            }
+        }
+    }
+
+    if !violations.is_empty() {
+        return Err(format!(
+            "axiom audit failed for {}:\n  {}",
+            path.display(),
+            violations.join("\n  ")
+        ));
+    }
+
+    println!("Static axiom audit passed: {}", path.display());
+    println!("  Theorems found ({}): {}", theorems.len(), if theorems.is_empty() { "none".to_string() } else { theorems.join(", ") });
+    println!("  Forbidden axioms/sorry: 0");
+
+    // Attempt live Lean 4 kernel check & `#print axioms` verification if `lean` is installed.
+    if Command::new("lean").arg("--version").output().is_ok() {
+        let mut temp_src = source.clone();
+        temp_src.push('\n');
+        for thm in &theorems {
+            temp_src.push_str(&format!("#print axioms Mote.{thm}\n"));
+        }
+        let tmp_path = env::temp_dir().join("mote_axiom_check.lean");
+        fs::write(&tmp_path, temp_src).map_err(|e| format!("failed writing temp lean file: {e}"))?;
+        let output = Command::new("lean")
+            .arg(&tmp_path)
+            .output()
+            .map_err(|e| format!("failed executing lean: {e}"))?;
+        let _ = fs::remove_file(&tmp_path);
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if !output.status.success() {
+            return Err(format!("Lean 4 verification failed:\n{stdout}\n{stderr}"));
+        }
+        if stdout.contains("sorryAx") || stderr.contains("sorryAx") {
+            return Err("Lean 4 `#print axioms` reported sorryAx!".to_string());
+        }
+        println!("  Lean 4 kernel check : PASSED (0 sorryAx in #print axioms)");
+    } else {
+        println!("  Lean 4 kernel check : SKIPPED (`lean` binary not installed in this environment)");
+    }
+    Ok(())
+}
+
+fn contains_word(haystack: &str, needle: &str) -> bool {
+    let trimmed = needle.trim();
+    if needle.ends_with(' ') {
+        return haystack.contains(needle);
+    }
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(trimmed) {
+        let abs = start + pos;
+        let before_ok = abs == 0
+            || !haystack.as_bytes()[abs - 1].is_ascii_alphanumeric()
+                && haystack.as_bytes()[abs - 1] != b'_';
+        let end = abs + trimmed.len();
+        let after_ok = end == haystack.len()
+            || !haystack.as_bytes()[end].is_ascii_alphanumeric()
+                && haystack.as_bytes()[end] != b'_';
+        if before_ok && after_ok {
+            return true;
+        }
+        start = end;
+    }
+    false
+}
+
+fn extract_theorem_name(line: &str) -> Option<String> {
+    let trimmed = line.trim_start();
+    let rest = trimmed.strip_prefix("theorem ")?;
+    let name: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
+        .collect();
+    if name.is_empty() {
+        None
+    } else {
+        Some(name)
+    }
+}
+
+fn cmd_prove(args: &[String]) -> Result<(), String> {
+    let inv_name = flag_value(args, "--invariant")
+        .ok_or_else(|| "usage: mote prove --invariant <token|amm|lp> --witness <json>".to_string())?;
+    let witness_path = flag_value(args, "--witness")
+        .ok_or_else(|| "usage: mote prove --invariant <token|amm|lp> --witness <json>".to_string())?;
+    let raw = fs::read_to_string(witness_path)
+        .map_err(|e| format!("failed reading witness {witness_path}: {e}"))?;
+    let json = parse_json(&raw).map_err(|e| format!("invalid witness JSON: {e}"))?;
+
+    let seed = domain_hash(b"MOTE:PROVE_KEY:V1", &[inv_name.as_bytes()]).0;
+    let mut kp = PqKeypair::from_seed(seed, DEFAULT_MSS_HEIGHT).map_err(|e| e.to_string())?;
+    let pk = kp.public_key();
+    let fee = json.get_u64_or("fee", 100)?;
+    let obj_label = json.get_str_or("object_id", "default-object")?;
+    let obj_id = domain_hash(b"MOTE:OBJ:CLI", &[obj_label.as_bytes()]);
+
+    let (prior_payload, next_payload, payload, ownership) = match inv_name {
+        "token" | "TokenConservation" => {
+            let prior = TokenState {
+                balance_a: json.get_u128("prior_balance_a")?,
+                balance_b: json.get_u128("prior_balance_b")?,
+                total_supply: json.get_u128("prior_total_supply")?,
+            };
+            let next = TokenState {
+                balance_a: json.get_u128("next_balance_a")?,
+                balance_b: json.get_u128("next_balance_b")?,
+                total_supply: json.get_u128("next_total_supply")?,
+            };
+            let fee_burned = json.get_u128_or("fee_burned", 0)?;
+            (
+                prior.encode(),
+                next.encode(),
+                TransitionPayload::Token {
+                    prior,
+                    next,
+                    fee_burned,
+                },
+                OwnershipMode::Owned,
+            )
+        }
+        "amm" | "AmmConstantProduct" => {
+            let fee_bps = u16::try_from(json.get_u64_or("fee_bps", 30)?)
+                .map_err(|_| "fee_bps exceeds u16".to_string())?;
+            let lp_shares = json.get_u128_or("lp_shares", 100_000)?;
+            let prior = AmmPoolState {
+                reserve_x: json.get_u128("prior_x")?,
+                reserve_y: json.get_u128("prior_y")?,
+                fee_bps,
+                lp_shares,
+            };
+            let next = AmmPoolState {
+                reserve_x: json.get_u128("next_x")?,
+                reserve_y: json.get_u128("next_y")?,
+                fee_bps,
+                lp_shares,
+            };
+            let dx_in = json.get_u128_or("dx_in", 0)?;
+            (
+                prior.encode(),
+                next.encode(),
+                TransitionPayload::AmmSwap { prior, next, dx_in },
+                OwnershipMode::Shared,
+            )
+        }
+        "lp" | "LpCooldownBond" => {
+            let prior = LpBondState {
+                active_bond: json.get_u128("prior_active")?,
+                unbonding_amount: json.get_u128("prior_unbonding")?,
+                unlock_epoch: json.get_u64_or("prior_unlock_epoch", 0)?,
+                current_epoch: json.get_u64_or("prior_current_epoch", 1)?,
+                is_slashed: json.get_bool_or("prior_is_slashed", false)?,
+            };
+            let next = LpBondState {
+                active_bond: json.get_u128("next_active")?,
+                unbonding_amount: json.get_u128("next_unbonding")?,
+                unlock_epoch: json.get_u64_or("next_unlock_epoch", 2)?,
+                current_epoch: json.get_u64_or("next_current_epoch", 1)?,
+                is_slashed: json.get_bool_or("next_is_slashed", false)?,
+            };
+            let amount = json.get_u128("amount")?;
+            let action = match json.get_str_or("action", "request_unbond")? {
+                "deposit" => LpBondAction::Deposit(amount),
+                "request_unbond" => LpBondAction::RequestUnbond(amount),
+                "finalize_unbond" => LpBondAction::FinalizeUnbond(amount),
+                "slash" => LpBondAction::Slash(amount),
+                other => return Err(format!("unknown lp bond action '{other}'")),
+            };
+            (
+                prior.encode(),
+                next.encode(),
+                TransitionPayload::LpBond {
+                    prior,
+                    next,
+                    action,
+                },
+                OwnershipMode::Shared,
+            )
+        }
+        other => {
+            return Err(format!(
+                "unknown invariant '{other}'; expected token, amm, or lp"
+            ));
+        }
+    };
+
+    let inv_id = payload.invariant_id();
+    let prior_obj = StateObject {
+        id: obj_id,
+        owner: pk.key_hash(),
+        invariant_id: inv_id.as_u32(),
+        ownership,
+        version: 0,
+        payload: prior_payload,
+    };
+    let next_obj = StateObject {
+        version: 1,
+        payload: next_payload,
+        ..prior_obj.clone()
+    };
+
+    let mut store = LocalStateStore::new_default().map_err(|e| e.to_string())?;
+    let state_root = store.put_object(0, prior_obj.clone()).map_err(|e| e.to_string())?;
+    let witness = store.build_witness(0).map_err(|e| e.to_string())?;
+    let nullifier = Nullifier::derive(&pk.key_hash(), &obj_id, 0);
+    let sig = sign_transition_digest(
+        &mut kp,
+        inv_id,
+        &obj_id,
+        &prior_obj.commitment(),
+        &next_obj.commitment(),
+        &nullifier,
+        fee,
+    )?;
+
+    let prove_start = Instant::now();
+    let tx = prove_transition(
+        &witness,
+        next_obj.commitment(),
+        payload,
+        ownership,
+        fee,
+        &pk,
+        &sig,
+    )
+    .map_err(|e| e.to_string())?;
+    let prove_ms = prove_start.elapsed().as_secs_f64() * 1000.0;
+
+    let backend = HashStarkBackend;
+    let verify_start = Instant::now();
+    verify_transition(&tx, &state_root, &backend).map_err(|e| e.to_string())?;
+    let verify_ms = verify_start.elapsed().as_secs_f64() * 1000.0;
+
+    println!("Transition Proof Verified [{}]", backend.name());
+    println!("  Invariant        : {} (id={})", inv_id.name(), inv_id.as_u32());
+    println!("  Prior StateRoot  : {state_root}");
+    println!("  Prior Commitment : {}", tx.prior_commitment);
+    println!("  Next Commitment  : {}", tx.next_commitment);
+    println!("  Nullifier        : {}", tx.nullifier.digest());
+    println!("  Sig Commitment   : {} (raw {} B WOTS+/MSS sig kept OFF-CHAIN)", tx.sig_commitment, sig.serialized_size());
+    println!("  STARK Proof Size : {} bytes ({:.2} KB full, {} B folded envelope)", tx.stark_proof.serialized_size(), tx.stark_proof.serialized_size() as f64 / 1024.0, tx.stark_proof.folded_envelope_size());
+    println!("  Prove / Verify   : {prove_ms:.2} ms / {verify_ms:.2} ms");
+    Ok(())
+}
+
+fn run_devnet_folding(blocks: usize, txs_per_block: usize) -> Result<(BlockProof, Digest, u64, f64, usize), String> {
+    let backend = HashStarkBackend;
+    let mut store = LocalStateStore::new_default().map_err(|e| e.to_string())?;
+
+    // Initialize 4 Folder validators with WOTS+/MSS keys (height 5 -> 32 OTS keys each).
+    let mut folder_kps: Vec<PqKeypair> = Vec::new();
+    let mut validators: Vec<ValidatorEntry> = Vec::new();
+    for i in 0..4u8 {
+        let mut seed = [0u8; 32];
+        seed[0] = 0xA0 + i;
+        let kp = PqKeypair::from_seed(seed, 5).map_err(|e| e.to_string())?;
+        let id = domain_hash(b"MOTE:FOLDER", &[&[i]]);
+        let w = compute_weight(5_000_000, 100_000, DEFAULT_KAPPA);
+        validators.push(ValidatorEntry {
+            id,
+            public_key: kp.public_key(),
+            weight: w,
+        });
+        folder_kps.push(kp);
+    }
+
+    // Create one AMM pool object per tx slot per block? Better: reuse distinct pool objects
+    // so every transition updates cleanly inside the accumulator.
+    let mut pools: Vec<(u64, StateObject, AmmPoolState, PqKeypair)> = Vec::new();
+    for i in 0..txs_per_block {
+        let mut seed = [0u8; 32];
+        seed[0] = 0x30;
+        seed[1] = i as u8;
+        let kp = PqKeypair::from_seed(seed, 5).map_err(|e| e.to_string())?;
+        let state = AmmPoolState {
+            reserve_x: 1_000_000 + (i as u128) * 10_000,
+            reserve_y: 2_000_000,
+            fee_bps: 30,
+            lp_shares: 100_000,
+        };
+        let obj = StateObject {
+            id: domain_hash(b"MOTE:POOL", &[&(i as u64).to_le_bytes()]),
+            owner: kp.key_hash(),
+            invariant_id: InvariantId::AmmConstantProduct.as_u32(),
+            ownership: OwnershipMode::Shared,
+            version: 0,
+            payload: state.encode(),
+        };
+        store.put_object(i as u64, obj.clone()).map_err(|e| e.to_string())?;
+        pools.push((i as u64, obj, state, kp));
+    }
+    let genesis_root = store.state_root();
+    let mut client_store = store.clone();
+    let mut chain: Vec<BlockProof> = Vec::with_capacity(blocks);
+    let mut raw_tx_bytes: usize = 0;
+
+    for _b in 0..blocks {
+        let mut batch = Vec::with_capacity(txs_per_block);
+
+        for (leaf_idx, obj, cur_state, kp) in &mut pools {
+            let dx_in = 10_000u128;
+            // Conservative integer constant-product swap output respecting 30 bps fee.
+            let num = cur_state.reserve_x * cur_state.reserve_y * 10_000;
+            let den = cur_state.reserve_x * 10_000 + dx_in * (10_000 - u128::from(cur_state.fee_bps));
+            let next_y = num.div_ceil(den);
+            let next_state = AmmPoolState {
+                reserve_x: cur_state.reserve_x + dx_in,
+                reserve_y: next_y,
+                fee_bps: cur_state.fee_bps,
+                lp_shares: cur_state.lp_shares,
+            };
+            let next_obj = StateObject {
+                version: obj.version + 1,
+                payload: next_state.encode(),
+                ..obj.clone()
+            };
+            let witness = client_store.build_witness(*leaf_idx).map_err(|e| e.to_string())?;
+            let nullifier = Nullifier::derive(&kp.key_hash(), &obj.id, obj.version);
+            let sig = sign_transition_digest(
+                kp,
+                InvariantId::AmmConstantProduct,
+                &obj.id,
+                &obj.commitment(),
+                &next_obj.commitment(),
+                &nullifier,
+                100,
+            )?;
+            let tx = prove_transition(
+                &witness,
+                next_obj.commitment(),
+                TransitionPayload::AmmSwap {
+                    prior: *cur_state,
+                    next: next_state,
+                    dx_in,
+                },
+                OwnershipMode::Shared,
+                100,
+                &kp.public_key(),
+                &sig,
+            )
+            .map_err(|e| e.to_string())?;
+            raw_tx_bytes += tx.stark_proof.serialized_size() + sig.serialized_size();
+            client_store
+                .put_object(*leaf_idx, next_obj.clone())
+                .map_err(|e| e.to_string())?;
+            *obj = next_obj;
+            *cur_state = next_state;
+            batch.push(tx);
+        }
+
+        let prev_ref = chain.last();
+        let val_ids: Vec<Digest> = validators.iter().map(|v| v.id).collect();
+        let block = fold_block(
+            genesis_root,
+            prev_ref,
+            &mut store,
+            &batch,
+            &validators,
+            &backend,
+            |height, block_hash, state_root| {
+                let mut votes = Vec::with_capacity(folder_kps.len());
+                for (i, kp) in folder_kps.iter_mut().enumerate() {
+                    let msg = FolderVote::sign_message(height, &block_hash, &state_root);
+                    if let Ok(sig) = kp.sign(&msg) {
+                        votes.push(FolderVote {
+                            folder_id: val_ids[i],
+                            block_height: height,
+                            block_hash,
+                            state_root,
+                            signature: sig,
+                        });
+                    }
+                }
+                votes
+            },
+        )
+        .map_err(|e| e.to_string())?;
+        chain.push(block);
+    }
+
+    // Measure full genesis-to-tip verification latency.
+    let verify_start = Instant::now();
+    let mut prev_link: Option<(u64, Digest, Digest)> = None;
+    for blk in &chain {
+        let p_ref = prev_link
+            .as_ref()
+            .map(|(h, r, ph)| (*h, r, ph));
+        verify_block_proof(blk, &genesis_root, p_ref, &backend).map_err(|e| e.to_string())?;
+        prev_link = Some((blk.height, blk.state_root, blk.proof_hash()));
+    }
+    let sync_ms = verify_start.elapsed().as_secs_f64() * 1000.0;
+
+    let tip = chain
+        .pop()
+        .ok_or_else(|| "no blocks were produced".to_string())?;
+    let total_txs = tip.total_txs;
+    Ok((tip, genesis_root, total_txs, sync_ms, raw_tx_bytes))
+}
+
+fn cmd_fold(args: &[String]) -> Result<(), String> {
+    let blocks = flag_value(args, "--blocks")
+        .unwrap_or("4")
+        .parse::<usize>()
+        .map_err(|_| "invalid --blocks integer".to_string())?;
+    let txs_per_block = flag_value(args, "--txs-per-block")
+        .unwrap_or("3")
+        .parse::<usize>()
+        .map_err(|_| "invalid --txs-per-block integer".to_string())?;
+    if blocks == 0 || blocks > 24 {
+        return Err("--blocks must be between 1 and 24 for devnet MSS key budget".to_string());
+    }
+
+    let (tip, genesis_root, total_txs, sync_ms, raw_bytes) =
+        run_devnet_folding(blocks, txs_per_block)?;
+    let tip_kb = tip.tip_size_bytes() as f64 / 1024.0;
+    let raw_kb = raw_bytes as f64 / 1024.0;
+    let fee_split = compute_fee_split(u128::from(total_txs) * 100);
+
+    println!("Folded {blocks} blocks ({total_txs} shared AMM transitions) into constant-size BlockProof");
+    println!("  Genesis StateRoot  : {genesis_root}");
+    println!("  Tip StateRoot      : {}", tip.state_root);
+    println!("  Tip Block Height   : {}", tip.height);
+    println!("  Raw Tx + PQ Sigs   : {raw_kb:.2} KB");
+    println!("  Folded Tip Proof   : {tip_kb:.2} KB (compression ratio {:.1}x)", raw_kb / tip_kb.max(0.01));
+    println!("  Genesis-to-Tip Sync: {sync_ms:.2} ms");
+    println!(
+        "  Base Fee Split     : {} burned (F_i) | {} LP tip | {} Folder tip",
+        fee_split.burned, fee_split.lp_tip, fee_split.folder_tip
+    );
+    Ok(())
+}
+
+fn cmd_node(args: &[String]) -> Result<(), String> {
+    if !has_flag(args, "--verify-from-genesis") {
+        return Err("usage: mote node --verify-from-genesis [--slots <n>]".to_string());
+    }
+    let slots = flag_value(args, "--slots")
+        .unwrap_or("6")
+        .parse::<usize>()
+        .map_err(|_| "invalid --slots integer".to_string())?;
+    if slots == 0 || slots > 24 {
+        return Err("--slots must be between 1 and 24".to_string());
+    }
+
+    // Run causal fast-path owned transfers in parallel with shared Folder blocks.
+    let mut causal = CausalFastPath::new();
+    let mut user_kp = PqKeypair::from_seed([0x21u8; 32], 5).map_err(|e| e.to_string())?;
+    let user_pk = user_kp.public_key();
+    let mut tok_state = TokenState {
+        balance_a: 1_000_000,
+        balance_b: 0,
+        total_supply: 1_000_000,
+    };
+    let mut tok_obj = StateObject {
+        id: domain_hash(b"MOTE:CAUSAL:USER", &[b"alice"]),
+        owner: user_pk.key_hash(),
+        invariant_id: InvariantId::TokenConservation.as_u32(),
+        ownership: OwnershipMode::Owned,
+        version: 0,
+        payload: tok_state.encode(),
+    };
+    causal.register_object(&tok_obj).map_err(|e| e.to_string())?;
+    for _ in 0..slots {
+        let next_state = TokenState {
+            balance_a: tok_state.balance_a - 1_000,
+            balance_b: tok_state.balance_b + 1_000,
+            total_supply: tok_state.total_supply,
+        };
+        let next_obj = StateObject {
+            version: tok_obj.version + 1,
+            payload: next_state.encode(),
+            ..tok_obj.clone()
+        };
+        let nullifier = Nullifier::derive(&user_pk.key_hash(), &tok_obj.id, tok_obj.version);
+        let sig = user_kp
+            .sign(&CausalTransfer::sign_message(&tok_obj, &next_obj, &nullifier))
+            .map_err(|e| e.to_string())?;
+        let tx = CausalTransfer {
+            prior_object: tok_obj,
+            next_object: next_obj.clone(),
+            payload: TransitionPayload::Token {
+                prior: tok_state,
+                next: next_state,
+                fee_burned: 0,
+            },
+            nullifier,
+            owner_pk: user_pk,
+            owner_sig: sig,
+            counterparty: None,
+        };
+        causal.process_transfer(&tx).map_err(|e| e.to_string())?;
+        tok_obj = next_obj;
+        tok_state = next_state;
+    }
+
+    let (tip, genesis_root, total_txs, sync_ms, _raw_bytes) = run_devnet_folding(slots, 2)?;
+    let tip_kb = tip.tip_size_bytes() as f64 / 1024.0;
+    let full_kb = tip.full_proof_size_bytes() as f64 / 1024.0;
+
+    println!("Mote Stateless Node — Verified Genesis-to-Tip");
+    println!("  Slots Finalized    : {slots} (height 0..={})", tip.height);
+    println!("  Genesis StateRoot  : {genesis_root}");
+    println!("  Verified StateRoot : {}", tip.state_root);
+    println!("  Shared Batch Txs   : {total_txs} (folded into BlockProof)");
+    println!("  Causal Owned Txs   : {} (1-round fast-path, 0 Folder overhead)", causal.settled_count());
+    println!("  Quorum Weight      : {}/{}", tip.quorum_cert.signed_weight, tip.quorum_cert.total_weight);
+    println!("  BlockProof Size    : {tip_kb:.2} KB tip envelope ({full_kb:.2} KB incl. FRI queries, << 100 KB budget)");
+    println!("  Genesis Sync Time  : {sync_ms:.2} ms");
+    Ok(())
+}
+
+fn cmd_simulate_attack(args: &[String]) -> Result<(), String> {
+    let attack_type = flag_value(args, "--type")
+        .ok_or_else(|| "usage: mote simulate-attack --type <equivocation|censorship>".to_string())?;
+
+    match attack_type {
+        "equivocation" => simulate_equivocation(),
+        "censorship" => simulate_censorship(),
+        other => Err(format!(
+            "unknown attack type '{other}'; expected 'equivocation' or 'censorship'"
+        )),
+    }
+}
+
+fn simulate_equivocation() -> Result<(), String> {
+    let total_b = 100_000_000u128;
+    let attacker_b = 34_000_000u128;
+    let attacker_f = 500_000u128;
+    let total_w = 100_000_000u128;
+    let attacker_w = compute_weight(attacker_b, attacker_f, DEFAULT_KAPPA);
+
+    let mut attacker = FolderState::new(
+        domain_hash(b"MOTE:ATTACKER", &[b"equivocator-34pct"]),
+        attacker_b,
+        attacker_f,
+    );
+    let report = apply_equivocation_slash(&mut attacker, attacker_w, total_w)
+        .map_err(|e| e.to_string())?;
+
+    println!("=== Adversarial Simulation: 34% Equivocation (Double-Finality) ===");
+    println!("Initial Attacker State : B_i = {attacker_b} (34% of {total_b}), F_i = {attacker_f}");
+    println!("Slash Formula          : min(1.0, 3.0 * p) * B_i, F_i = 0");
+    println!();
+    println!("Mote Proof-of-Folding (PoF):");
+    println!(
+        "  Correlated Slash %   : {:.1}% ({}/{} ppm)",
+        report.slash_ppm as f64 / 10_000.0,
+        report.slash_ppm,
+        PPM_DENOM
+    );
+    println!("  LP Bond Slashed (B_i): {} (remaining: {})", report.bond_slashed, report.remaining_bond_b);
+    println!("  Fee Capital (F_i)    : {} burned (remaining: {})", report.fee_credit_burned, report.remaining_fee_f);
+    println!("  Settlement Speed     : Immediate automated proof-based slash");
+    println!();
+    println!("Ethereum PoS Comparison:");
+    println!("  Slash Magnitude      : Up to 100% correlated slash over 36-day exit queue");
+    println!("  Burned Work Capital  : None (no F_i fee-history forfeiture)");
+    println!("  Capital Efficiency   : Staked ETH is dead capital vs. Mote productive DeFi LP");
+    Ok(())
+}
+
+fn simulate_censorship() -> Result<(), String> {
+    let mut attacker = FolderState::new(
+        domain_hash(b"MOTE:ATTACKER", &[b"censor-51pct"]),
+        51_000_000,
+        750_000,
+    );
+    let mut witness_kp = PqKeypair::from_seed([0xE1u8; 32], 5).map_err(|e| e.to_string())?;
+
+    // Also run owned-object causal P2P transfers during the 51% censorship attack!
+    let mut causal = CausalFastPath::new();
+    let mut user_kp = PqKeypair::from_seed([0xF1u8; 32], 5).map_err(|e| e.to_string())?;
+    let user_pk = user_kp.public_key();
+    let mut state = TokenState {
+        balance_a: 1_000_000,
+        balance_b: 0,
+        total_supply: 1_000_000,
+    };
+    let mut obj = StateObject {
+        id: domain_hash(b"MOTE:USER", &[b"p2p-during-censorship"]),
+        owner: user_pk.key_hash(),
+        invariant_id: InvariantId::TokenConservation.as_u32(),
+        ownership: OwnershipMode::Owned,
+        version: 0,
+        payload: state.encode(),
+    };
+    causal.register_object(&obj).map_err(|e| e.to_string())?;
+
+    println!("=== Adversarial Simulation: 51% Censorship (Omission Fraud Proofs) ===");
+    println!("Initial Cartel State   : B_i = {}, F_i = {}", attacker.lp_bond_b, attacker.burned_fee_f);
+    println!("Epochs | Bond Slashed | Remaining B_i | Remaining F_i | Causal P2P Live");
+    println!("-------+--------------+---------------+---------------+----------------");
+
+    let epochs = 10u64;
+    let mut p2p_ok = 0u64;
+    for epoch in 1..=epochs {
+        let base_slot = epoch * 10;
+        let intent_id = domain_hash(b"MOTE:INTENT", &[&epoch.to_le_bytes()]);
+        let intent_fee = 250u128;
+        let wit_sig = witness_kp
+            .sign(&GossipWitness::sign_message(&intent_id, intent_fee, base_slot))
+            .map_err(|e| e.to_string())?;
+        let fraud_proof = OmissionFraudProof {
+            intent_id,
+            intent_fee,
+            omitted_slots: vec![base_slot, base_slot + 1, base_slot + 2, base_slot + 3],
+            median_slot_fees: vec![100, 100, 100, 100],
+            lower_fee_included: vec![IncludedTxRecord {
+                slot: base_slot + 2,
+                fee_paid: 95,
+                tx_hash: domain_hash(b"MOTE:LOWTX", &[&epoch.to_le_bytes()]),
+            }],
+            gossip_witnesses: vec![GossipWitness {
+                witness_pk: witness_kp.public_key(),
+                observed_slot: base_slot,
+                signature: wit_sig,
+            }],
+        };
+        let rep = apply_censorship_slash(&mut attacker, &fraud_proof).map_err(|e| e.to_string())?;
+
+        // Settle owned-object P2P transfer completely bypassing the censoring cartel.
+        let next_state = TokenState {
+            balance_a: state.balance_a - 500,
+            balance_b: state.balance_b + 500,
+            total_supply: state.total_supply,
+        };
+        let next_obj = StateObject {
+            version: obj.version + 1,
+            payload: next_state.encode(),
+            ..obj.clone()
+        };
+        let nullifier = Nullifier::derive(&user_pk.key_hash(), &obj.id, obj.version);
+        let sig = user_kp
+            .sign(&CausalTransfer::sign_message(&obj, &next_obj, &nullifier))
+            .map_err(|e| e.to_string())?;
+        causal
+            .process_transfer(&CausalTransfer {
+                prior_object: obj,
+                next_object: next_obj.clone(),
+                payload: TransitionPayload::Token {
+                    prior: state,
+                    next: next_state,
+                    fee_burned: 0,
+                },
+                nullifier,
+                owner_pk: user_pk,
+                owner_sig: sig,
+                counterparty: None,
+            })
+            .map_err(|e| e.to_string())?;
+        obj = next_obj;
+        state = next_state;
+        p2p_ok += 1;
+
+        println!(
+            "  {:>2}   | {:>12} | {:>13} | {:>13} | {}/{} (100%)",
+            epoch, rep.bond_slashed, rep.remaining_bond_b, rep.remaining_fee_f, p2p_ok, epoch
+        );
+    }
+
+    let pct_b_lost = (51_000_000u128 - attacker.lp_bond_b) as f64 / 510_000.0;
+    let pct_f_lost = (750_000u128 - attacker.burned_fee_f) as f64 / 7_500.0;
+    println!();
+    println!("Summary After {epochs} Censorship Epochs:");
+    println!("  Mote PoF             : -{pct_b_lost:.1}% B_i slashed, -{pct_f_lost:.2}% F_i burned automatically (no UASF needed!)");
+    println!("  Owned P2P Transfers  : {p2p_ok}/{epochs} settled (100.0% censorship-resistant via causal fast-path)");
+    println!("  Ethereum PoS         : 0% automated slash (requires social-layer UASF recovery; all tx types impacted)");
+    Ok(())
+}

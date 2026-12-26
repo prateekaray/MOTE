@@ -1,0 +1,13 @@
+[package]
+name = "mote-consensus"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Proof-of-Folding (PoF) consensus engine: causal fast-path, Sybil-neutral weights, slashing, and 1-round PQ finality"
+
+[dependencies]
+mote-kernel = { path = "../kernel" }
+mote-prover = { path = "../prover" }
+
+[lints]
+workspace = true
