@@ -1,132 +1,121 @@
 # Mote
 
-**Invariants are Law.**
+**Invariants are Law.** · **`v0.2.0-testnet` (`mote-testnet-0`)**
 
-Mote is a post-quantum, stateless blockchain protocol that deletes the on-chain virtual machine. Instead of deploying imperative bytecode that thousands of validators blindly re-execute, Mote contracts are pure **Lean 4 mathematical invariants**. Users and AI agents generate execution logic locally off-chain and submit tiny, hash-based STARK proofs showing their state transition obeys every touched invariant.
+Mote is a post-quantum, stateless blockchain protocol that deletes the on-chain virtual machine. Instead of deploying imperative bytecode that thousands of validators blindly re-execute, Mote contracts are pure **Lean 4 mathematical invariants**. Users and AI agents execute logic locally off-chain and submit tiny, hash-based STARK proofs showing their state transition obeys every touched invariant.
+
+> **Release Status:** `v0.2.0-testnet` (**Testnet-0**). Real multi-node P2P networking, persistent stateless storage, HTTP/WebSocket RPC + faucet, live adversarial slashing, and a 5-node Docker devnet. Experimental research software — do not use with real funds.
 
 ## Why Mote?
 
-Legacy blockchains are trapped in a 2015 abstraction: write imperative code, pray it has no reentrancy or rounding bugs, pay for audits, lock tens of billions of dollars in idle staking collateral, and force validators to re-run every transaction forever.
+- **Zero-Exploit Contracts (No Bytecode):** On-chain contracts are concise declarative Lean 4 invariants compiled into deterministic algebraic verifier predicates (`TokenConservation`, `AmmConstantProduct`, `LpCooldownBond`). Zero `sorryAx` axioms.
+- **Liquid, Ephemeral Logic:** Users and AI agents compute bespoke swaps, routing paths, and financial transitions off-chain and settle by attaching a hash-based STARK proof.
+- **Stateless ~100 KB Full Nodes:** Global state is a single 32-byte BLAKE3 Merkle accumulator root (`StateRoot`). Blocks fold transitions into a constant-size `BlockProof` (~1.07 KB tip envelope / ~21 KB incl. all 16 FRI query openings).
+- **100% Post-Quantum from Block 0:** Zero elliptic curves in consensus. Pure-Rust BLAKE3, WOTS+/MSS hash-based signatures, and Goldilocks DEEP-ALI STARK/FRI proofs.
+- **Proof-of-Folding (PoF) Consensus:**
+  - Owned/bilateral objects bypass global consensus via 1-round causal broadcast with cryptographic nullifiers.
+  - Shared objects are ordered by Folders weighted by `W_i = min(B_i, κ · F_i)` (`κ = 70`), with **0% dead capital** and **0% net inflation** (`70%` burned to `F_i`, `20%` LP security tip, `10%` Folder tip).
+  - Automated slashing covers **equivocation** (`min(1, 3p) · B_i`, `F_i = 0`), **censorship omission fraud proofs** (`5% B_i`, `F_i / 2`), and **liveness faults** (`4x` `F_i` decay, `0.1% B_i`/epoch leak).
 
-Mote flips the stack from first principles:
+## Join Testnet-0 (2 Minutes)
 
-- **Zero-Exploit Contracts (No Bytecode):** On-chain contracts are 10–30 line declarative invariants compiled directly into algebraic verifier predicates. There is no imperative VM in consensus to hijack and no translation gap between formal proofs and deployed code.
-- **Liquid, Ephemeral Logic:** Users and AI agents vibecode bespoke multi-party trades, routing paths, and financial instruments locally on the fly—settling atomically without ever deploying or auditing an on-chain contract.
-- **100 KB Smartwatch Full Nodes:** Global state is a single 32-byte post-quantum hash root. Every block recursively folds the prior block proof and new transitions into one constant-size (~50–100 KB) hash-based STARK. Any phone or browser tab syncs from genesis with full-node security in milliseconds.
-- **100% Post-Quantum from Block 0:** Zero elliptic curves (no ECDSA, BLS, or KZG). Users verify hash-based post-quantum signatures *inside* their client-side STARK, keeping raw kilobyte signatures off-chain.
-
-## What a Mote "Smart Contract" Looks Like
-
-Instead of 2,000 lines of Solidity, an AMM on Mote is a pure conservation and curve invariant checked by Lean 4:
-
-```lean
--- invariants/Mote/AmmConstantProduct.lean
-structure AmmPool where
-  reserveX : Nat
-  reserveY : Nat
-  feeBps   : Nat
-  lpShares : Nat
-
-def validAmmSwap (prior next : AmmPool) : Prop :=
-  prior.wellFormed ∧ next.wellFormed ∧
-  next.feeBps = prior.feeBps ∧
-  next.lpShares = prior.lpShares ∧
-  prior.k ≤ next.k
+### Option A: 1-Command Onboarding Script (Native Rust, Zero External Crates)
+```bash
+./scripts/join-testnet.sh --light \
+  --bootnodes /ip4/127.0.0.1/udp/9000/quic-v1 \
+  --rpc-port 8549
 ```
 
-Any client—human wallet, solver, or AI agent—can compute *any* trade or multi-hop route locally and settle it on-chain by attaching a STARK proving `validAmmSwap` holds.
+### Option B: Native `cargo` CLI
+```bash
+# Start a Folder node with persistent storage + CORS-enabled RPC/WS
+cargo run --release --bin mote -- node \
+  --genesis testnet/genesis.json \
+  --listen /ip4/0.0.0.0/udp/9000/quic-v1 \
+  --rpc-port 8545 \
+  --data-dir .mote/folder-1
 
-## Consensus: Proof-of-Folding (PoF)
+# Join mid-chain as a stateless light node (syncs via /mote/sync/v1)
+cargo run --release --bin mote -- node \
+  --light \
+  --bootnodes /ip4/127.0.0.1/udp/9000/quic-v1 \
+  --rpc-port 8546 \
+  --data-dir .mote/light
 
-Because validity is enforced cryptographically by client-side STARKs, consensus only handles **ordering, liveness, and finality**—with **0% dead capital locked** and **0% net token inflation**.
+# Request testnet tMOTE + mock tMOTE/tUSDC LP bond tokens (rate-limited)
+cargo run --release --bin mote -- faucet \
+  --rpc http://127.0.0.1:8545 \
+  --to 0xYourPqPubKeyHash
 
-1. **Bifurcated Fast-Path (~50 ms):** Owned and bilateral objects (~90% of network activity) bypass global consensus entirely and settle peer-to-peer via asynchronous causal broadcast.
-2. **Productive Security Weight:** For contended shared invariants, every Folder node's consensus weight is Sybil-neutral and requires *both* active slashable DeFi liquidity ($B_i$) and rolling 90-day fee-verified folding work ($F_i$):
+# Opt mock liquidity into a 1-epoch cooldown LP bond
+cargo run --release --bin mote -- bond \
+  --amount 5000 \
+  --pool tMOTE-tUSDC \
+  --rpc http://127.0.0.1:8545
 
-   $$W_i = \min\big(B_i,\; \kappa \cdot F_i\big)$$
+# Inspect live status & latest proof summary
+curl -s http://127.0.0.1:8545/status
+curl -s http://127.0.0.1:8545/proof/1
+```
 
-   Active LPs opt into a 1-epoch (~10 min) withdrawal cooldown invariant to back Folders while continuing to earn organic market yield—eliminating idle staking lockups.
-3. **Post-Quantum 1-Round Finality (~120 ms):** Hash-based validator votes are recursively folded into a single compact STARK quorum certificate, scaling logarithmically ($O(\log N)$) to 50,000+ consumer nodes.
-4. **Automated Slashing (Including 51% Censorship):**
-   - **Equivocation:** Correlated slash $\min(1, 3p) \cdot B_i$ and $F_i \leftarrow 0$ (100% burn at $p \ge 33.4\%$).
-   - **Censorship:** Succinct **Omission Fraud Proofs** slash 5% of $B_i$ and halve $F_i$ if a Folder excludes valid high-fee gossip intents (`>= 2x` median slot fee for `> 3` consecutive slots).
-   - **Liveness Fault:** Offline Folders decay $F_i$ at `4x` normal rate and leak `0.1%` of $B_i$ per missed epoch.
+## 5-Node Local Adversarial Devnet
 
-## Comparison
+```bash
+# 1. Start the 3 honest Folders + stateless light node
+docker compose -f docker-compose.testnet.yml up --build
 
-| Dimension | Legacy PoS (Ethereum / Solana) | **Mote (PoF)** |
+# 2. Trigger live P2P equivocation double-signing & correlated slashing
+docker compose -f docker-compose.testnet.yml --profile chaos up --build
+
+# 3. Trigger live P2P Omission Fraud Proof censorship slashing (5% B_i, F_i / 2)
+docker compose -f docker-compose.testnet.yml --profile censorship up --build
+```
+
+Monitor real-time slots, verified proofs, finality latency, and slashing events over WebSocket at `ws://127.0.0.1:8545/ws`. See [`docs/TESTNET.md`](docs/TESTNET.md) for the full operator guide.
+
+## Testnet-0 vs. Mainnet Readiness
+
+| Component | Testnet-0 (`v0.2.0-testnet`) Status | Remaining for Mainnet |
 | :--- | :--- | :--- |
-| **Core Model** | Imperative bytecode ("Code is Law") | Declarative Lean 4 specs ("Invariants are Law") |
-| **Full-Node State** | Hundreds of GBs to TBs | 32-byte root + ~100 KB recursive STARK |
-| **Dead Capital Locked** | 25%–65% of token supply | **0%** (backed by active DeFi liquidity) |
-| **Post-Quantum Safety** | Elliptic curves / BLS (vulnerable) | 100% hash-based STARKs & folded PQ votes |
-| **51% Censorship Defense** | Social fork required | Instant sunk fee-burn + omission slashing + uncensorable P2P path |
-
-## Quickstart (`v0.1.0-alpha` Devnet)
-
-All Rust crates build and test completely offline with **zero external dependencies** and **zero `unsafe` code**:
-
-```bash
-# Run all unit tests and strict Clippy checks
-cargo test --workspace
-cargo clippy --workspace --all-targets -- -D warnings
-
-# Install the Mote CLI
-cargo install --path ./cli
-
-# Initialize a local devnet genesis StateRoot and PQ keypair
-mote init
-
-# Verify a contract invariant (invokes `lean` if installed + built-in static axiom audit)
-mote check invariants/Mote/AmmConstantProduct.lean
-
-# Generate and verify a local client-side STARK proof
-mote prove --invariant amm --witness examples/amm_swap.json
-mote prove --invariant token --witness examples/token_transfer.json
-
-# Fold multiple blocks of shared AMM transitions into a constant-size BlockProof
-mote fold --blocks 4 --txs-per-block 3
-
-# Run a simulated stateless devnet and verify genesis-to-tip
-mote node --verify-from-genesis --slots 6
-
-# Simulate 34% equivocation or 51% censorship vs. Ethereum PoS
-mote simulate-attack --type equivocation
-mote simulate-attack --type censorship
-```
-
-## Lean 4 Invariants
-
-The `invariants/` package uses pure Lean 4 core (no Mathlib dependency, zero `sorry` axioms):
-
-```bash
-cd invariants && lake build
-```
+| **Lean 4 Invariants** | Pure Lean 4 core specs & proofs (zero `sorryAx`), static audit in `mote check` | Automated CI Lean kernel build + full standard library (lending, auctions, DAO) |
+| **Verifier Kernel** | Minimal zero-`unsafe` pure-Rust kernel (BLAKE3, WOTS+/MSS, U256 predicates, Goldilocks STARK/FRI verifier) | Formal equivalence verification of Rust kernel against Lean 4 specs |
+| **STARK Prover & Folding** | Self-contained Goldilocks DEEP-ALI STARK/FRI behind `ProofBackend` trait | Full Plonky3 / Binius recursive IVC with in-circuit PQ hash verification & mobile NPU tuning |
+| **P2P Networking** | Live multi-node OS socket mesh, BLAKE3 MAC session framing, `/mote/intents/v1`, `/mote/blocks/v1`, `/mote/votes/v1`, `/mote/sync/v1`, multiaddr parser, UDP discovery beacon | Swap in `libp2p` QUIC + Noise + Yamux + GossipSub + Kademlia/mDNS crate stack |
+| **Embedded Persistence** | Crash-safe append-only BLAKE3 WAL + atomic `state.db` snapshots (`StorageBackend` trait) | Optional `redb` backend swap, external snapshot pinning & pruning benchmarks |
+| **RPC, WebSocket & Faucet** | Pure-Rust HTTP/1.1 + CORS + RFC 6455 WebSocket + rate-limited `/faucet` & `/bond` | Optional `axum` backend swap, TLS termination, explorer UI, public DNS bootnodes |
+| **Automated Slashing** | Live P2P equivocation & Omission Fraud Proof slashing verified across sockets | Multi-epoch liveness simulation, economic incentive audit, bug bounty |
 
 ## Repository Layout
 
 ```text
 mote/
-├── Cargo.toml     # Zero-dependency Rust workspace manifest
-├── invariants/    # Pure Lean 4 invariant specs & proofs (zero sorry)
-│   └── Mote/      # Basic, TokenConservation, AmmConstantProduct, LpCooldownBond
-├── kernel/        # Minimal PQ verifier kernel (3,546 LOC: BLAKE3, WOTS+/MSS, predicates, STARK/FRI verifier)
-├── prover/        # Client-side witness store, Goldilocks STARK/FRI prover, batch folder
-├── consensus/     # Proof-of-Folding (PoF), causal fast-path, weights, slashing, 1-round PQ finality
-├── cli/           # `mote` CLI (init, check, prove, fold, node, simulate-attack)
-├── examples/      # Sample AMM swap and token transfer witness JSON files
-└── docs/          # Protocol specification (ARCHITECTURE.md) & tokenomics (TOKENOMICS.md)
+├── Cargo.toml                  # Zero-dependency Rust workspace manifest (v0.2.0-testnet)
+├── Dockerfile                  # Multi-stage lean runtime image for Testnet-0 nodes
+├── docker-compose.testnet.yml  # 5-node adversarial local devnet (3 Folders, light, chaos profiles)
+├── testnet/
+│   └── genesis.json            # Canonical mote-testnet-0 genesis root, kappa, invariants & bootnodes
+├── scripts/
+│   └── join-testnet.sh         # 1-command external node onboarding script
+├── invariants/                 # Pure Lean 4 core invariants & proofs (zero sorryAx)
+│   └── Mote/                   # Basic, TokenConservation, AmmConstantProduct, LpCooldownBond
+├── kernel/                     # Minimal PQ verifier kernel (BLAKE3, WOTS+/MSS, predicates, STARK/FRI verifier, codec)
+├── prover/                     # Client-side witness store, Goldilocks STARK/FRI prover, batch folder
+├── consensus/                  # Proof-of-Folding (PoF), causal fast-path, weights, slashing, 1-round PQ finality
+├── network/                    # P2P gossip mesh, multiaddr parser, authenticated framing & /mote/sync/v1
+├── storage/                    # Crash-safe embedded stateless persistence (WAL + atomic BLAKE3 snapshots)
+├── rpc/                        # HTTP/1.1 JSON-RPC, CORS, rate-limited faucet & RFC 6455 WebSocket server
+├── cli/                        # `mote` CLI (init, check, prove, fold, node, faucet, bond, simulate-attack)
+├── examples/                   # Sample AMM swap and token transfer witness JSON files
+└── docs/
+    ├── TESTNET.md              # Testnet-0 operator & chaos-testing guide
+    ├── ARCHITECTURE.md         # Protocol, P2P, storage & RPC/WS architecture
+    └── TOKENOMICS.md           # Slashing math, Testnet-0 faucet limits & Ethereum PoS comparison
 ```
 
-## Cryptography Backend Note (`v0.1-devnet`)
+## Offline Zero-Dependency Design Note
 
-This prototype implements a self-contained, zero-dependency cryptographic stack:
-- **Hash:** Pure-Rust BLAKE3 verified against the official empty, `"abc"`, and multi-chunk (`1025`-byte) test vectors.
-- **Post-Quantum Signatures:** WOTS+ (`w = 16`, `67` chains, Winternitz checksum) wrapped in a Merkle Signature Scheme (MSS) with 32-byte root commitments.
-- **STARK Proof System:** Goldilocks prime field (`p = 2^64 - 2^32 + 1`), NTT-based Low-Degree Extension (blowup 4), BLAKE3 Merkle commitments, Fiat-Shamir DEEP-ALI quotient check, and 3-round FRI folding with 16 query openings. Prover and verifier are decoupled via `mote_kernel::verifier::ProofBackend` so production circuits (e.g., Plonky3 or Binius) can drop in directly.
+In restricted/offline environments without `crates.io` access, the entire `v0.2.0-testnet` workspace compiles and passes every unit and live multi-node integration test using **pure Rust `std` only** (zero external crates, zero `unsafe` code). Production crates (`libp2p`, `redb`, `axum`, `plonky3`) map cleanly onto our modular traits: `TransportBackend`, `StorageBackend`, `RpcHandler`, and `ProofBackend`.
 
-## Status & License
-
-Mote is an experimental research protocol (`v0.1.0-alpha`). Do not use in production with real funds.
+## License
 
 Dual-licensed under **MIT** and **Apache-2.0**.

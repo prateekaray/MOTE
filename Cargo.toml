@@ -4,11 +4,14 @@ members = [
     "kernel",
     "prover",
     "consensus",
+    "network",
+    "storage",
+    "rpc",
     "cli",
 ]
 
 [workspace.package]
-version = "0.1.0-alpha"
+version = "0.2.0-testnet"
 edition = "2021"
 license = "MIT OR Apache-2.0"
 

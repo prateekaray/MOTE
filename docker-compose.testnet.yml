@@ -1,0 +1,204 @@
+# Mote Testnet-0 — 5-Node Adversarial Local Devnet
+#
+# Launch the honest 3-Folder committee + stateless light node:
+#   docker compose -f docker-compose.testnet.yml up --build
+#
+# Launch WITH the adversarial chaos node (triggers live equivocation slashing):
+#   docker compose -f docker-compose.testnet.yml --profile chaos up --build
+#
+# Trigger live Omission Fraud Proof censorship slashing:
+#   docker compose -f docker-compose.testnet.yml --profile censorship up --build
+
+services:
+  folder-1:
+    build: .
+    container_name: mote-folder-1
+    command:
+      - node
+      - --genesis
+      - /etc/mote/genesis.json
+      - --folder-id
+      - folder-1
+      - --listen
+      - /ip4/0.0.0.0/udp/9000/quic-v1
+      - --rpc-port
+      - "8545"
+      - --slot-ms
+      - "2000"
+      - --data-dir
+      - /data
+    ports:
+      - "9000:9000/udp"
+      - "9000:9000/tcp"
+      - "8545:8545"
+    volumes:
+      - folder1-data:/data
+    networks:
+      - mote-testnet
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8545/health"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+
+  folder-2:
+    build: .
+    container_name: mote-folder-2
+    depends_on:
+      folder-1:
+        condition: service_healthy
+    command:
+      - node
+      - --genesis
+      - /etc/mote/genesis.json
+      - --folder-id
+      - folder-2
+      - --no-produce
+      - --listen
+      - /ip4/0.0.0.0/udp/9001/quic-v1
+      - --bootnodes
+      - /dns4/folder-1/udp/9000/quic-v1
+      - --rpc-port
+      - "8546"
+      - --data-dir
+      - /data
+    ports:
+      - "9001:9001/udp"
+      - "9001:9001/tcp"
+      - "8546:8546"
+    volumes:
+      - folder2-data:/data
+    networks:
+      - mote-testnet
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8546/health"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+
+  folder-3:
+    build: .
+    container_name: mote-folder-3
+    depends_on:
+      folder-1:
+        condition: service_healthy
+    command:
+      - node
+      - --genesis
+      - /etc/mote/genesis.json
+      - --folder-id
+      - folder-3
+      - --no-produce
+      - --listen
+      - /ip4/0.0.0.0/udp/9002/quic-v1
+      - --bootnodes
+      - /dns4/folder-1/udp/9000/quic-v1,/dns4/folder-2/udp/9001/quic-v1
+      - --rpc-port
+      - "8547"
+      - --data-dir
+      - /data
+    ports:
+      - "9002:9002/udp"
+      - "9002:9002/tcp"
+      - "8547:8547"
+    volumes:
+      - folder3-data:/data
+    networks:
+      - mote-testnet
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8547/health"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+
+  light-node:
+    build: .
+    container_name: mote-light-node
+    depends_on:
+      folder-1:
+        condition: service_healthy
+    command:
+      - node
+      - --light
+      - --genesis
+      - /etc/mote/genesis.json
+      - --listen
+      - /ip4/0.0.0.0/udp/9003/quic-v1
+      - --bootnodes
+      - /dns4/folder-1/udp/9000/quic-v1
+      - --rpc-port
+      - "8548"
+      - --data-dir
+      - /data
+    ports:
+      - "8548:8548"
+    volumes:
+      - light-data:/data
+    networks:
+      - mote-testnet
+
+  chaos-node:
+    build: .
+    container_name: mote-chaos-node
+    profiles: ["chaos"]
+    depends_on:
+      folder-1:
+        condition: service_healthy
+    command:
+      - node
+      - --genesis
+      - /etc/mote/genesis.json
+      - --folder-id
+      - chaos
+      - --chaos-equivocate
+      - --listen
+      - /ip4/0.0.0.0/udp/9004/quic-v1
+      - --bootnodes
+      - /dns4/folder-1/udp/9000/quic-v1,/dns4/folder-2/udp/9001/quic-v1,/dns4/folder-3/udp/9002/quic-v1
+      - --slot-ms
+      - "1000"
+      - --data-dir
+      - /data
+    volumes:
+      - chaos-data:/data
+    networks:
+      - mote-testnet
+
+  chaos-censor:
+    build: .
+    container_name: mote-chaos-censor
+    profiles: ["censorship"]
+    depends_on:
+      folder-1:
+        condition: service_healthy
+    command:
+      - node
+      - --genesis
+      - /etc/mote/genesis.json
+      - --folder-id
+      - chaos
+      - --chaos-censor
+      - --listen
+      - /ip4/0.0.0.0/udp/9005/quic-v1
+      - --bootnodes
+      - /dns4/folder-1/udp/9000/quic-v1,/dns4/folder-2/udp/9001/quic-v1,/dns4/folder-3/udp/9002/quic-v1
+      - --slot-ms
+      - "1000"
+      - --data-dir
+      - /data
+    volumes:
+      - chaos-censor-data:/data
+    networks:
+      - mote-testnet
+
+networks:
+  mote-testnet:
+    driver: bridge
+
+volumes:
+  folder1-data:
+  folder2-data:
+  folder3-data:
+  light-data:
+  chaos-data:
+  chaos-censor-data:

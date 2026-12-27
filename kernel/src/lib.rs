@@ -5,12 +5,15 @@
 //! - [`pq_sig`]: Post-quantum WOTS+ one-time signatures wrapped in a Merkle Signature Scheme (MSS).
 //! - [`predicate`]: Deterministic algebraic invariant predicates mirroring the Lean 4 specs.
 //! - [`verifier`]: Goldilocks prime field, Fiat-Shamir transcript, STARK/FRI verifier, and block proof types.
+//! - [`codec`]: Canonical bounds-checked binary codec for wire and storage framing.
 
+pub mod codec;
 pub mod hash;
 pub mod pq_sig;
 pub mod predicate;
 pub mod verifier;
 
+pub use codec::{CodecError, Decoder, Encoder};
 pub use hash::{Digest, MerkleProof, MerkleTree, Nullifier, OwnershipMode, StateObject};
 pub use pq_sig::{PqError, PqKeypair, PqPublicKey, PqSignature, WOTS_CHAINS};
 pub use predicate::{

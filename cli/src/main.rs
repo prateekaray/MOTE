@@ -1,22 +1,27 @@
-//! `mote` developer & stateless node CLI (`v0.1.0-alpha`).
+//! `mote` developer & Testnet-0 multi-node CLI (`v0.2.0-testnet`).
 //!
 //! Commands:
 //! - `mote init [--out <dir>]`
 //! - `mote check <file.lean>`
 //! - `mote prove --invariant <token|amm|lp> --witness <json>`
 //! - `mote fold [--blocks <n>] [--txs-per-block <m>]`
+//! - `mote node --genesis <path> --listen <multiaddr> --bootnodes <csv> --rpc-port <port> [...]`
+//! - `mote node --light --bootnodes <csv> [...]`
 //! - `mote node --verify-from-genesis [--slots <n>]`
+//! - `mote faucet --rpc <url> --to <pubkey>`
+//! - `mote bond --amount <usd_equiv> --pool <name> [--rpc <url>] [--folder <name>]`
 //! - `mote simulate-attack --type <equivocation|censorship>`
 
-mod json;
+mod node_runtime;
 
 use std::env;
 use std::fs;
+use std::io::{Read, Write};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-use json::parse_json;
 use mote_consensus::causal::{CausalFastPath, CausalTransfer};
 use mote_consensus::slashing::{
     apply_censorship_slash, apply_equivocation_slash, GossipWitness, IncludedTxRecord,
@@ -29,9 +34,12 @@ use mote_kernel::predicate::{
     AmmPoolState, InvariantId, LpBondAction, LpBondState, TokenState, TransitionPayload,
 };
 use mote_kernel::verifier::{verify_block_proof, verify_transition, BlockProof, ProofBackend};
+use mote_network::multiaddr::Multiaddr;
 use mote_prover::folder::{fold_block, FolderVote, ValidatorEntry};
 use mote_prover::stark::{prove_transition, HashStarkBackend};
 use mote_prover::witness::LocalStateStore;
+use mote_rpc::json::{escape_json, parse_json};
+use node_runtime::{spawn_node, GenesisConfig, NodeOptions};
 
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
@@ -46,8 +54,13 @@ fn main() -> ExitCode {
         "prove" => cmd_prove(&args[1..]),
         "fold" => cmd_fold(&args[1..]),
         "node" => cmd_node(&args[1..]),
+        "faucet" => cmd_faucet(&args[1..]),
+        "bond" => cmd_bond(&args[1..]),
         "simulate-attack" => cmd_simulate_attack(&args[1..]),
-        other => Err(format!("unknown command '{other}'\nRun `mote --help` for usage.")),
+        "genesis-export" => cmd_genesis_export(&args[1..]),
+        other => Err(format!(
+            "unknown command '{other}'\nRun `mote --help` for usage."
+        )),
     };
 
     match result {
@@ -60,15 +73,45 @@ fn main() -> ExitCode {
 }
 
 fn print_usage() {
-    println!("mote v0.1.0-alpha — Post-quantum, stateless, invariant-first PoF blockchain CLI");
+    println!("mote v0.2.0-testnet — Post-quantum, stateless, invariant-first PoF blockchain CLI");
     println!();
     println!("USAGE:");
     println!("  mote init [--out <dir>]");
     println!("  mote check <file.lean>");
     println!("  mote prove --invariant <token|amm|lp> --witness <json>");
     println!("  mote fold [--blocks <n>] [--txs-per-block <m>]");
+    println!("  mote node --help");
+    println!("  mote node --genesis testnet/genesis.json --listen /ip4/0.0.0.0/udp/9000/quic-v1 --bootnodes <csv> --rpc-port 8545");
+    println!("  mote node --light --bootnodes <multiaddr> [--rpc-port 8546]");
     println!("  mote node --verify-from-genesis [--slots <n>]");
+    println!("  mote faucet --rpc http://127.0.0.1:8545 --to <pubkey>");
+    println!("  mote bond --amount <usd_equiv> --pool tMOTE-tUSDC [--rpc http://127.0.0.1:8545]");
     println!("  mote simulate-attack --type <equivocation|censorship>");
+    println!("  mote genesis-export [--out testnet/genesis.json]");
+}
+
+fn print_node_help() {
+    println!("mote node — Run a Mote Testnet-0 Folder, stateless light node, or local verifier");
+    println!();
+    println!("MODES:");
+    println!("  --genesis <path>           Load canonical genesis JSON and run a live P2P Folder node");
+    println!("  --light                    Join mid-chain and sync via /mote/sync/v1 (stateless)");
+    println!("  --verify-from-genesis      Run the fast in-process multi-slot genesis-to-tip verifier");
+    println!();
+    println!("NETWORK & RPC FLAGS:");
+    println!("  --listen <multiaddr>       Listen address (default: /ip4/0.0.0.0/udp/9000/quic-v1)");
+    println!("  --bootnodes <csv>          Comma-separated bootnode multiaddresses");
+    println!("  --rpc-port <port>          Enable HTTP/1.1 + CORS + WebSocket RPC server");
+    println!("  --rpc-host <host>          RPC bind host (default: 0.0.0.0)");
+    println!("  --data-dir <dir>           Persistent storage directory (default: .mote/testnet-0)");
+    println!("  --folder-id <name>         Folder identity label (folder-1|folder-2|folder-3|chaos)");
+    println!("  --slot-ms <ms>             Slot duration in ms (default: 2000)");
+    println!("  --slots <n>                Slot count for --verify-from-genesis (or max live slots)");
+    println!("  --no-produce               Run as a validating/relaying peer without proposing blocks");
+    println!();
+    println!("ADVERSARIAL / CHAOS FLAGS:");
+    println!("  --chaos-equivocate         Double-sign height 1 over P2P (triggers correlated slash)");
+    println!("  --chaos-censor             Emit/omit high-fee intent proof (triggers 5% omission slash)");
 }
 
 fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
@@ -84,6 +127,109 @@ fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
 
 fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
+}
+
+fn http_post_json(rpc_url: &str, path: &str, body: &str) -> Result<(u16, String), String> {
+    let stripped = rpc_url
+        .strip_prefix("http://")
+        .or_else(|| rpc_url.strip_prefix("https://"))
+        .unwrap_or(rpc_url);
+    let host_port = stripped.split('/').next().unwrap_or(stripped);
+    let addr = if host_port.contains(':') {
+        host_port.to_string()
+    } else {
+        format!("{host_port}:80")
+    };
+    let mut stream = TcpStream::connect(&addr)
+        .map_err(|e| format!("failed connecting to RPC {addr}: {e}"))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let req = format!(
+        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    stream
+        .write_all(req.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|e| format!("failed sending RPC request: {e}"))?;
+    let mut raw = String::new();
+    stream
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("failed reading RPC response: {e}"))?;
+    let status = raw
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|c| c.parse::<u16>().ok())
+        .unwrap_or(500);
+    let resp_body = raw
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b.to_string())
+        .unwrap_or_default();
+    Ok((status, resp_body))
+}
+
+fn cmd_genesis_export(args: &[String]) -> Result<(), String> {
+    let out_path = PathBuf::from(flag_value(args, "--out").unwrap_or("testnet/genesis.json"));
+    if let Some(parent) = out_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
+        }
+    }
+    let gen = GenesisConfig::default_testnet()?;
+    let json = format!(
+        "{{\n  \"chain_id\": \"{}\",\n  \"version\": \"{}\",\n  \"genesis_state_root\": \"{}\",\n  \"kappa\": {},\n  \"epoch_length_slots\": {},\n  \"lp_cooldown_epochs\": {},\n  \"faucet_tmote_amount\": {},\n  \"faucet_lp_amount\": {},\n  \"faucet_cooldown_secs\": {},\n  \"whitelisted_invariants\": {{\n    \"TokenConservation\": \"{}\",\n    \"AmmConstantProduct\": \"{}\",\n    \"LpCooldownBond\": \"{}\"\n  }},\n  \"bootnodes\": [\n    \"/dns4/folder-1/udp/9000/quic-v1\",\n    \"/dns4/folder-2/udp/9001/quic-v1\",\n    \"/dns4/folder-3/udp/9002/quic-v1\"\n  ]\n}}\n",
+        escape_json(&gen.chain_id),
+        escape_json(&gen.version),
+        gen.genesis_state_root,
+        gen.kappa,
+        gen.epoch_length_slots,
+        gen.lp_cooldown_epochs,
+        gen.faucet_tmote_amount,
+        gen.faucet_lp_amount,
+        gen.faucet_cooldown_secs,
+        InvariantId::TokenConservation.digest(),
+        InvariantId::AmmConstantProduct.digest(),
+        InvariantId::LpCooldownBond.digest(),
+    );
+    fs::write(&out_path, json).map_err(|e| format!("failed writing {}: {e}", out_path.display()))?;
+    println!("Wrote canonical genesis config to {}", out_path.display());
+    println!("  chain_id           : {}", gen.chain_id);
+    println!("  genesis_state_root : {}", gen.genesis_state_root);
+    Ok(())
+}
+
+fn cmd_faucet(args: &[String]) -> Result<(), String> {
+    let rpc = flag_value(args, "--rpc").unwrap_or("http://127.0.0.1:8545");
+    let to = flag_value(args, "--to")
+        .ok_or_else(|| "usage: mote faucet --rpc <url> --to <pubkey>".to_string())?;
+    let body = format!("{{\"to\":\"{}\"}}", escape_json(to));
+    let (status, resp) = http_post_json(rpc, "/faucet", &body)?;
+    println!("HTTP {status}: {resp}");
+    if status >= 400 {
+        return Err(format!("faucet request returned HTTP {status}"));
+    }
+    Ok(())
+}
+
+fn cmd_bond(args: &[String]) -> Result<(), String> {
+    let amount = flag_value(args, "--amount")
+        .ok_or_else(|| "usage: mote bond --amount <usd_equiv> --pool tMOTE-tUSDC [--rpc <url>] [--folder <name>]".to_string())?
+        .parse::<u128>()
+        .map_err(|_| "invalid --amount integer".to_string())?;
+    let pool = flag_value(args, "--pool").unwrap_or("tMOTE-tUSDC");
+    let rpc = flag_value(args, "--rpc").unwrap_or("http://127.0.0.1:8545");
+    let folder = flag_value(args, "--folder").unwrap_or("folder-1");
+    let body = format!(
+        "{{\"amount\":{amount},\"pool\":\"{}\",\"folder\":\"{}\"}}",
+        escape_json(pool),
+        escape_json(folder)
+    );
+    let (status, resp) = http_post_json(rpc, "/bond", &body)?;
+    println!("HTTP {status}: {resp}");
+    if status >= 400 {
+        return Err(format!("bond request returned HTTP {status}"));
+    }
+    Ok(())
 }
 
 fn sign_transition_digest(
@@ -151,7 +297,7 @@ fn cmd_init(args: &[String]) -> Result<(), String> {
     let genesis_root = store.put_object(1, genesis_amm).map_err(|e| e.to_string())?;
 
     let manifest = format!(
-        "{{\n  \"version\": \"0.1.0-alpha\",\n  \"merkle_depth\": {},\n  \"genesis_state_root\": \"{}\",\n  \"operator_pk_hash\": \"{}\",\n  \"mss_tree_height\": {},\n  \"mss_root\": \"{}\",\n  \"mss_pub_seed\": \"{}\",\n  \"kappa\": {}\n}}\n",
+        "{{\n  \"version\": \"0.2.0-testnet\",\n  \"merkle_depth\": {},\n  \"genesis_state_root\": \"{}\",\n  \"operator_pk_hash\": \"{}\",\n  \"mss_tree_height\": {},\n  \"mss_root\": \"{}\",\n  \"mss_pub_seed\": \"{}\",\n  \"kappa\": {}\n}}\n",
         MerkleTree::DEFAULT_DEPTH,
         genesis_root,
         pk_hash,
@@ -167,7 +313,11 @@ fn cmd_init(args: &[String]) -> Result<(), String> {
     println!("Initialized Mote devnet genesis at {}", genesis_path.display());
     println!("  StateRoot        : {genesis_root}");
     println!("  Operator PQ Hash : {pk_hash}");
-    println!("  MSS Height / Keys: {} ({} WOTS+ OTS keys)", pk.tree_height, 1u32 << pk.tree_height);
+    println!(
+        "  MSS Height / Keys: {} ({} WOTS+ OTS keys)",
+        pk.tree_height,
+        1u32 << pk.tree_height
+    );
     println!("  Leverage Cap (κ) : {DEFAULT_KAPPA}");
     Ok(())
 }
@@ -180,8 +330,15 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
     let source = fs::read_to_string(path)
         .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
 
-    // Static axiom audit (always runs, even when Lean 4 compiler is not installed).
-    let forbidden = ["sorryAx", "sorry", "admit", "axiom ", "unsafe ", "extern ", "implemented_by"];
+    let forbidden = [
+        "sorryAx",
+        "sorry",
+        "admit",
+        "axiom ",
+        "unsafe ",
+        "extern ",
+        "implemented_by",
+    ];
     let mut violations = Vec::new();
     let mut theorems = Vec::new();
     let mut in_block_comment = false;
@@ -196,7 +353,6 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
                 continue;
             }
         }
-        // Strip single-line comments and inline block comments.
         if let Some(start) = line.find("/-") {
             if let Some(end) = line[start..].find("-/") {
                 let mut cleaned = String::from(&line[..start]);
@@ -235,10 +391,17 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
     }
 
     println!("Static axiom audit passed: {}", path.display());
-    println!("  Theorems found ({}): {}", theorems.len(), if theorems.is_empty() { "none".to_string() } else { theorems.join(", ") });
+    println!(
+        "  Theorems found ({}): {}",
+        theorems.len(),
+        if theorems.is_empty() {
+            "none".to_string()
+        } else {
+            theorems.join(", ")
+        }
+    );
     println!("  Forbidden axioms/sorry: 0");
 
-    // Attempt live Lean 4 kernel check & `#print axioms` verification if `lean` is installed.
     if Command::new("lean").arg("--version").output().is_ok() {
         let mut temp_src = source.clone();
         temp_src.push('\n');
@@ -463,8 +626,17 @@ fn cmd_prove(args: &[String]) -> Result<(), String> {
     println!("  Prior Commitment : {}", tx.prior_commitment);
     println!("  Next Commitment  : {}", tx.next_commitment);
     println!("  Nullifier        : {}", tx.nullifier.digest());
-    println!("  Sig Commitment   : {} (raw {} B WOTS+/MSS sig kept OFF-CHAIN)", tx.sig_commitment, sig.serialized_size());
-    println!("  STARK Proof Size : {} bytes ({:.2} KB full, {} B folded envelope)", tx.stark_proof.serialized_size(), tx.stark_proof.serialized_size() as f64 / 1024.0, tx.stark_proof.folded_envelope_size());
+    println!(
+        "  Sig Commitment   : {} (raw {} B WOTS+/MSS sig kept OFF-CHAIN)",
+        tx.sig_commitment,
+        sig.serialized_size()
+    );
+    println!(
+        "  STARK Proof Size : {} bytes ({:.2} KB full, {} B folded envelope)",
+        tx.stark_proof.serialized_size(),
+        tx.stark_proof.serialized_size() as f64 / 1024.0,
+        tx.stark_proof.folded_envelope_size()
+    );
     println!("  Prove / Verify   : {prove_ms:.2} ms / {verify_ms:.2} ms");
     Ok(())
 }
@@ -473,7 +645,6 @@ fn run_devnet_folding(blocks: usize, txs_per_block: usize) -> Result<(BlockProof
     let backend = HashStarkBackend;
     let mut store = LocalStateStore::new_default().map_err(|e| e.to_string())?;
 
-    // Initialize 4 Folder validators with WOTS+/MSS keys (height 5 -> 32 OTS keys each).
     let mut folder_kps: Vec<PqKeypair> = Vec::new();
     let mut validators: Vec<ValidatorEntry> = Vec::new();
     for i in 0..4u8 {
@@ -490,8 +661,6 @@ fn run_devnet_folding(blocks: usize, txs_per_block: usize) -> Result<(BlockProof
         folder_kps.push(kp);
     }
 
-    // Create one AMM pool object per tx slot per block? Better: reuse distinct pool objects
-    // so every transition updates cleanly inside the accumulator.
     let mut pools: Vec<(u64, StateObject, AmmPoolState, PqKeypair)> = Vec::new();
     for i in 0..txs_per_block {
         let mut seed = [0u8; 32];
@@ -522,10 +691,8 @@ fn run_devnet_folding(blocks: usize, txs_per_block: usize) -> Result<(BlockProof
 
     for _b in 0..blocks {
         let mut batch = Vec::with_capacity(txs_per_block);
-
         for (leaf_idx, obj, cur_state, kp) in &mut pools {
             let dx_in = 10_000u128;
-            // Conservative integer constant-product swap output respecting 30 bps fee.
             let num = cur_state.reserve_x * cur_state.reserve_y * 10_000;
             let den = cur_state.reserve_x * 10_000 + dx_in * (10_000 - u128::from(cur_state.fee_bps));
             let next_y = num.div_ceil(den);
@@ -604,21 +771,16 @@ fn run_devnet_folding(blocks: usize, txs_per_block: usize) -> Result<(BlockProof
         chain.push(block);
     }
 
-    // Measure full genesis-to-tip verification latency.
     let verify_start = Instant::now();
     let mut prev_link: Option<(u64, Digest, Digest)> = None;
     for blk in &chain {
-        let p_ref = prev_link
-            .as_ref()
-            .map(|(h, r, ph)| (*h, r, ph));
+        let p_ref = prev_link.as_ref().map(|(h, r, ph)| (*h, r, ph));
         verify_block_proof(blk, &genesis_root, p_ref, &backend).map_err(|e| e.to_string())?;
         prev_link = Some((blk.height, blk.state_root, blk.proof_hash()));
     }
     let sync_ms = verify_start.elapsed().as_secs_f64() * 1000.0;
 
-    let tip = chain
-        .pop()
-        .ok_or_else(|| "no blocks were produced".to_string())?;
+    let tip = chain.pop().ok_or_else(|| "no blocks were produced".to_string())?;
     let total_txs = tip.total_txs;
     Ok((tip, genesis_root, total_txs, sync_ms, raw_tx_bytes))
 }
@@ -647,7 +809,10 @@ fn cmd_fold(args: &[String]) -> Result<(), String> {
     println!("  Tip StateRoot      : {}", tip.state_root);
     println!("  Tip Block Height   : {}", tip.height);
     println!("  Raw Tx + PQ Sigs   : {raw_kb:.2} KB");
-    println!("  Folded Tip Proof   : {tip_kb:.2} KB (compression ratio {:.1}x)", raw_kb / tip_kb.max(0.01));
+    println!(
+        "  Folded Tip Proof   : {tip_kb:.2} KB (compression ratio {:.1}x)",
+        raw_kb / tip_kb.max(0.01)
+    );
     println!("  Genesis-to-Tip Sync: {sync_ms:.2} ms");
     println!(
         "  Base Fee Split     : {} burned (F_i) | {} LP tip | {} Folder tip",
@@ -657,18 +822,97 @@ fn cmd_fold(args: &[String]) -> Result<(), String> {
 }
 
 fn cmd_node(args: &[String]) -> Result<(), String> {
-    if !has_flag(args, "--verify-from-genesis") {
-        return Err("usage: mote node --verify-from-genesis [--slots <n>]".to_string());
-    }
-    let slots = flag_value(args, "--slots")
-        .unwrap_or("6")
-        .parse::<usize>()
-        .map_err(|_| "invalid --slots integer".to_string())?;
-    if slots == 0 || slots > 24 {
-        return Err("--slots must be between 1 and 24".to_string());
+    if has_flag(args, "-h") || has_flag(args, "--help") {
+        print_node_help();
+        return Ok(());
     }
 
-    // Run causal fast-path owned transfers in parallel with shared Folder blocks.
+    // Preserve legacy v0.1 in-process verifier mode.
+    if has_flag(args, "--verify-from-genesis") {
+        let slots = flag_value(args, "--slots")
+            .unwrap_or("6")
+            .parse::<usize>()
+            .map_err(|_| "invalid --slots integer".to_string())?;
+        if slots == 0 || slots > 24 {
+            return Err("--slots must be between 1 and 24".to_string());
+        }
+        return run_verify_from_genesis(slots);
+    }
+
+    // Live Testnet-0 multi-node mode.
+    let light_mode = has_flag(args, "--light");
+    let genesis = match flag_value(args, "--genesis") {
+        Some(path) => GenesisConfig::load(Path::new(path))?,
+        None => GenesisConfig::default_testnet()?,
+    };
+    let listen_str = flag_value(args, "--listen").unwrap_or("/ip4/0.0.0.0/udp/9000/quic-v1");
+    let listen_multiaddr = Multiaddr::parse(listen_str).map_err(|e| e.to_string())?;
+    let bootnodes_csv = flag_value(args, "--bootnodes").unwrap_or("");
+    let bootnodes = Multiaddr::parse_list(bootnodes_csv).map_err(|e| e.to_string())?;
+    let rpc_port = match flag_value(args, "--rpc-port") {
+        Some(p) => Some(p.parse::<u16>().map_err(|_| "invalid --rpc-port".to_string())?),
+        None => None,
+    };
+    let rpc_host = flag_value(args, "--rpc-host").unwrap_or("0.0.0.0").to_string();
+    let data_dir = PathBuf::from(flag_value(args, "--data-dir").unwrap_or(".mote/testnet-0"));
+    let folder_name = flag_value(args, "--folder-id")
+        .unwrap_or(if light_mode { "light-node" } else { "folder-1" })
+        .to_string();
+    let slot_interval_ms = flag_value(args, "--slot-ms")
+        .unwrap_or("2000")
+        .parse::<u64>()
+        .map_err(|_| "invalid --slot-ms".to_string())?;
+    let max_slots = match flag_value(args, "--slots") {
+        Some(s) => Some(s.parse::<u64>().map_err(|_| "invalid --slots".to_string())?),
+        None => None,
+    };
+    let chaos_equivocate = has_flag(args, "--chaos-equivocate");
+    let chaos_censor = has_flag(args, "--chaos-censor");
+    let produce_blocks = !light_mode && !has_flag(args, "--no-produce") && !chaos_equivocate && !chaos_censor;
+
+    let node = spawn_node(NodeOptions {
+        genesis: genesis.clone(),
+        listen_multiaddr,
+        bootnodes,
+        rpc_port,
+        rpc_host,
+        data_dir,
+        light_mode,
+        folder_name: folder_name.clone(),
+        slot_interval_ms,
+        max_slots,
+        chaos_equivocate,
+        chaos_censor,
+        produce_blocks,
+    })?;
+
+    println!(
+        "[mote:{folder_name}] Started {} node on {} (chain_id={}, p2p={})",
+        if light_mode {
+            "stateless light"
+        } else if chaos_equivocate {
+            "chaos-equivocate"
+        } else if chaos_censor {
+            "chaos-censor"
+        } else {
+            "Folder"
+        },
+        node.p2p.listen_multiaddr(),
+        genesis.chain_id,
+        node.p2p.peer_id().short_hex()
+    );
+
+    if max_slots.is_some() {
+        node.join();
+    } else {
+        loop {
+            std::thread::sleep(Duration::from_secs(1));
+        }
+    }
+    Ok(())
+}
+
+fn run_verify_from_genesis(slots: usize) -> Result<(), String> {
     let mut causal = CausalFastPath::new();
     let mut user_kp = PqKeypair::from_seed([0x21u8; 32], 5).map_err(|e| e.to_string())?;
     let user_pk = user_kp.public_key();
@@ -728,9 +972,17 @@ fn cmd_node(args: &[String]) -> Result<(), String> {
     println!("  Genesis StateRoot  : {genesis_root}");
     println!("  Verified StateRoot : {}", tip.state_root);
     println!("  Shared Batch Txs   : {total_txs} (folded into BlockProof)");
-    println!("  Causal Owned Txs   : {} (1-round fast-path, 0 Folder overhead)", causal.settled_count());
-    println!("  Quorum Weight      : {}/{}", tip.quorum_cert.signed_weight, tip.quorum_cert.total_weight);
-    println!("  BlockProof Size    : {tip_kb:.2} KB tip envelope ({full_kb:.2} KB incl. FRI queries, << 100 KB budget)");
+    println!(
+        "  Causal Owned Txs   : {} (1-round fast-path, 0 Folder overhead)",
+        causal.settled_count()
+    );
+    println!(
+        "  Quorum Weight      : {}/{}",
+        tip.quorum_cert.signed_weight, tip.quorum_cert.total_weight
+    );
+    println!(
+        "  BlockProof Size    : {tip_kb:.2} KB tip envelope ({full_kb:.2} KB incl. FRI queries, << 100 KB budget)"
+    );
     println!("  Genesis Sync Time  : {sync_ms:.2} ms");
     Ok(())
 }
@@ -738,7 +990,6 @@ fn cmd_node(args: &[String]) -> Result<(), String> {
 fn cmd_simulate_attack(args: &[String]) -> Result<(), String> {
     let attack_type = flag_value(args, "--type")
         .ok_or_else(|| "usage: mote simulate-attack --type <equivocation|censorship>".to_string())?;
-
     match attack_type {
         "equivocation" => simulate_equivocation(),
         "censorship" => simulate_censorship(),
@@ -774,8 +1025,14 @@ fn simulate_equivocation() -> Result<(), String> {
         report.slash_ppm,
         PPM_DENOM
     );
-    println!("  LP Bond Slashed (B_i): {} (remaining: {})", report.bond_slashed, report.remaining_bond_b);
-    println!("  Fee Capital (F_i)    : {} burned (remaining: {})", report.fee_credit_burned, report.remaining_fee_f);
+    println!(
+        "  LP Bond Slashed (B_i): {} (remaining: {})",
+        report.bond_slashed, report.remaining_bond_b
+    );
+    println!(
+        "  Fee Capital (F_i)    : {} burned (remaining: {})",
+        report.fee_credit_burned, report.remaining_fee_f
+    );
     println!("  Settlement Speed     : Immediate automated proof-based slash");
     println!();
     println!("Ethereum PoS Comparison:");
@@ -792,8 +1049,6 @@ fn simulate_censorship() -> Result<(), String> {
         750_000,
     );
     let mut witness_kp = PqKeypair::from_seed([0xE1u8; 32], 5).map_err(|e| e.to_string())?;
-
-    // Also run owned-object causal P2P transfers during the 51% censorship attack!
     let mut causal = CausalFastPath::new();
     let mut user_kp = PqKeypair::from_seed([0xF1u8; 32], 5).map_err(|e| e.to_string())?;
     let user_pk = user_kp.public_key();
@@ -813,7 +1068,10 @@ fn simulate_censorship() -> Result<(), String> {
     causal.register_object(&obj).map_err(|e| e.to_string())?;
 
     println!("=== Adversarial Simulation: 51% Censorship (Omission Fraud Proofs) ===");
-    println!("Initial Cartel State   : B_i = {}, F_i = {}", attacker.lp_bond_b, attacker.burned_fee_f);
+    println!(
+        "Initial Cartel State   : B_i = {}, F_i = {}",
+        attacker.lp_bond_b, attacker.burned_fee_f
+    );
     println!("Epochs | Bond Slashed | Remaining B_i | Remaining F_i | Causal P2P Live");
     println!("-------+--------------+---------------+---------------+----------------");
 
@@ -844,7 +1102,6 @@ fn simulate_censorship() -> Result<(), String> {
         };
         let rep = apply_censorship_slash(&mut attacker, &fraud_proof).map_err(|e| e.to_string())?;
 
-        // Settle owned-object P2P transfer completely bypassing the censoring cartel.
         let next_state = TokenState {
             balance_a: state.balance_a - 500,
             balance_b: state.balance_b + 500,
@@ -888,8 +1145,14 @@ fn simulate_censorship() -> Result<(), String> {
     let pct_f_lost = (750_000u128 - attacker.burned_fee_f) as f64 / 7_500.0;
     println!();
     println!("Summary After {epochs} Censorship Epochs:");
-    println!("  Mote PoF             : -{pct_b_lost:.1}% B_i slashed, -{pct_f_lost:.2}% F_i burned automatically (no UASF needed!)");
-    println!("  Owned P2P Transfers  : {p2p_ok}/{epochs} settled (100.0% censorship-resistant via causal fast-path)");
-    println!("  Ethereum PoS         : 0% automated slash (requires social-layer UASF recovery; all tx types impacted)");
+    println!(
+        "  Mote PoF             : -{pct_b_lost:.1}% B_i slashed, -{pct_f_lost:.2}% F_i burned automatically (no UASF needed!)"
+    );
+    println!(
+        "  Owned P2P Transfers  : {p2p_ok}/{epochs} settled (100.0% censorship-resistant via causal fast-path)"
+    );
+    println!(
+        "  Ethereum PoS         : 0% automated slash (requires social-layer UASF recovery; all tx types impacted)"
+    );
     Ok(())
 }

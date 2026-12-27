@@ -1,0 +1,13 @@
+[package]
+name = "mote-storage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Minimal crash-safe embedded stateless storage (WAL + atomic BLAKE3 snapshots) for Mote"
+
+[dependencies]
+mote-kernel = { path = "../kernel" }
+mote-consensus = { path = "../consensus" }
+
+[lints]
+workspace = true

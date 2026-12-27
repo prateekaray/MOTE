@@ -1,19 +1,26 @@
-//! Minimal strict JSON parser for zero-dependency CLI witness loading.
+//! Minimal strict JSON parser and escaping helpers shared across RPC and CLI.
 
 use std::collections::BTreeMap;
 
 /// Parsed JSON value.
 #[derive(Clone, Debug, PartialEq)]
 pub enum JsonValue {
+    /// JSON `null`.
     Null,
+    /// JSON boolean.
     Bool(bool),
+    /// Raw JSON numeric literal string.
     Number(String),
+    /// JSON string.
     Str(String),
+    /// JSON array.
     Array(Vec<JsonValue>),
+    /// JSON object.
     Object(BTreeMap<String, JsonValue>),
 }
 
 impl JsonValue {
+    /// Returns the inner object map if this value is an object.
     pub fn as_object(&self) -> Result<&BTreeMap<String, JsonValue>, String> {
         match self {
             Self::Object(map) => Ok(map),
@@ -21,33 +28,21 @@ impl JsonValue {
         }
     }
 
+    /// Reads a required `u128` field (numeric or numeric string).
     pub fn get_u128(&self, key: &str) -> Result<u128, String> {
         let obj = self.as_object()?;
         let val = obj
             .get(key)
             .ok_or_else(|| format!("missing required field '{key}'"))?;
         match val {
-            Self::Number(s) => s
-                .parse::<u128>()
-                .map_err(|_| format!("field '{key}' must be an unsigned integer")),
-            Self::Str(s) => s
+            Self::Number(s) | Self::Str(s) => s
                 .parse::<u128>()
                 .map_err(|_| format!("field '{key}' must be an unsigned integer")),
             _ => Err(format!("field '{key}' must be a number or numeric string")),
         }
     }
 
-    pub fn get_u64_or(&self, key: &str, default: u64) -> Result<u64, String> {
-        let obj = self.as_object()?;
-        match obj.get(key) {
-            None => Ok(default),
-            Some(Self::Number(s)) | Some(Self::Str(s)) => s
-                .parse::<u64>()
-                .map_err(|_| format!("field '{key}' must be a u64")),
-            Some(_) => Err(format!("field '{key}' must be a number")),
-        }
-    }
-
+    /// Reads an optional `u128` field with a default.
     pub fn get_u128_or(&self, key: &str, default: u128) -> Result<u128, String> {
         let obj = self.as_object()?;
         match obj.get(key) {
@@ -59,6 +54,19 @@ impl JsonValue {
         }
     }
 
+    /// Reads an optional `u64` field with a default.
+    pub fn get_u64_or(&self, key: &str, default: u64) -> Result<u64, String> {
+        let obj = self.as_object()?;
+        match obj.get(key) {
+            None => Ok(default),
+            Some(Self::Number(s)) | Some(Self::Str(s)) => s
+                .parse::<u64>()
+                .map_err(|_| format!("field '{key}' must be a u64")),
+            Some(_) => Err(format!("field '{key}' must be a number")),
+        }
+    }
+
+    /// Reads an optional `bool` field with a default.
     pub fn get_bool_or(&self, key: &str, default: bool) -> Result<bool, String> {
         let obj = self.as_object()?;
         match obj.get(key) {
@@ -68,6 +76,17 @@ impl JsonValue {
         }
     }
 
+    /// Reads a required string field.
+    pub fn get_str<'a>(&'a self, key: &str) -> Result<&'a str, String> {
+        let obj = self.as_object()?;
+        match obj.get(key) {
+            Some(Self::Str(s)) => Ok(s.as_str()),
+            Some(_) => Err(format!("field '{key}' must be a string")),
+            None => Err(format!("missing required field '{key}'")),
+        }
+    }
+
+    /// Reads an optional string field with a default.
     pub fn get_str_or<'a>(&'a self, key: &str, default: &'a str) -> Result<&'a str, String> {
         let obj = self.as_object()?;
         match obj.get(key) {
@@ -76,6 +95,42 @@ impl JsonValue {
             Some(_) => Err(format!("field '{key}' must be a string")),
         }
     }
+
+    /// Reads an optional array of strings.
+    pub fn get_str_array_or_empty(&self, key: &str) -> Result<Vec<String>, String> {
+        let obj = self.as_object()?;
+        match obj.get(key) {
+            None => Ok(Vec::new()),
+            Some(Self::Array(items)) => {
+                let mut out = Vec::with_capacity(items.len());
+                for item in items {
+                    match item {
+                        Self::Str(s) => out.push(s.clone()),
+                        _ => return Err(format!("field '{key}' must contain strings")),
+                    }
+                }
+                Ok(out)
+            }
+            Some(_) => Err(format!("field '{key}' must be an array")),
+        }
+    }
+}
+
+/// Escapes a string safely for embedding inside JSON double quotes.
+pub fn escape_json(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 struct Parser<'a> {

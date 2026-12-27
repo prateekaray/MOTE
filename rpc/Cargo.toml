@@ -1,0 +1,13 @@
+[package]
+name = "mote-rpc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "HTTP/1.1 JSON-RPC, CORS, rate-limited faucet, and RFC 6455 WebSocket server for Mote Testnet-0"
+
+[dependencies]
+mote-kernel = { path = "../kernel" }
+mote-storage = { path = "../storage" }
+
+[lints]
+workspace = true

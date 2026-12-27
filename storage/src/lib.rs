@@ -1,0 +1,813 @@
+//! Minimal embedded persistent storage for stateless Mote Folders and light nodes (`v0.2.0-testnet`).
+//!
+//! Designed around a modular [`StorageBackend`] trait mirroring `redb` table semantics so `redb`
+//! can drop in when crates.io is available. In offline/zero-dependency builds, [`MoteStore`]
+//! provides real crash-safe persistence using:
+//! - An append-only, BLAKE3-checksummed, fsynced write-ahead log (`wal.log`), and
+//! - Atomic temp-file + `sync_all()` + `rename()` snapshots (`state.db`) with full BLAKE3 integrity verification.
+//!
+//! Persists strictly minimal stateless data (zero full-history bloat):
+//! - Latest 32-byte `StateRoot`, slot height, epoch, and constant-size `BlockProof`
+//! - Bounded ring buffer of recent slot proof summaries (for `GET /proof/:slot`)
+//! - Spent causal nullifier set
+//! - Local client `StateObject` witness cache
+//! - Rolling 90-day `F_i` fee-burn ledger and active `B_i` LP bond/cooldown state
+//! - Rate-limited testnet faucet claim records
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use mote_consensus::weights::FolderState;
+use mote_kernel::codec::{CodecError, Decoder, Encoder, MAX_CODEC_VEC_LEN};
+use mote_kernel::hash::{blake3_hash, Digest, Nullifier, StateObject};
+use mote_kernel::verifier::BlockProof;
+
+const SNAPSHOT_MAGIC: &[u8; 8] = b"MOTE_DB2";
+const WAL_TAG_META: u8 = 1;
+const WAL_TAG_BLOCK: u8 = 2;
+const WAL_TAG_NULLIFIER: u8 = 3;
+const WAL_TAG_WITNESS: u8 = 4;
+const WAL_TAG_FOLDER: u8 = 5;
+const WAL_TAG_FAUCET: u8 = 6;
+const WAL_TAG_SUMMARY: u8 = 7;
+
+/// Maximum number of recent slot proof summaries retained for `GET /proof/:slot`.
+pub const MAX_RETAINED_SUMMARIES: usize = 64;
+
+/// Core persisted node metadata.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ChainMeta {
+    /// Network identifier (e.g., `"mote-testnet-0"`).
+    pub chain_id: String,
+    /// Genesis 32-byte `StateRoot`.
+    pub genesis_root: Digest,
+    /// Latest finalized slot height.
+    pub slot: u64,
+    /// Current protocol epoch.
+    pub epoch: u64,
+    /// Latest 32-byte global `StateRoot`.
+    pub state_root: Digest,
+    /// Cumulative shared-path transactions folded since genesis.
+    pub total_txs: u64,
+    /// Cumulative causal fast-path transactions settled locally.
+    pub causal_txs: u64,
+    /// Latest measured finality latency in milliseconds.
+    pub finality_ms: u64,
+    /// Cumulative slashing events recorded.
+    pub slash_events: u64,
+}
+
+impl ChainMeta {
+    /// Initializes genesis metadata for a fresh store.
+    pub fn genesis(chain_id: impl Into<String>, genesis_root: Digest) -> Self {
+        Self {
+            chain_id: chain_id.into(),
+            genesis_root,
+            slot: 0,
+            epoch: 0,
+            state_root: genesis_root,
+            total_txs: 0,
+            causal_txs: 0,
+            finality_ms: 0,
+            slash_events: 0,
+        }
+    }
+
+    fn encode(&self, enc: &mut Encoder) {
+        enc.write_str(&self.chain_id);
+        enc.write_digest(&self.genesis_root);
+        enc.write_u64(self.slot);
+        enc.write_u64(self.epoch);
+        enc.write_digest(&self.state_root);
+        enc.write_u64(self.total_txs);
+        enc.write_u64(self.causal_txs);
+        enc.write_u64(self.finality_ms);
+        enc.write_u64(self.slash_events);
+    }
+
+    fn decode(dec: &mut Decoder<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            chain_id: dec.read_str()?,
+            genesis_root: dec.read_digest()?,
+            slot: dec.read_u64()?,
+            epoch: dec.read_u64()?,
+            state_root: dec.read_digest()?,
+            total_txs: dec.read_u64()?,
+            causal_txs: dec.read_u64()?,
+            finality_ms: dec.read_u64()?,
+            slash_events: dec.read_u64()?,
+        })
+    }
+}
+
+/// Compact proof summary retained in a bounded ring buffer for `GET /proof/:slot`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SlotProofSummary {
+    /// Slot height.
+    pub slot: u64,
+    /// Epoch index.
+    pub epoch: u64,
+    /// Previous 32-byte `StateRoot`.
+    pub prev_state_root: Digest,
+    /// Resulting 32-byte `StateRoot`.
+    pub state_root: Digest,
+    /// Batch Merkle root covering transitions in this slot.
+    pub batch_merkle_root: Digest,
+    /// Rolling nullifier accumulator root.
+    pub nullifier_root: Digest,
+    /// Folded quorum certificate digest.
+    pub quorum_cert_digest: Digest,
+    /// Number of transitions included in this slot.
+    pub tx_count: u64,
+    /// Burned base fees minted into `F_i` during this slot.
+    pub fee_burned: u128,
+    /// Folded tip proof size in bytes.
+    pub tip_proof_bytes: u64,
+    /// Measured finality latency in milliseconds.
+    pub finality_ms: u64,
+}
+
+impl SlotProofSummary {
+    fn encode(&self, enc: &mut Encoder) {
+        enc.write_u64(self.slot);
+        enc.write_u64(self.epoch);
+        enc.write_digest(&self.prev_state_root);
+        enc.write_digest(&self.state_root);
+        enc.write_digest(&self.batch_merkle_root);
+        enc.write_digest(&self.nullifier_root);
+        enc.write_digest(&self.quorum_cert_digest);
+        enc.write_u64(self.tx_count);
+        enc.write_u128(self.fee_burned);
+        enc.write_u64(self.tip_proof_bytes);
+        enc.write_u64(self.finality_ms);
+    }
+
+    fn decode(dec: &mut Decoder<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            slot: dec.read_u64()?,
+            epoch: dec.read_u64()?,
+            prev_state_root: dec.read_digest()?,
+            state_root: dec.read_digest()?,
+            batch_merkle_root: dec.read_digest()?,
+            nullifier_root: dec.read_digest()?,
+            quorum_cert_digest: dec.read_digest()?,
+            tx_count: dec.read_u64()?,
+            fee_burned: dec.read_u128()?,
+            tip_proof_bytes: dec.read_u64()?,
+            finality_ms: dec.read_u64()?,
+        })
+    }
+}
+
+/// Persisted LP bond + cooldown record paired with rolling 90-day `F_i` fee-burn state.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PersistedFolderRecord {
+    /// Core economic state (`B_i`, `F_i`, `missed_epochs`, `slashed`).
+    pub state: FolderState,
+    /// Active unbonding liquidity awaiting cooldown expiry.
+    pub unbonding_amount: u128,
+    /// Earliest epoch at which `unbonding_amount` can withdraw.
+    pub unlock_epoch: u64,
+}
+
+impl PersistedFolderRecord {
+    fn encode(&self, enc: &mut Encoder) {
+        enc.write_digest(&self.state.id);
+        enc.write_u128(self.state.lp_bond_b);
+        enc.write_u128(self.state.burned_fee_f);
+        enc.write_u64(self.state.missed_epochs);
+        enc.write_bool(self.state.slashed);
+        enc.write_u128(self.unbonding_amount);
+        enc.write_u64(self.unlock_epoch);
+    }
+
+    fn decode(dec: &mut Decoder<'_>) -> Result<Self, CodecError> {
+        Ok(Self {
+            state: FolderState {
+                id: dec.read_digest()?,
+                lp_bond_b: dec.read_u128()?,
+                burned_fee_f: dec.read_u128()?,
+                missed_epochs: dec.read_u64()?,
+                slashed: dec.read_bool()?,
+            },
+            unbonding_amount: dec.read_u128()?,
+            unlock_epoch: dec.read_u64()?,
+        })
+    }
+}
+
+/// Persisted faucet balance & rate-limit claim record.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct FaucetRecord {
+    /// Cumulative testnet `tMOTE` granted.
+    pub tmote_balance: u128,
+    /// Cumulative mock `tMOTE/tUSDC` LP bond units granted.
+    pub lp_bond_balance: u128,
+    /// Unix timestamp (seconds) of the last faucet drip.
+    pub last_claim_unix: u64,
+}
+
+/// Errors produced by embedded storage operations or integrity checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StorageError {
+    /// Underlying filesystem error.
+    Io(String),
+    /// Binary decoding error.
+    Codec(CodecError),
+    /// Snapshot header magic or BLAKE3 integrity checksum did not match.
+    CorruptedSnapshot(&'static str),
+}
+
+impl fmt::Display for StorageError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(m) => write!(f, "storage I/O error: {m}"),
+            Self::Codec(e) => write!(f, "storage codec error: {e}"),
+            Self::CorruptedSnapshot(m) => write!(f, "corrupted storage snapshot: {m}"),
+        }
+    }
+}
+
+impl std::error::Error for StorageError {}
+
+impl From<CodecError> for StorageError {
+    fn from(value: CodecError) -> Self {
+        Self::Codec(value)
+    }
+}
+
+/// Modular persistence trait mirroring `redb` table semantics.
+pub trait StorageBackend {
+    /// Returns persisted chain metadata.
+    fn meta(&self) -> &ChainMeta;
+    /// Updates persisted chain metadata.
+    fn put_meta(&mut self, meta: ChainMeta) -> Result<(), StorageError>;
+    /// Persists the latest constant-size `BlockProof`.
+    fn put_latest_block_proof(&mut self, proof: BlockProof) -> Result<(), StorageError>;
+    /// Reads the latest `BlockProof`, if any.
+    fn latest_block_proof(&self) -> Option<&BlockProof>;
+    /// Records a spent causal nullifier.
+    fn insert_nullifier(&mut self, nullifier: Nullifier) -> Result<(), StorageError>;
+    /// Checks whether a causal nullifier is already recorded.
+    fn has_nullifier(&self, nullifier: &Nullifier) -> bool;
+    /// Stores a local client witness `StateObject`.
+    fn put_witness(&mut self, leaf_index: u64, obj: StateObject) -> Result<(), StorageError>;
+    /// Persists a Folder's active LP bond, cooldown state, and rolling `F_i` ledger entry.
+    fn put_folder(&mut self, record: PersistedFolderRecord) -> Result<(), StorageError>;
+    /// Flushes and compacts WAL into an atomic checksummed snapshot.
+    fn checkpoint(&mut self) -> Result<(), StorageError>;
+}
+
+struct DbState {
+    meta: ChainMeta,
+    latest_block_proof: Option<BlockProof>,
+    summaries: BTreeMap<u64, SlotProofSummary>,
+    nullifiers: BTreeSet<Nullifier>,
+    witnesses: BTreeMap<u64, StateObject>,
+    folders: BTreeMap<Digest, PersistedFolderRecord>,
+    faucet: BTreeMap<String, FaucetRecord>,
+}
+
+impl DbState {
+    fn empty(default_meta: ChainMeta) -> Self {
+        Self {
+            meta: default_meta,
+            latest_block_proof: None,
+            summaries: BTreeMap::new(),
+            nullifiers: BTreeSet::new(),
+            witnesses: BTreeMap::new(),
+            folders: BTreeMap::new(),
+            faucet: BTreeMap::new(),
+        }
+    }
+
+    fn encode_snapshot(&self) -> Vec<u8> {
+        let mut enc = Encoder::new();
+        self.meta.encode(&mut enc);
+        match &self.latest_block_proof {
+            None => enc.write_bool(false),
+            Some(bp) => {
+                enc.write_bool(true);
+                enc.write_block_proof(bp);
+            }
+        }
+        enc.write_u32(self.summaries.len() as u32);
+        for s in self.summaries.values() {
+            s.encode(&mut enc);
+        }
+        enc.write_u32(self.nullifiers.len() as u32);
+        for n in &self.nullifiers {
+            enc.write_nullifier(n);
+        }
+        enc.write_u32(self.witnesses.len() as u32);
+        for (&idx, obj) in &self.witnesses {
+            enc.write_u64(idx);
+            enc.write_state_object(obj);
+        }
+        enc.write_u32(self.folders.len() as u32);
+        for rec in self.folders.values() {
+            rec.encode(&mut enc);
+        }
+        enc.write_u32(self.faucet.len() as u32);
+        for (addr, rec) in &self.faucet {
+            enc.write_str(addr);
+            enc.write_u128(rec.tmote_balance);
+            enc.write_u128(rec.lp_bond_balance);
+            enc.write_u64(rec.last_claim_unix);
+        }
+        let body = enc.finish();
+        let checksum = blake3_hash(&body);
+        let mut file_bytes = Vec::with_capacity(8 + 4 + body.len() + 32);
+        file_bytes.extend_from_slice(SNAPSHOT_MAGIC);
+        file_bytes.extend_from_slice(&2u32.to_le_bytes());
+        file_bytes.extend_from_slice(&body);
+        file_bytes.extend_from_slice(checksum.as_bytes());
+        file_bytes
+    }
+
+    fn decode_snapshot(bytes: &[u8]) -> Result<Self, StorageError> {
+        if bytes.len() < 8 + 4 + 32 {
+            return Err(StorageError::CorruptedSnapshot("snapshot too short"));
+        }
+        if &bytes[0..8] != SNAPSHOT_MAGIC {
+            return Err(StorageError::CorruptedSnapshot("invalid magic header"));
+        }
+        let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        if version != 2 {
+            return Err(StorageError::CorruptedSnapshot("unsupported schema version"));
+        }
+        let body_end = bytes.len() - 32;
+        let body = &bytes[12..body_end];
+        let expected_cksum = &bytes[body_end..];
+        let computed = blake3_hash(body);
+        if computed.as_bytes() != expected_cksum {
+            return Err(StorageError::CorruptedSnapshot("BLAKE3 checksum mismatch"));
+        }
+
+        let mut dec = Decoder::new(body);
+        let meta = ChainMeta::decode(&mut dec)?;
+        let latest_block_proof = if dec.read_bool()? {
+            Some(dec.read_block_proof()?)
+        } else {
+            None
+        };
+        let sum_len = read_bounded_len(&mut dec, "summaries")?;
+        let mut summaries = BTreeMap::new();
+        for _ in 0..sum_len {
+            let s = SlotProofSummary::decode(&mut dec)?;
+            summaries.insert(s.slot, s);
+        }
+        let null_len = read_bounded_len(&mut dec, "nullifiers")?;
+        let mut nullifiers = BTreeSet::new();
+        for _ in 0..null_len {
+            nullifiers.insert(dec.read_nullifier()?);
+        }
+        let wit_len = read_bounded_len(&mut dec, "witnesses")?;
+        let mut witnesses = BTreeMap::new();
+        for _ in 0..wit_len {
+            let idx = dec.read_u64()?;
+            let obj = dec.read_state_object()?;
+            witnesses.insert(idx, obj);
+        }
+        let f_len = read_bounded_len(&mut dec, "folders")?;
+        let mut folders = BTreeMap::new();
+        for _ in 0..f_len {
+            let rec = PersistedFolderRecord::decode(&mut dec)?;
+            folders.insert(rec.state.id, rec);
+        }
+        let fc_len = read_bounded_len(&mut dec, "faucet")?;
+        let mut faucet = BTreeMap::new();
+        for _ in 0..fc_len {
+            let addr = dec.read_str()?;
+            let rec = FaucetRecord {
+                tmote_balance: dec.read_u128()?,
+                lp_bond_balance: dec.read_u128()?,
+                last_claim_unix: dec.read_u64()?,
+            };
+            faucet.insert(addr, rec);
+        }
+        dec.ensure_finished()?;
+        Ok(Self {
+            meta,
+            latest_block_proof,
+            summaries,
+            nullifiers,
+            witnesses,
+            folders,
+            faucet,
+        })
+    }
+
+    fn apply_wal_entry(&mut self, tag: u8, payload: &[u8]) -> Result<(), StorageError> {
+        let mut dec = Decoder::new(payload);
+        match tag {
+            WAL_TAG_META => {
+                self.meta = ChainMeta::decode(&mut dec)?;
+            }
+            WAL_TAG_BLOCK => {
+                self.latest_block_proof = Some(dec.read_block_proof()?);
+            }
+            WAL_TAG_NULLIFIER => {
+                self.nullifiers.insert(dec.read_nullifier()?);
+            }
+            WAL_TAG_WITNESS => {
+                let idx = dec.read_u64()?;
+                let obj = dec.read_state_object()?;
+                self.witnesses.insert(idx, obj);
+            }
+            WAL_TAG_FOLDER => {
+                let rec = PersistedFolderRecord::decode(&mut dec)?;
+                self.folders.insert(rec.state.id, rec);
+            }
+            WAL_TAG_FAUCET => {
+                let addr = dec.read_str()?;
+                let rec = FaucetRecord {
+                    tmote_balance: dec.read_u128()?,
+                    lp_bond_balance: dec.read_u128()?,
+                    last_claim_unix: dec.read_u64()?,
+                };
+                self.faucet.insert(addr, rec);
+            }
+            WAL_TAG_SUMMARY => {
+                let s = SlotProofSummary::decode(&mut dec)?;
+                self.summaries.insert(s.slot, s);
+                while self.summaries.len() > MAX_RETAINED_SUMMARIES {
+                    if let Some(&oldest) = self.summaries.keys().next() {
+                        self.summaries.remove(&oldest);
+                    }
+                }
+            }
+            other => {
+                return Err(StorageError::Codec(CodecError::InvalidTag(
+                    "WAL",
+                    u32::from(other),
+                )));
+            }
+        }
+        dec.ensure_finished()?;
+        Ok(())
+    }
+}
+
+fn read_bounded_len(dec: &mut Decoder<'_>, label: &'static str) -> Result<usize, CodecError> {
+    let n = dec.read_u32()? as usize;
+    if n > MAX_CODEC_VEC_LEN * 4 {
+        return Err(CodecError::LengthLimitExceeded(label, n));
+    }
+    Ok(n)
+}
+
+/// Crash-safe embedded stateless store backed by `state.db` + `wal.log`.
+pub struct MoteStore {
+    dir: PathBuf,
+    snapshot_path: PathBuf,
+    wal_path: PathBuf,
+    wal_file: File,
+    wal_entries_since_checkpoint: usize,
+    state: DbState,
+}
+
+impl MoteStore {
+    /// Opens an existing store at `dir`, recovering from `state.db` + valid `wal.log` entries,
+    /// or initializes a new store with `default_meta`.
+    pub fn open(dir: impl AsRef<Path>, default_meta: ChainMeta) -> Result<Self, StorageError> {
+        let dir = dir.as_ref().to_path_buf();
+        fs::create_dir_all(&dir).map_err(|e| StorageError::Io(e.to_string()))?;
+        let snapshot_path = dir.join("state.db");
+        let wal_path = dir.join("wal.log");
+
+        let mut state = if snapshot_path.exists() {
+            let mut bytes = Vec::new();
+            File::open(&snapshot_path)
+                .and_then(|mut f| f.read_to_end(&mut bytes))
+                .map_err(|e| StorageError::Io(e.to_string()))?;
+            DbState::decode_snapshot(&bytes)?
+        } else {
+            DbState::empty(default_meta)
+        };
+
+        // Replay valid WAL entries; safely ignore any torn/corrupted trailing bytes from a crash.
+        let mut replayed = 0usize;
+        if wal_path.exists() {
+            let mut wal_bytes = Vec::new();
+            File::open(&wal_path)
+                .and_then(|mut f| f.read_to_end(&mut wal_bytes))
+                .map_err(|e| StorageError::Io(e.to_string()))?;
+            let mut pos = 0usize;
+            while pos + 4 + 1 + 32 <= wal_bytes.len() {
+                let len = u32::from_le_bytes([
+                    wal_bytes[pos],
+                    wal_bytes[pos + 1],
+                    wal_bytes[pos + 2],
+                    wal_bytes[pos + 3],
+                ]) as usize;
+                let tag = wal_bytes[pos + 4];
+                let end_payload = match (pos + 5).checked_add(len) {
+                    Some(v) => v,
+                    None => break,
+                };
+                let end_rec = match end_payload.checked_add(32) {
+                    Some(v) => v,
+                    None => break,
+                };
+                if end_rec > wal_bytes.len() {
+                    break; // Torn trailing WAL record from crash.
+                }
+                let payload = &wal_bytes[pos + 5..end_payload];
+                let cksum = &wal_bytes[end_payload..end_rec];
+                let mut hash_input = Vec::with_capacity(1 + payload.len());
+                hash_input.push(tag);
+                hash_input.extend_from_slice(payload);
+                if blake3_hash(&hash_input).as_bytes() != cksum {
+                    break; // Corrupted trailing WAL record.
+                }
+                if state.apply_wal_entry(tag, payload).is_err() {
+                    break;
+                }
+                pos = end_rec;
+                replayed += 1;
+            }
+        }
+
+        let wal_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&wal_path)
+            .map_err(|e| StorageError::Io(e.to_string()))?;
+
+        let mut store = Self {
+            dir,
+            snapshot_path,
+            wal_path,
+            wal_file,
+            wal_entries_since_checkpoint: replayed,
+            state,
+        };
+        if !store.snapshot_path.exists() || replayed > 0 {
+            store.checkpoint()?;
+        }
+        Ok(store)
+    }
+
+    fn append_wal(&mut self, tag: u8, payload: &[u8]) -> Result<(), StorageError> {
+        let mut hash_input = Vec::with_capacity(1 + payload.len());
+        hash_input.push(tag);
+        hash_input.extend_from_slice(payload);
+        let cksum = blake3_hash(&hash_input);
+
+        self.wal_file
+            .write_all(&(payload.len() as u32).to_le_bytes())
+            .map_err(|e| StorageError::Io(e.to_string()))?;
+        self.wal_file
+            .write_all(&[tag])
+            .map_err(|e| StorageError::Io(e.to_string()))?;
+        self.wal_file
+            .write_all(payload)
+            .map_err(|e| StorageError::Io(e.to_string()))?;
+        self.wal_file
+            .write_all(cksum.as_bytes())
+            .map_err(|e| StorageError::Io(e.to_string()))?;
+        self.wal_file
+            .sync_all()
+            .map_err(|e| StorageError::Io(e.to_string()))?;
+        self.wal_entries_since_checkpoint += 1;
+        if self.wal_entries_since_checkpoint >= 64 {
+            self.checkpoint()?;
+        }
+        Ok(())
+    }
+
+    /// Persists a compact slot proof summary in the bounded ring cache.
+    pub fn put_slot_summary(&mut self, summary: SlotProofSummary) -> Result<(), StorageError> {
+        let mut enc = Encoder::new();
+        summary.encode(&mut enc);
+        let bytes = enc.finish();
+        self.append_wal(WAL_TAG_SUMMARY, &bytes)?;
+        self.state.summaries.insert(summary.slot, summary);
+        while self.state.summaries.len() > MAX_RETAINED_SUMMARIES {
+            if let Some(&oldest) = self.state.summaries.keys().next() {
+                self.state.summaries.remove(&oldest);
+            }
+        }
+        Ok(())
+    }
+
+    /// Looks up a retained slot proof summary by slot number.
+    pub fn get_slot_summary(&self, slot: u64) -> Option<&SlotProofSummary> {
+        self.state.summaries.get(&slot)
+    }
+
+    /// Reads a cached client `StateObject` witness.
+    pub fn get_witness(&self, leaf_index: u64) -> Option<&StateObject> {
+        self.state.witnesses.get(&leaf_index)
+    }
+
+    /// Reads a persisted Folder bond & rolling `F_i` record.
+    pub fn get_folder(&self, id: &Digest) -> Option<&PersistedFolderRecord> {
+        self.state.folders.get(id)
+    }
+
+    /// Returns all persisted Folder records.
+    pub fn all_folders(&self) -> Vec<PersistedFolderRecord> {
+        self.state.folders.values().copied().collect()
+    }
+
+    /// Reads a persisted faucet claim record for `recipient`.
+    pub fn get_faucet_record(&self, recipient: &str) -> FaucetRecord {
+        self.state.faucet.get(recipient).copied().unwrap_or_default()
+    }
+
+    /// Updates a persisted faucet claim record.
+    pub fn put_faucet_record(
+        &mut self,
+        recipient: &str,
+        record: FaucetRecord,
+    ) -> Result<(), StorageError> {
+        let mut enc = Encoder::new();
+        enc.write_str(recipient);
+        enc.write_u128(record.tmote_balance);
+        enc.write_u128(record.lp_bond_balance);
+        enc.write_u64(record.last_claim_unix);
+        self.append_wal(WAL_TAG_FAUCET, &enc.finish())?;
+        self.state.faucet.insert(recipient.to_string(), record);
+        Ok(())
+    }
+
+    /// Total number of recorded causal nullifiers.
+    pub fn nullifier_count(&self) -> usize {
+        self.state.nullifiers.len()
+    }
+
+    /// Total bytes on disk across `state.db` and `wal.log`.
+    pub fn disk_usage_bytes(&self) -> u64 {
+        let s = fs::metadata(&self.snapshot_path).map(|m| m.len()).unwrap_or(0);
+        let w = fs::metadata(&self.wal_path).map(|m| m.len()).unwrap_or(0);
+        s + w
+    }
+}
+
+impl StorageBackend for MoteStore {
+    fn meta(&self) -> &ChainMeta {
+        &self.state.meta
+    }
+
+    fn put_meta(&mut self, meta: ChainMeta) -> Result<(), StorageError> {
+        let mut enc = Encoder::new();
+        meta.encode(&mut enc);
+        self.append_wal(WAL_TAG_META, &enc.finish())?;
+        self.state.meta = meta;
+        Ok(())
+    }
+
+    fn put_latest_block_proof(&mut self, proof: BlockProof) -> Result<(), StorageError> {
+        let mut enc = Encoder::new();
+        enc.write_block_proof(&proof);
+        self.append_wal(WAL_TAG_BLOCK, &enc.finish())?;
+        self.state.latest_block_proof = Some(proof);
+        Ok(())
+    }
+
+    fn latest_block_proof(&self) -> Option<&BlockProof> {
+        self.state.latest_block_proof.as_ref()
+    }
+
+    fn insert_nullifier(&mut self, nullifier: Nullifier) -> Result<(), StorageError> {
+        let mut enc = Encoder::new();
+        enc.write_nullifier(&nullifier);
+        self.append_wal(WAL_TAG_NULLIFIER, &enc.finish())?;
+        self.state.nullifiers.insert(nullifier);
+        Ok(())
+    }
+
+    fn has_nullifier(&self, nullifier: &Nullifier) -> bool {
+        self.state.nullifiers.contains(nullifier)
+    }
+
+    fn put_witness(&mut self, leaf_index: u64, obj: StateObject) -> Result<(), StorageError> {
+        let mut enc = Encoder::new();
+        enc.write_u64(leaf_index);
+        enc.write_state_object(&obj);
+        self.append_wal(WAL_TAG_WITNESS, &enc.finish())?;
+        self.state.witnesses.insert(leaf_index, obj);
+        Ok(())
+    }
+
+    fn put_folder(&mut self, record: PersistedFolderRecord) -> Result<(), StorageError> {
+        let mut enc = Encoder::new();
+        record.encode(&mut enc);
+        self.append_wal(WAL_TAG_FOLDER, &enc.finish())?;
+        self.state.folders.insert(record.state.id, record);
+        Ok(())
+    }
+
+    fn checkpoint(&mut self) -> Result<(), StorageError> {
+        let snap = self.state.encode_snapshot();
+        let tmp = self.dir.join("state.db.tmp");
+        {
+            let mut f = File::create(&tmp).map_err(|e| StorageError::Io(e.to_string()))?;
+            f.write_all(&snap)
+                .map_err(|e| StorageError::Io(e.to_string()))?;
+            f.sync_all().map_err(|e| StorageError::Io(e.to_string()))?;
+        }
+        fs::rename(&tmp, &self.snapshot_path).map_err(|e| StorageError::Io(e.to_string()))?;
+        self.wal_file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&self.wal_path)
+            .map_err(|e| StorageError::Io(e.to_string()))?;
+        self.wal_entries_since_checkpoint = 0;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use mote_kernel::hash::domain_hash;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("mote_storage_test_{name}_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        p
+    }
+
+    #[test]
+    fn persist_and_recover_across_restart_plus_torn_wal() {
+        let dir = temp_dir("recover");
+        let gen = domain_hash(b"GEN", &[b"0"]);
+        let null = Nullifier(domain_hash(b"NULL", &[b"abc"]));
+        let fid = domain_hash(b"FOLDER", &[b"1"]);
+        let meta = ChainMeta::genesis("mote-testnet-0", gen);
+
+        {
+            let mut store = MoteStore::open(&dir, meta.clone()).unwrap();
+            let mut m2 = meta.clone();
+            m2.slot = 5;
+            m2.state_root = domain_hash(b"ROOT", &[b"5"]);
+            store.put_meta(m2).unwrap();
+            store.insert_nullifier(null).unwrap();
+            store
+                .put_folder(PersistedFolderRecord {
+                    state: FolderState::new(fid, 10_000_000, 250_000),
+                    unbonding_amount: 500_000,
+                    unlock_epoch: 2,
+                })
+                .unwrap();
+            store
+                .put_faucet_record(
+                    "alice",
+                    FaucetRecord {
+                        tmote_balance: 1_000,
+                        lp_bond_balance: 500,
+                        last_claim_unix: 1_700_000_000,
+                    },
+                )
+                .unwrap();
+        }
+
+        // Simulate a crash leaving torn garbage bytes appended to wal.log.
+        {
+            let mut wal = OpenOptions::new()
+                .append(true)
+                .open(dir.join("wal.log"))
+                .unwrap();
+            wal.write_all(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02]).unwrap();
+        }
+
+        let reopened = MoteStore::open(&dir, meta).unwrap();
+        assert_eq!(reopened.meta().slot, 5);
+        assert_eq!(reopened.meta().state_root, domain_hash(b"ROOT", &[b"5"]));
+        assert!(reopened.has_nullifier(&null));
+        let f = reopened.get_folder(&fid).unwrap();
+        assert_eq!(f.state.lp_bond_b, 10_000_000);
+        assert_eq!(f.state.burned_fee_f, 250_000);
+        assert_eq!(f.unbonding_amount, 500_000);
+        assert_eq!(reopened.get_faucet_record("alice").tmote_balance, 1_000);
+        assert!(reopened.disk_usage_bytes() < 10_000);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupted_snapshot_checksum_is_rejected() {
+        let dir = temp_dir("corrupt");
+        let meta = ChainMeta::genesis("mote-testnet-0", domain_hash(b"G", &[b"1"]));
+        {
+            let _store = MoteStore::open(&dir, meta.clone()).unwrap();
+        }
+        let mut raw = fs::read(dir.join("state.db")).unwrap();
+        let mid = raw.len() / 2;
+        raw[mid] ^= 0xFF;
+        fs::write(dir.join("state.db"), raw).unwrap();
+        assert!(matches!(
+            MoteStore::open(&dir, meta),
+            Err(StorageError::CorruptedSnapshot(_))
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
