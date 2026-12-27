@@ -1,0 +1,21 @@
+{
+  "chain_id": "mote-testnet-0",
+  "version": "0.2.0-testnet",
+  "genesis_state_root": "501d9fefd996c6fa30accc63e5726f6d40544162a7f8f9eb817ecebf398f8ce5",
+  "kappa": 70,
+  "epoch_length_slots": 10,
+  "lp_cooldown_epochs": 1,
+  "faucet_tmote_amount": 10000,
+  "faucet_lp_amount": 5000,
+  "faucet_cooldown_secs": 60,
+  "whitelisted_invariants": {
+    "TokenConservation": "56330e9006a17ba593cf118dd2102ffd59452cd3e084240bcdb9e7d018d35f3e",
+    "AmmConstantProduct": "fb39d538661a245dd0adc61febbe8df5444588b32e6649be35b242967a074ff5",
+    "LpCooldownBond": "45120040b8826572866bdd1dcdcfb9e971d8589e6c328f4ce3956a6bf8be808c"
+  },
+  "bootnodes": [
+    "/dns4/folder-1/udp/9000/quic-v1",
+    "/dns4/folder-2/udp/9001/quic-v1",
+    "/dns4/folder-3/udp/9002/quic-v1"
+  ]
+}
