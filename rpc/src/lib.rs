@@ -19,10 +19,10 @@ pub mod ws;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use json::{escape_json, parse_json, JsonValue};
 use mote_storage::SlotProofSummary;
@@ -30,6 +30,29 @@ use ws::{compute_accept_key, WsHub};
 
 /// Maximum HTTP request body accepted by the RPC server (`1 MiB`).
 const MAX_HTTP_BYTES: usize = 1024 * 1024;
+/// Maximum concurrent HTTP request handler threads.
+const MAX_CONCURRENT_RPC: usize = 128;
+
+struct RpcConnGuard(Arc<AtomicUsize>);
+
+impl Drop for RpcConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn try_acquire_rpc(counter: &Arc<AtomicUsize>) -> Option<RpcConnGuard> {
+    let mut cur = counter.load(Ordering::Relaxed);
+    loop {
+        if cur >= MAX_CONCURRENT_RPC {
+            return None;
+        }
+        match counter.compare_exchange_weak(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => return Some(RpcConnGuard(Arc::clone(counter))),
+            Err(next) => cur = next,
+        }
+    }
+}
 
 /// Snapshot served by `GET /status`.
 #[derive(Clone, Debug)]
@@ -133,6 +156,7 @@ impl RpcServer {
 
         let ws_hub = WsHub::new();
         let shutdown = Arc::new(AtomicBool::new(false));
+        let active = Arc::new(AtomicUsize::new(0));
         let accept_shutdown = Arc::clone(&shutdown);
         let accept_hub = ws_hub.clone();
 
@@ -140,11 +164,13 @@ impl RpcServer {
             while !accept_shutdown.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        let h = Arc::clone(&handler);
-                        let hub = accept_hub.clone();
-                        thread::spawn(move || {
-                            handle_http_client(stream, h, hub);
-                        });
+                        if let Some(guard) = try_acquire_rpc(&active) {
+                            let h = Arc::clone(&handler);
+                            let hub = accept_hub.clone();
+                            thread::spawn(move || {
+                                handle_http_client(stream, h, hub, guard);
+                            });
+                        }
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(15));
@@ -186,33 +212,55 @@ impl Drop for RpcServer {
     }
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, BTreeMap<String, String>, String)> {
+enum ReadHttpResult {
+    Ok(String, String, BTreeMap<String, String>, String),
+    PayloadTooLarge,
+    BadRequest(&'static str),
+    Closed,
+}
+
+fn read_http_request(stream: &mut TcpStream) -> ReadHttpResult {
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let deadline = Instant::now() + Duration::from_secs(5);
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 2048];
     let header_end;
 
     loop {
-        let n = stream.read(&mut tmp).ok()?;
+        if Instant::now() >= deadline {
+            return ReadHttpResult::Closed;
+        }
+        let Ok(n) = stream.read(&mut tmp) else {
+            return ReadHttpResult::Closed;
+        };
         if n == 0 {
-            return None;
+            return ReadHttpResult::Closed;
         }
         buf.extend_from_slice(&tmp[..n]);
-        if buf.len() > MAX_HTTP_BYTES {
-            return None;
-        }
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             header_end = pos + 4;
             break;
         }
+        if buf.len() > MAX_HTTP_BYTES {
+            return ReadHttpResult::PayloadTooLarge;
+        }
     }
 
-    let header_str = std::str::from_utf8(&buf[..header_end]).ok()?;
+    let Ok(header_str) = std::str::from_utf8(&buf[..header_end]) else {
+        return ReadHttpResult::BadRequest("invalid UTF-8 in headers");
+    };
     let mut lines = header_str.split("\r\n");
-    let req_line = lines.next()?;
+    let Some(req_line) = lines.next() else {
+        return ReadHttpResult::BadRequest("missing request line");
+    };
     let mut parts = req_line.split_whitespace();
-    let method = parts.next()?.to_string();
-    let path = parts.next()?.to_string();
+    let (Some(method), Some(path)) = (parts.next(), parts.next()) else {
+        return ReadHttpResult::BadRequest("malformed request line");
+    };
+    let method = method.to_string();
+    let path = path.to_string();
 
     let mut headers = BTreeMap::new();
     for line in lines {
@@ -221,26 +269,34 @@ fn read_http_request(stream: &mut TcpStream) -> Option<(String, String, BTreeMap
         }
     }
 
-    let content_len = headers
-        .get("content-length")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(0)
-        .min(MAX_HTTP_BYTES);
+    let content_len = match headers.get("content-length") {
+        None => 0usize,
+        Some(v) => match v.parse::<usize>() {
+            Ok(n) if n <= MAX_HTTP_BYTES => n,
+            Ok(_) => return ReadHttpResult::PayloadTooLarge,
+            Err(_) => return ReadHttpResult::BadRequest("invalid Content-Length"),
+        },
+    };
 
-    while buf.len() - header_end < content_len {
-        let n = stream.read(&mut tmp).ok()?;
+    while buf.len().saturating_sub(header_end) < content_len {
+        if Instant::now() >= deadline {
+            return ReadHttpResult::Closed;
+        }
+        let Ok(n) = stream.read(&mut tmp) else {
+            return ReadHttpResult::Closed;
+        };
         if n == 0 {
-            break;
+            return ReadHttpResult::BadRequest("truncated request body");
         }
         buf.extend_from_slice(&tmp[..n]);
-        if buf.len() > MAX_HTTP_BYTES + header_end {
-            return None;
+        if buf.len() > MAX_HTTP_BYTES.saturating_add(header_end) {
+            return ReadHttpResult::PayloadTooLarge;
         }
     }
 
-    let body_end = (header_end + content_len).min(buf.len());
+    let body_end = header_end.saturating_add(content_len).min(buf.len());
     let body = String::from_utf8_lossy(&buf[header_end..body_end]).to_string();
-    Some((method, path, headers, body))
+    ReadHttpResult::Ok(method, path, headers, body)
 }
 
 fn send_http_response(stream: &mut TcpStream, status: u16, json_body: &str) {
@@ -250,7 +306,9 @@ fn send_http_response(stream: &mut TcpStream, status: u16, json_body: &str) {
         400 => "Bad Request",
         404 => "Not Found",
         409 => "Conflict",
+        413 => "Payload Too Large",
         429 => "Too Many Requests",
+        503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
     let resp = format!(
@@ -278,9 +336,27 @@ fn format_summary_json(s: &SlotProofSummary) -> String {
     )
 }
 
-fn handle_http_client(mut stream: TcpStream, handler: Arc<dyn RpcHandler>, ws_hub: WsHub) {
-    let Some((method, raw_path, headers, body)) = read_http_request(&mut stream) else {
-        return;
+fn handle_http_client(
+    mut stream: TcpStream,
+    handler: Arc<dyn RpcHandler>,
+    ws_hub: WsHub,
+    _guard: RpcConnGuard,
+) {
+    let (method, raw_path, headers, body) = match read_http_request(&mut stream) {
+        ReadHttpResult::Ok(m, p, h, b) => (m, p, h, b),
+        ReadHttpResult::PayloadTooLarge => {
+            send_http_response(&mut stream, 413, "{\"error\":\"payload too large\"}");
+            return;
+        }
+        ReadHttpResult::BadRequest(msg) => {
+            send_http_response(
+                &mut stream,
+                400,
+                &format!("{{\"error\":\"{}\"}}", escape_json(msg)),
+            );
+            return;
+        }
+        ReadHttpResult::Closed => return,
     };
     let path = raw_path.split('?').next().unwrap_or(&raw_path);
 
@@ -290,7 +366,27 @@ fn handle_http_client(mut stream: TcpStream, handler: Arc<dyn RpcHandler>, ws_hu
     }
 
     if method == "GET" && path == "/ws" {
+        let is_ws_upgrade = headers
+            .get("upgrade")
+            .map(|v| v.to_ascii_lowercase().contains("websocket"))
+            .unwrap_or(false);
         if let Some(ws_key) = headers.get("sec-websocket-key") {
+            if !is_ws_upgrade || ws_key.contains('\r') || ws_key.contains('\n') {
+                send_http_response(
+                    &mut stream,
+                    400,
+                    "{\"error\":\"invalid WebSocket upgrade headers\"}",
+                );
+                return;
+            }
+            if ws_hub.client_count() >= ws::MAX_WS_CLIENTS {
+                send_http_response(
+                    &mut stream,
+                    503,
+                    "{\"error\":\"max WebSocket clients reached\"}",
+                );
+                return;
+            }
             let accept = compute_accept_key(ws_key);
             let upgrade = format!(
                 "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nAccess-Control-Allow-Origin: *\r\n\r\n"
@@ -302,7 +398,7 @@ fn handle_http_client(mut stream: TcpStream, handler: Arc<dyn RpcHandler>, ws_hu
                 );
                 let _ = stream.write_all(&ws::encode_text_frame(&status_json));
                 let _ = stream.flush();
-                ws_hub.register(stream);
+                let _ = ws_hub.register(stream);
             }
             return;
         }
@@ -524,20 +620,46 @@ mod tests {
         let mut ws = TcpStream::connect(addr).unwrap();
         ws.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         ws.write_all(b"GET /ws HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").unwrap();
-        let mut buf = [0u8; 2048];
+        let mut buf = [0u8; 4096];
+        let mut collected = String::new();
         let n = ws.read(&mut buf).unwrap();
-        let text = String::from_utf8_lossy(&buf[..n]);
-        assert!(text.contains("101 Switching Protocols"));
-        assert!(text.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
+        collected.push_str(&String::from_utf8_lossy(&buf[..n]));
+        assert!(collected.contains("101 Switching Protocols"));
+        assert!(collected.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo="));
 
-        // Broadcast a live slashing event and confirm client receives a valid 0x81 frame!
+        // Wait until the server thread registers the upgraded socket.
+        let ws_deadline = Instant::now() + Duration::from_secs(2);
+        while server.ws_hub().client_count() == 0 && Instant::now() < ws_deadline {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(server.ws_hub().client_count(), 1);
+
+        // Broadcast a live slashing event and read frames until slashing_event arrives
+        // (the initial `connected` frame may arrive in a separate read).
         server
             .ws_hub()
             .broadcast("{\"event\":\"slashing_event\",\"type\":\"equivocation\"}");
-        let n2 = ws.read(&mut buf).unwrap();
-        assert!(n2 > 2);
-        let received = String::from_utf8_lossy(&buf[..n2]);
-        assert!(received.contains("slashing_event"));
+        while !collected.contains("slashing_event") {
+            let n2 = ws.read(&mut buf).unwrap();
+            assert!(n2 > 0);
+            collected.push_str(&String::from_utf8_lossy(&buf[..n2]));
+        }
+        assert!(collected.contains("slashing_event"));
+
+        // Reject oversized Content-Length with 413 instead of truncating.
+        let too_big = format!(
+            "POST /intent HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n",
+            MAX_HTTP_BYTES + 1
+        );
+        let r_413 = raw_http(addr, &too_big);
+        assert!(r_413.contains("413 Payload Too Large"));
+
+        // Reject GET /ws missing Upgrade: websocket header.
+        let r_ws_bad = raw_http(
+            addr,
+            "GET /ws HTTP/1.1\r\nHost: localhost\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
+        );
+        assert!(r_ws_bad.contains("400 Bad Request"));
 
         server.shutdown();
     }

@@ -4,14 +4,14 @@
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use mote_kernel::codec::{Decoder, Encoder};
-use mote_kernel::hash::{blake3_keyed_hash, domain_hash, Digest};
+use mote_kernel::hash::{blake3_keyed_hash, ct_eq, domain_hash, Digest};
 use mote_kernel::verifier::{verify_block_proof, ProofBackend};
 
 use crate::messages::{
@@ -30,8 +30,15 @@ const CH_SYNC_RESP: u8 = 3;
 
 /// Maximum wire frame payload (`4 MiB`).
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
+/// Tight cap on unauthenticated handshake frames (`1 KiB`).
+const MAX_HANDSHAKE_BYTES: usize = 1024;
+/// Maximum concurrent peer handler threads (prevents FD/thread exhaustion DoS).
+const MAX_CONNECTIONS: usize = 128;
 /// Bounded deduplication cache size preventing memory growth on long-lived nodes.
 const MAX_SEEN_IDS: usize = 4096;
+
+static NONCE_COUNTER: AtomicU64 = AtomicU64::new(1);
+static CONN_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 /// Callback trait allowing [`P2pNode`] to serve `/mote/sync/v1` from live node state.
 pub trait SyncProvider: Send + Sync + 'static {
@@ -100,7 +107,7 @@ impl SeenCache {
 }
 
 struct PeerConn {
-    peer_id: Digest,
+    conn_id: u64,
     writer: Arc<Mutex<TcpStream>>,
     session_key: [u8; 32],
 }
@@ -112,7 +119,34 @@ struct SharedState {
     seen: Mutex<SeenCache>,
     event_tx: Sender<NetworkEvent>,
     sync_provider: Mutex<Option<Arc<dyn SyncProvider>>>,
+    active_conns: AtomicUsize,
     shutdown: AtomicBool,
+}
+
+struct ConnGuard(Arc<SharedState>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.active_conns.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+fn try_acquire_conn(shared: &Arc<SharedState>) -> Option<ConnGuard> {
+    let mut cur = shared.active_conns.load(Ordering::Relaxed);
+    loop {
+        if cur >= MAX_CONNECTIONS {
+            return None;
+        }
+        match shared.active_conns.compare_exchange_weak(
+            cur,
+            cur + 1,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => return Some(ConnGuard(Arc::clone(shared))),
+            Err(next) => cur = next,
+        }
+    }
 }
 
 fn write_raw_frame(stream: &mut TcpStream, channel: u8, payload: &[u8]) -> Result<(), NetworkError> {
@@ -140,11 +174,11 @@ fn map_io_err(e: std::io::Error) -> NetworkError {
     }
 }
 
-fn read_raw_frame(stream: &mut TcpStream) -> Result<(u8, Vec<u8>), NetworkError> {
+fn read_raw_frame_capped(stream: &mut TcpStream, max_payload: usize) -> Result<(u8, Vec<u8>), NetworkError> {
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf).map_err(map_io_err)?;
     let total_len = u32::from_le_bytes(len_buf) as usize;
-    if total_len == 0 || total_len > MAX_FRAME_BYTES + 1 {
+    if total_len == 0 || total_len > max_payload + 1 {
         return Err(NetworkError::InvalidFrame("invalid frame length"));
     }
     let mut ch_buf = [0u8; 1];
@@ -152,6 +186,10 @@ fn read_raw_frame(stream: &mut TcpStream) -> Result<(u8, Vec<u8>), NetworkError>
     let mut payload = vec![0u8; total_len - 1];
     stream.read_exact(&mut payload).map_err(map_io_err)?;
     Ok((ch_buf[0], payload))
+}
+
+fn read_raw_frame(stream: &mut TcpStream) -> Result<(u8, Vec<u8>), NetworkError> {
+    read_raw_frame_capped(stream, MAX_FRAME_BYTES)
 }
 
 fn derive_session_key(local_id: &Digest, remote_id: &Digest, nonce_a: &Digest, nonce_b: &Digest) -> [u8; 32] {
@@ -195,7 +233,7 @@ fn verify_authed_gossip(session_key: &[u8; 32], wrapped: &[u8]) -> Result<Gossip
     }
     let (mac_bytes, frame_bytes) = wrapped.split_at(32);
     let expected = blake3_keyed_hash(session_key, frame_bytes);
-    if expected.as_bytes() != mac_bytes {
+    if !ct_eq(expected.as_bytes(), mac_bytes) {
         return Err(NetworkError::InvalidFrame("BLAKE3 session MAC mismatch"));
     }
     Ok(GossipFrame::decode(frame_bytes)?)
@@ -223,9 +261,22 @@ fn make_nonce(peer_id: &Digest, salt: u64) -> Digest {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    let ctr = NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let mut entropy = [0u8; 32];
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let _ = f.read_exact(&mut entropy);
+    }
     domain_hash(
         b"MOTE:P2P_NONCE:V1",
-        &[peer_id.as_bytes(), &now.to_le_bytes(), &salt.to_le_bytes()],
+        &[
+            peer_id.as_bytes(),
+            &now.to_le_bytes(),
+            &salt.to_le_bytes(),
+            &ctr.to_le_bytes(),
+            &pid.to_le_bytes(),
+            &entropy,
+        ],
     )
 }
 
@@ -260,17 +311,19 @@ fn handle_connection(
     mut stream: TcpStream,
     addr_label: String,
     is_outbound: bool,
+    _guard: ConnGuard,
 ) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     let local_nonce = make_nonce(&shared.peer_id, u64::from(is_outbound));
 
     let hs_result = (|| -> Result<(Digest, [u8; 32]), NetworkError> {
         if is_outbound {
             let out_hs = encode_handshake(&shared.chain_id, &shared.peer_id, &local_nonce);
             write_raw_frame(&mut stream, CH_HANDSHAKE, &out_hs)?;
-            let (ch, payload) = read_raw_frame(&mut stream)?;
+            let (ch, payload) = read_raw_frame_capped(&mut stream, MAX_HANDSHAKE_BYTES)?;
             if ch != CH_HANDSHAKE {
                 return Err(NetworkError::HandshakeRejected("expected handshake".to_string()));
             }
@@ -286,7 +339,7 @@ fn handle_connection(
                 derive_session_key(&shared.peer_id, &remote_id, &local_nonce, &remote_nonce),
             ))
         } else {
-            let (ch, payload) = read_raw_frame(&mut stream)?;
+            let (ch, payload) = read_raw_frame_capped(&mut stream, MAX_HANDSHAKE_BYTES)?;
             if ch != CH_HANDSHAKE {
                 return Err(NetworkError::HandshakeRejected("expected handshake".to_string()));
             }
@@ -318,13 +371,13 @@ fn handle_connection(
         Ok(w) => Arc::new(Mutex::new(w)),
         Err(_) => return,
     };
+    let my_conn_id = CONN_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
 
-    // Note: keep a longer read timeout for steady-state socket reads while checking shutdown.
     if let Ok(mut guard) = shared.peers.lock() {
         guard.insert(
             remote_id,
             PeerConn {
-                peer_id: remote_id,
+                conn_id: my_conn_id,
                 writer: Arc::clone(&writer),
                 session_key,
             },
@@ -377,7 +430,7 @@ fn handle_connection(
     if let Ok(mut guard) = shared.peers.lock() {
         if guard
             .get(&remote_id)
-            .map(|c| c.peer_id == remote_id)
+            .map(|c| c.conn_id == my_conn_id)
             .unwrap_or(false)
         {
             guard.remove(&remote_id);
@@ -415,6 +468,7 @@ impl P2pNode {
             seen: Mutex::new(SeenCache::new()),
             event_tx,
             sync_provider: Mutex::new(None),
+            active_conns: AtomicUsize::new(0),
             shutdown: AtomicBool::new(false),
         });
 
@@ -423,10 +477,12 @@ impl P2pNode {
             while !accept_shared.shutdown.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, addr)) => {
-                        let s = Arc::clone(&accept_shared);
-                        thread::spawn(move || {
-                            handle_connection(s, stream, addr.to_string(), false);
-                        });
+                        if let Some(guard) = try_acquire_conn(&accept_shared) {
+                            let s = Arc::clone(&accept_shared);
+                            thread::spawn(move || {
+                                handle_connection(s, stream, addr.to_string(), false, guard);
+                            });
+                        }
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(15));
@@ -498,10 +554,13 @@ impl P2pNode {
         for target in targets {
             match TcpStream::connect_timeout(&target, Duration::from_secs(2)) {
                 Ok(stream) => {
+                    let Some(guard) = try_acquire_conn(&self.shared) else {
+                        return Err(NetworkError::InvalidFrame("max peer connections reached"));
+                    };
                     let s = Arc::clone(&self.shared);
                     let label = addr.to_string();
                     thread::spawn(move || {
-                        handle_connection(s, stream, label, true);
+                        handle_connection(s, stream, label, true, guard);
                     });
                     return Ok(());
                 }
@@ -543,13 +602,14 @@ impl P2pNode {
             .map_err(|e| NetworkError::Io(format!("sync dial {target}: {e}")))?;
         let _ = stream.set_nodelay(true);
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
         // Handshake first.
         let nonce = make_nonce(&self.shared.peer_id, 42);
         let sync_ephemeral_id = domain_hash(b"MOTE:SYNC_CLIENT", &[self.shared.peer_id.as_bytes()]);
         let out_hs = encode_handshake(&self.shared.chain_id, &sync_ephemeral_id, &nonce);
         write_raw_frame(&mut stream, CH_HANDSHAKE, &out_hs)?;
-        let (ch, hs_payload) = read_raw_frame(&mut stream)?;
+        let (ch, hs_payload) = read_raw_frame_capped(&mut stream, MAX_HANDSHAKE_BYTES)?;
         if ch != CH_HANDSHAKE {
             return Err(NetworkError::HandshakeRejected("sync expected handshake".to_string()));
         }
@@ -573,6 +633,11 @@ impl P2pNode {
             return Err(NetworkError::InvalidFrame("expected CH_SYNC_RESP"));
         }
         let resp = SyncResponse::decode(&resp_payload)?;
+        if resp.chain_id != self.shared.chain_id {
+            return Err(NetworkError::SyncVerificationFailed(
+                "peer returned mismatched chain_id".to_string(),
+            ));
+        }
         if resp.genesis_root != genesis_hash {
             return Err(NetworkError::SyncVerificationFailed(
                 "peer returned mismatched genesis_root".to_string(),
@@ -586,6 +651,11 @@ impl P2pNode {
             if bp.state_root != resp.state_root {
                 return Err(NetworkError::SyncVerificationFailed(
                     "block_proof state_root != response state_root".to_string(),
+                ));
+            }
+            if bp.height.checked_add(1) != Some(resp.slot) && bp.height != resp.slot {
+                return Err(NetworkError::SyncVerificationFailed(
+                    "block_proof height inconsistent with response slot".to_string(),
                 ));
             }
         }

@@ -133,9 +133,13 @@ pub fn escape_json(s: &str) -> String {
     out
 }
 
+/// Maximum JSON nesting depth (defends against stack-overflow DoS).
+const MAX_JSON_DEPTH: usize = 64;
+
 struct Parser<'a> {
     src: &'a [u8],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -143,6 +147,7 @@ impl<'a> Parser<'a> {
         Self {
             src: input.as_bytes(),
             pos: 0,
+            depth: 0,
         }
     }
 
@@ -202,11 +207,12 @@ impl<'a> Parser<'a> {
 
     fn parse_string(&mut self) -> Result<String, String> {
         self.consume(b'"')?;
-        let mut out = String::new();
+        let mut out = Vec::new();
         while let Some(&b) = self.src.get(self.pos) {
             self.pos += 1;
             if b == b'"' {
-                return Ok(out);
+                return String::from_utf8(out)
+                    .map_err(|_| "invalid UTF-8 sequence in JSON string".to_string());
             }
             if b == b'\\' {
                 let esc = *self
@@ -215,16 +221,37 @@ impl<'a> Parser<'a> {
                     .ok_or_else(|| "unterminated escape sequence".to_string())?;
                 self.pos += 1;
                 match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
+                    b'"' => out.push(b'"'),
+                    b'\\' => out.push(b'\\'),
+                    b'/' => out.push(b'/'),
+                    b'n' => out.push(b'\n'),
+                    b'r' => out.push(b'\r'),
+                    b't' => out.push(b'\t'),
+                    b'b' => out.push(0x08),
+                    b'f' => out.push(0x0c),
+                    b'u' => {
+                        let end = self
+                            .pos
+                            .checked_add(4)
+                            .ok_or_else(|| "unterminated \\u escape".to_string())?;
+                        let hex = self
+                            .src
+                            .get(self.pos..end)
+                            .ok_or_else(|| "unterminated \\u escape".to_string())?;
+                        let hex_str = std::str::from_utf8(hex)
+                            .map_err(|_| "invalid \\u escape".to_string())?;
+                        let code = u32::from_str_radix(hex_str, 16)
+                            .map_err(|_| "invalid \\u hex digits".to_string())?;
+                        let ch = char::from_u32(code)
+                            .ok_or_else(|| "invalid unicode scalar value in \\u escape".to_string())?;
+                        let mut enc = [0u8; 4];
+                        out.extend_from_slice(ch.encode_utf8(&mut enc).as_bytes());
+                        self.pos = end;
+                    }
                     _ => return Err(format!("unsupported escape '\\{}'", esc as char)),
                 }
             } else {
-                out.push(b as char);
+                out.push(b);
             }
         }
         Err("unterminated JSON string".to_string())
@@ -247,11 +274,21 @@ impl<'a> Parser<'a> {
         Ok(JsonValue::Number(s.to_string()))
     }
 
+    fn enter_container(&mut self) -> Result<(), String> {
+        if self.depth >= MAX_JSON_DEPTH {
+            return Err("JSON nesting depth exceeded".to_string());
+        }
+        self.depth += 1;
+        Ok(())
+    }
+
     fn parse_array(&mut self) -> Result<JsonValue, String> {
+        self.enter_container()?;
         self.consume(b'[')?;
         let mut items = Vec::new();
         if self.peek() == Some(b']') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(JsonValue::Array(items));
         }
         loop {
@@ -262,6 +299,7 @@ impl<'a> Parser<'a> {
                 }
                 Some(b']') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(JsonValue::Array(items));
                 }
                 _ => return Err("expected ',' or ']' in array".to_string()),
@@ -270,10 +308,12 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_object(&mut self) -> Result<JsonValue, String> {
+        self.enter_container()?;
         self.consume(b'{')?;
         let mut map = BTreeMap::new();
         if self.peek() == Some(b'}') {
             self.pos += 1;
+            self.depth -= 1;
             return Ok(JsonValue::Object(map));
         }
         loop {
@@ -287,6 +327,7 @@ impl<'a> Parser<'a> {
                 }
                 Some(b'}') => {
                     self.pos += 1;
+                    self.depth -= 1;
                     return Ok(JsonValue::Object(map));
                 }
                 _ => return Err("expected ',' or '}' in object".to_string()),
@@ -304,4 +345,23 @@ pub fn parse_json(input: &str) -> Result<JsonValue, String> {
         return Err(format!("trailing bytes at position {}", parser.pos));
     }
     Ok(val)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_excessive_nesting_depth() {
+        let deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+        assert!(parse_json(&deep).is_err());
+    }
+
+    #[test]
+    fn parses_multibyte_utf8_and_unicode_escape() {
+        let val = parse_json("{\"label\":\"café\",\"esc\":\"caf\\u00e9\"}").unwrap();
+        assert_eq!(val.get_str("label").unwrap(), "café");
+        assert_eq!(val.get_str("esc").unwrap(), "café");
+    }
 }

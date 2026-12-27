@@ -169,8 +169,16 @@ impl CausalFastPath {
             }
         }
 
+        let expected_inv = tx.payload.invariant_id().as_u32();
+        if tx.prior_object.invariant_id != expected_inv
+            || tx.next_object.invariant_id != expected_inv
+            || tx.next_object.ownership != tx.prior_object.ownership
+        {
+            return Err(CausalError::StaleObjectVersion);
+        }
+
         if tx.next_object.id != tx.prior_object.id
-            || tx.next_object.version != tx.prior_object.version + 1
+            || tx.prior_object.version.checked_add(1) != Some(tx.next_object.version)
         {
             return Err(CausalError::StaleObjectVersion);
         }

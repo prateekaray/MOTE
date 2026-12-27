@@ -134,7 +134,9 @@ impl FinalityEngine {
                     continue;
                 }
                 if let Some(prev) = seen_votes.get(&vote.folder_id) {
-                    if prev.block_height == vote.block_height && prev.block_hash != vote.block_hash
+                    if prev.block_height == vote.block_height
+                        && prev.block_hash != vote.block_hash
+                        && bad_ids.insert(vote.folder_id, ()).is_none()
                     {
                         equivocators.push(EquivocationEvidence {
                             folder_id: vote.folder_id,
@@ -142,7 +144,6 @@ impl FinalityEngine {
                             vote_a: (*prev).clone(),
                             vote_b: vote.clone(),
                         });
-                        bad_ids.insert(vote.folder_id, ());
                     }
                 } else {
                     seen_votes.insert(vote.folder_id, vote);
@@ -253,6 +254,16 @@ mod tests {
             block_hash: b_fork,
             state_root: root,
             signature: kps[3].sign(&m_b).unwrap(),
+        });
+        // Third conflicting vote from the same equivocator must NOT double-slash!
+        let b_fork2 = domain_hash(b"BLK", &[b"fork2"]);
+        let m_c = FolderVote::sign_message(1, &b_fork2, &root);
+        votes.push(FolderVote {
+            folder_id: ids[3],
+            block_height: 1,
+            block_hash: b_fork2,
+            state_root: root,
+            signature: kps[3].sign(&m_c).unwrap(),
         });
 
         let out = engine.finalize_round(1, b_hash, root, &votes).unwrap();

@@ -105,6 +105,35 @@ impl EquivocationEvidence {
     }
 }
 
+/// Computes `floor(a * b / denom)` without intermediate `u128` overflow (`denom > 0`).
+fn mul_div_u128(a: u128, b: u128, denom: u128) -> u128 {
+    if denom == 0 {
+        return 0;
+    }
+    let prod = mote_kernel::predicate::u256_mul(a, b);
+    // Binary long division on U256 / u128 (exact, zero overflow, zero unsafe).
+    let mut rem: u128 = 0;
+    let mut q_lo: u128 = 0;
+    for i in (0..128).rev() {
+        let bit = (prod.hi >> i) & 1;
+        let carry = rem >> 127;
+        rem = (rem << 1) | bit;
+        if carry != 0 || rem >= denom {
+            rem = rem.wrapping_sub(denom);
+        }
+    }
+    for i in (0..128).rev() {
+        let bit = (prod.lo >> i) & 1;
+        let carry = rem >> 127;
+        rem = (rem << 1) | bit;
+        if carry != 0 || rem >= denom {
+            rem = rem.wrapping_sub(denom);
+            q_lo |= 1u128 << i;
+        }
+    }
+    q_lo
+}
+
 /// Applies Regime 1 (Equivocation): correlated slash `min(1.0, 3.0 * p) * B_i` and `F_i = 0`.
 ///
 /// `equivocating_weight` is the combined weight of all equivocating Folders in the incident,
@@ -117,15 +146,13 @@ pub fn apply_equivocation_slash(
     if total_weight == 0 {
         return Err(SlashError::ZeroTotalWeight);
     }
-    // p in ppm = floor(equivocating_weight * 1_000_000 / total_weight).
-    let p_ppm = equivocating_weight
-        .saturating_mul(PPM_DENOM)
-        .min(total_weight.saturating_mul(PPM_DENOM))
-        / total_weight;
+    let capped_eq = equivocating_weight.min(total_weight);
+    // p in ppm = floor(capped_eq * 1_000_000 / total_weight), exact for all u128 inputs.
+    let p_ppm = mul_div_u128(capped_eq, PPM_DENOM, total_weight);
     // Correlated slash: min(1.0, 3.0 * p). At p >= 334_000 ppm (33.4%), 3 * p = 1_002_000 -> 100%.
     let slash_ppm = p_ppm.saturating_mul(3).min(PPM_DENOM);
 
-    let bond_slashed = folder.lp_bond_b.saturating_mul(slash_ppm) / PPM_DENOM;
+    let bond_slashed = mul_div_u128(folder.lp_bond_b, slash_ppm, PPM_DENOM);
     let fee_burned = folder.burned_fee_f;
 
     folder.lp_bond_b = folder.lp_bond_b.saturating_sub(bond_slashed);
@@ -209,7 +236,7 @@ pub fn verify_omission_fraud_proof(proof: &OmissionFraudProof) -> Result<(), Sla
     }
     // Check strict consecutive slot ordering.
     for pair in proof.omitted_slots.windows(2) {
-        if pair[1] != pair[0] + 1 {
+        if pair[0].checked_add(1) != Some(pair[1]) {
             return Err(SlashError::InvalidOmissionProof(
                 "omitted slots are not consecutive",
             ));
@@ -217,7 +244,10 @@ pub fn verify_omission_fraud_proof(proof: &OmissionFraudProof) -> Result<(), Sla
     }
     // Offered fee must be >= 2x median slot fee for every omitted slot.
     for &median in &proof.median_slot_fees {
-        if proof.intent_fee < median.saturating_mul(2) || median == 0 {
+        let min_fee = median.checked_mul(2).ok_or(SlashError::InvalidOmissionProof(
+            "median slot fee overflow",
+        ))?;
+        if proof.intent_fee < min_fee || median == 0 {
             return Err(SlashError::InvalidOmissionProof(
                 "intent fee must be >= 2x positive median slot fee",
             ));
@@ -263,7 +293,7 @@ pub fn apply_censorship_slash(
     proof: &OmissionFraudProof,
 ) -> Result<SlashReport, SlashError> {
     verify_omission_fraud_proof(proof)?;
-    let bond_slashed = folder.lp_bond_b.saturating_mul(CENSORSHIP_SLASH_PPM) / PPM_DENOM;
+    let bond_slashed = mul_div_u128(folder.lp_bond_b, CENSORSHIP_SLASH_PPM, PPM_DENOM);
     let new_fee = folder.burned_fee_f / 2;
     let fee_burned = folder.burned_fee_f.saturating_sub(new_fee);
 
@@ -388,5 +418,40 @@ mod tests {
         // 4x decay over 10 epochs is strictly stronger than normal 1x decay over 10 epochs.
         let normal_f = decay_burned_fees(1_000_000, 10, false);
         assert!(f.burned_fee_f < normal_f);
+    }
+
+    #[test]
+    fn slashing_handles_huge_u128_bonds_and_rejects_omission_overflow() {
+        // Huge bond > u128::MAX / PPM_DENOM must slash accurately via 256-bit math.
+        let huge = (u128::MAX / 20) * 10;
+        let mut f = FolderState::new(domain_hash(b"F", &[b"whale"]), huge, 10_000);
+        let rep = apply_equivocation_slash(&mut f, huge / 10, huge).unwrap();
+        assert_eq!(rep.slash_ppm, 300_000);
+        let expected_slash = (huge / 10) * 3;
+        assert_eq!(rep.bond_slashed, expected_slash);
+
+        let mut wit_kp = PqKeypair::from_seed([0x77u8; 32], 2).unwrap();
+        let intent_id = domain_hash(b"INTENT", &[b"overflow"]);
+        let intent_fee = u128::MAX;
+        let wit_sig = wit_kp
+            .sign(&GossipWitness::sign_message(&intent_id, intent_fee, u64::MAX - 3))
+            .unwrap();
+        let bad_slot_proof = OmissionFraudProof {
+            intent_id,
+            intent_fee,
+            omitted_slots: vec![u64::MAX - 3, u64::MAX - 2, u64::MAX - 1, u64::MAX],
+            median_slot_fees: vec![u128::MAX, u128::MAX, u128::MAX, u128::MAX],
+            lower_fee_included: vec![IncludedTxRecord {
+                slot: u64::MAX,
+                fee_paid: 1,
+                tx_hash: domain_hash(b"TX", &[b"1"]),
+            }],
+            gossip_witnesses: vec![GossipWitness {
+                witness_pk: wit_kp.public_key(),
+                observed_slot: u64::MAX - 3,
+                signature: wit_sig,
+            }],
+        };
+        assert!(verify_omission_fraud_proof(&bad_slot_proof).is_err());
     }
 }

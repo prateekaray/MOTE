@@ -577,8 +577,20 @@ impl StarkProof {
     }
 }
 
-/// Verifies a flat power-of-two Merkle authentication path against `root`.
-fn verify_flat_path(index: usize, leaf_digest: &Digest, path: &[Digest], root: &Digest) -> bool {
+/// Verifies a flat power-of-two Merkle authentication path of exact height `expected_depth` against `root`.
+fn verify_flat_path(
+    index: usize,
+    expected_depth: usize,
+    leaf_digest: &Digest,
+    path: &[Digest],
+    root: &Digest,
+) -> bool {
+    if path.len() != expected_depth || expected_depth >= usize::BITS as usize {
+        return false;
+    }
+    if index >= (1usize << expected_depth) {
+        return false;
+    }
     let mut node = merkle_leaf_hash(index as u64, leaf_digest);
     let mut idx = index;
     for sibling in path {
@@ -710,13 +722,16 @@ pub fn verify_stark_proof(proof: &StarkProof) -> Result<(), VerifierError> {
         row_neg_ext.extend_from_slice(&q.trace_neg);
         row_neg_ext.push(q.trace_t3_prev_neg);
 
+        let base_depth = DOMAIN_SIZE.trailing_zeros() as usize;
         if !verify_flat_path(
             pos_idx,
+            base_depth,
             &hash_fp_row(&row_pos_ext),
             &q.trace_path_pos,
             &proof.trace_root,
         ) || !verify_flat_path(
             neg_idx,
+            base_depth,
             &hash_fp_row(&row_neg_ext),
             &q.trace_path_neg,
             &proof.trace_root,
@@ -727,11 +742,13 @@ pub fn verify_stark_proof(proof: &StarkProof) -> Result<(), VerifierError> {
         // Verify quotient Merkle openings.
         if !verify_flat_path(
             pos_idx,
+            base_depth,
             &hash_fp_row(&[q.quotient_pos]),
             &q.quotient_path_pos,
             &proof.quotient_root,
         ) || !verify_flat_path(
             neg_idx,
+            base_depth,
             &hash_fp_row(&[q.quotient_neg]),
             &q.quotient_path_neg,
             &proof.quotient_root,
@@ -794,13 +811,16 @@ pub fn verify_stark_proof(proof: &StarkProof) -> Result<(), VerifierError> {
                 if folded != expected_from_opening {
                     return Err(VerifierError::FriCheckFailed);
                 }
+                let fri_depth = next_domain_size.trailing_zeros() as usize;
                 if !verify_flat_path(
                     pair_idx,
+                    fri_depth,
                     &hash_fp_row(&[opening.value]),
                     &opening.path,
                     &proof.fri_roots[round],
                 ) || !verify_flat_path(
                     pair_idx + next_half,
+                    fri_depth,
                     &hash_fp_row(&[opening.twin_value]),
                     &opening.twin_path,
                     &proof.fri_roots[round],
@@ -1133,6 +1153,12 @@ pub fn verify_quorum_cert(
     if qc.total_weight == 0 || qc.signer_ids.is_empty() {
         return Err(VerifierError::QuorumFailed("empty quorum"));
     }
+    let mut seen_signers = std::collections::BTreeSet::new();
+    for sid in &qc.signer_ids {
+        if !seen_signers.insert(sid) {
+            return Err(VerifierError::QuorumFailed("duplicate signer_id in QC"));
+        }
+    }
     if qc.signed_weight > qc.total_weight {
         return Err(VerifierError::QuorumFailed("signed weight exceeds total weight"));
     }
@@ -1246,8 +1272,11 @@ pub fn verify_block_proof<B: ProofBackend>(
     if block.genesis_root != *expected_genesis {
         return Err(VerifierError::BlockLinkageInvalid("genesis root mismatch"));
     }
+    if block.total_txs < block.block_txs {
+        return Err(VerifierError::BlockLinkageInvalid("total_txs < block_txs"));
+    }
     if let Some((prev_h, prev_state, prev_proof_hash)) = expected_prev {
-        if block.height != prev_h + 1 {
+        if prev_h.checked_add(1) != Some(block.height) {
             return Err(VerifierError::BlockLinkageInvalid("non-consecutive block height"));
         }
         if block.prev_state_root != *prev_state {
@@ -1256,8 +1285,16 @@ pub fn verify_block_proof<B: ProofBackend>(
         if block.prev_block_proof_hash != *prev_proof_hash {
             return Err(VerifierError::BlockLinkageInvalid("prev_block_proof_hash mismatch"));
         }
-    } else if block.height == 0 && block.prev_block_proof_hash != Digest::ZERO {
-        return Err(VerifierError::BlockLinkageInvalid("genesis block must have zero prev hash"));
+    } else if block.height == 0 {
+        if block.prev_block_proof_hash != Digest::ZERO {
+            return Err(VerifierError::BlockLinkageInvalid("genesis block must have zero prev hash"));
+        }
+        if block.prev_state_root != block.genesis_root {
+            return Err(VerifierError::BlockLinkageInvalid("genesis prev_state_root != genesis_root"));
+        }
+        if block.total_txs != block.block_txs {
+            return Err(VerifierError::BlockLinkageInvalid("genesis total_txs != block_txs"));
+        }
     }
 
     let header = block.header_hash();
@@ -1382,5 +1419,12 @@ mod tests {
             ..qc
         };
         assert!(verify_quorum_cert(&qc_ok, 1, &header, &root).is_ok());
+
+        // Duplicate signer_ids must be rejected.
+        let qc_dup = FoldedQuorumCert {
+            signer_ids: vec![signer, signer],
+            ..qc_ok
+        };
+        assert!(verify_quorum_cert(&qc_dup, 1, &header, &root).is_err());
     }
 }

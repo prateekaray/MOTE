@@ -322,14 +322,108 @@ fn cmd_init(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-fn cmd_check(args: &[String]) -> Result<(), String> {
-    let path_str = args
-        .first()
-        .ok_or_else(|| "usage: mote check <file.lean>".to_string())?;
-    let path = Path::new(path_str);
-    let source = fs::read_to_string(path)
-        .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
+fn strip_lean_comments(source: &str) -> Vec<(usize, String)> {
+    let bytes = source.as_bytes();
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut line_no = 1usize;
+    let mut block_depth = 0usize;
+    let mut in_line_comment = false;
+    let mut in_string = false;
+    let mut i = 0usize;
 
+    while i < bytes.len() {
+        let b = bytes[i];
+        let next = bytes.get(i + 1).copied();
+
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+                out.push((line_no, std::mem::take(&mut cur)));
+                line_no += 1;
+            }
+            i += 1;
+            continue;
+        }
+
+        if block_depth > 0 {
+            if b == b'/' && next == Some(b'-') {
+                block_depth += 1;
+                i += 2;
+                continue;
+            }
+            if b == b'-' && next == Some(b'/') {
+                block_depth -= 1;
+                cur.push(' ');
+                i += 2;
+                continue;
+            }
+            if b == b'\n' {
+                out.push((line_no, std::mem::take(&mut cur)));
+                line_no += 1;
+            }
+            i += 1;
+            continue;
+        }
+
+        if in_string {
+            if b == b'\\' && i + 1 < bytes.len() {
+                if bytes[i + 1] == b'\n' {
+                    out.push((line_no, std::mem::take(&mut cur)));
+                    line_no += 1;
+                }
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_string = false;
+                cur.push(' ');
+            } else if b == b'\n' {
+                out.push((line_no, std::mem::take(&mut cur)));
+                line_no += 1;
+            }
+            i += 1;
+            continue;
+        }
+
+        if b == b'-' && next == Some(b'-') {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'/' && next == Some(b'-') {
+            block_depth = 1;
+            cur.push(' ');
+            i += 2;
+            continue;
+        }
+        if b == b'"' {
+            in_string = true;
+            cur.push(' ');
+            i += 1;
+            continue;
+        }
+        if b == b'\n' {
+            out.push((line_no, std::mem::take(&mut cur)));
+            line_no += 1;
+            i += 1;
+            continue;
+        }
+
+        if let Some(ch) = source[i..].chars().next() {
+            cur.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if !cur.is_empty() {
+        out.push((line_no, cur));
+    }
+    out
+}
+
+fn audit_lean_source(source: &str) -> (Vec<String>, Vec<String>) {
     let forbidden = [
         "sorryAx",
         "sorry",
@@ -341,46 +435,29 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
     ];
     let mut violations = Vec::new();
     let mut theorems = Vec::new();
-    let mut in_block_comment = false;
 
-    for (line_idx, raw_line) in source.lines().enumerate() {
-        let mut line = raw_line;
-        if in_block_comment {
-            if let Some(end) = line.find("-/") {
-                in_block_comment = false;
-                line = &line[end + 2..];
-            } else {
-                continue;
-            }
-        }
-        if let Some(start) = line.find("/-") {
-            if let Some(end) = line[start..].find("-/") {
-                let mut cleaned = String::from(&line[..start]);
-                cleaned.push_str(&line[start + end + 2..]);
-                if let Some(t) = extract_theorem_name(&cleaned) {
-                    theorems.push(t);
-                }
-                for tok in &forbidden {
-                    if contains_word(&cleaned, tok) {
-                        violations.push(format!("line {}: forbidden token '{}'", line_idx + 1, tok.trim()));
-                    }
-                }
-                continue;
-            } else {
-                in_block_comment = true;
-                line = &line[..start];
-            }
-        }
-        let code = line.split("--").next().unwrap_or("");
-        if let Some(t) = extract_theorem_name(code) {
+    for (line_no, code) in strip_lean_comments(source) {
+        if let Some(t) = extract_theorem_name(&code) {
             theorems.push(t);
         }
         for tok in &forbidden {
-            if contains_word(code, tok) {
-                violations.push(format!("line {}: forbidden token '{}'", line_idx + 1, tok.trim()));
+            if contains_word(&code, tok) {
+                violations.push(format!("line {line_no}: forbidden token '{}'", tok.trim()));
             }
         }
     }
+    (theorems, violations)
+}
+
+fn cmd_check(args: &[String]) -> Result<(), String> {
+    let path_str = args
+        .first()
+        .ok_or_else(|| "usage: mote check <file.lean>".to_string())?;
+    let path = Path::new(path_str);
+    let source = fs::read_to_string(path)
+        .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
+
+    let (theorems, violations) = audit_lean_source(&source);
 
     if !violations.is_empty() {
         return Err(format!(
@@ -408,13 +485,27 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
         for thm in &theorems {
             temp_src.push_str(&format!("#print axioms Mote.{thm}\n"));
         }
-        let tmp_path = env::temp_dir().join("mote_axiom_check.lean");
-        fs::write(&tmp_path, temp_src).map_err(|e| format!("failed writing temp lean file: {e}"))?;
-        let output = Command::new("lean")
-            .arg(&tmp_path)
-            .output()
-            .map_err(|e| format!("failed executing lean: {e}"))?;
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_path = env::temp_dir().join(format!(
+            "mote_axiom_check_{}_{nanos}.lean",
+            std::process::id()
+        ));
+        let mut f = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| format!("failed creating temp lean file: {e}"))?;
+        if let Err(e) = f.write_all(temp_src.as_bytes()).and_then(|()| f.flush()) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(format!("failed writing temp lean file: {e}"));
+        }
+        drop(f);
+        let output = Command::new("lean").arg(&tmp_path).output();
         let _ = fs::remove_file(&tmp_path);
+        let output = output.map_err(|e| format!("failed executing lean: {e}"))?;
 
         let stdout = String::from_utf8_lossy(&output.stdout);
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -1155,4 +1246,31 @@ fn simulate_censorship() -> Result<(), String> {
         "  Ethereum PoS         : 0% automated slash (requires social-layer UASF recovery; all tx types impacted)"
     );
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn audit_lean_source_catches_line_comment_bypass_and_nested_comments() {
+        // `-- /-` must NOT open a block comment that hides `sorry` on the next line.
+        let bypass = "-- /-\ntheorem sneaky : True := by\n  sorry\n-/\n";
+        let (thms, viols) = audit_lean_source(bypass);
+        assert_eq!(thms, vec!["sneaky".to_string()]);
+        assert_eq!(viols.len(), 1);
+        assert!(viols[0].contains("sorry"));
+
+        // Nested block comments must close cleanly at matching depth.
+        let nested = "/- outer /- inner -/ still comment sorry -/\ntheorem ok_thm : True := trivial\n";
+        let (thms2, viols2) = audit_lean_source(nested);
+        assert_eq!(thms2, vec!["ok_thm".to_string()]);
+        assert!(viols2.is_empty());
+
+        // Code after closing a nested comment is still audited.
+        let after_nested = "/- /- inner -/ -/\naxiom bad : False\n";
+        let (_thms3, viols3) = audit_lean_source(after_nested);
+        assert_eq!(viols3.len(), 1);
+        assert!(viols3[0].contains("axiom"));
+    }
 }

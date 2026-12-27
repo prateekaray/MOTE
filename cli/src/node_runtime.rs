@@ -106,6 +106,9 @@ impl GenesisConfig {
             Digest::from_hex(root_hex).map_err(|e| format!("invalid genesis_state_root: {e}"))?;
         let kappa = val.get_u128_or("kappa", DEFAULT_KAPPA)?;
         let epoch_length_slots = val.get_u64_or("epoch_length_slots", 10)?;
+        if epoch_length_slots == 0 {
+            return Err("epoch_length_slots must be >= 1".to_string());
+        }
         let lp_cooldown_epochs = val.get_u64_or("lp_cooldown_epochs", COOLDOWN_EPOCHS)?;
         let bootnodes = val.get_str_array_or_empty("bootnodes")?;
         let faucet_tmote_amount = val.get_u128_or("faucet_tmote_amount", DEFAULT_FAUCET_TMOTE)?;
@@ -229,6 +232,13 @@ fn unix_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// Maximum queued non-causal intents kept in memory.
+const MAX_PENDING_INTENTS: usize = 1024;
+/// Maximum cached votes kept for equivocation detection.
+const MAX_SEEN_VOTES: usize = 4096;
+/// Maximum slot age retained in `seen_votes`.
+const SEEN_VOTE_RETENTION_HEIGHTS: u64 = 16;
+
 fn folder_id_for_name(name: &str) -> Digest {
     domain_hash(b"MOTE:TESTNET0:FOLDER", &[name.as_bytes()])
 }
@@ -240,6 +250,53 @@ fn folder_keypair_for_name(name: &str, window: u64) -> Result<PqKeypair, String>
     )
     .0;
     PqKeypair::from_seed(seed, 3).map_err(|e| e.to_string())
+}
+
+fn folder_name_for_id(id: &Digest) -> Option<&'static str> {
+    ["folder-1", "folder-2", "folder-3", "chaos"]
+        .into_iter()
+        .find(|name| folder_id_for_name(name) == *id)
+}
+
+fn verify_committee_equivocation(ev: &EquivocationEvidence, current_win: u64) -> bool {
+    let Some(name) = folder_name_for_id(&ev.folder_id) else {
+        return false;
+    };
+    let start = current_win.saturating_sub(4);
+    let end = current_win.saturating_add(1);
+    (0..=4u64).chain(start..=end).any(|w| {
+        folder_keypair_for_name(name, w)
+            .map(|k| ev.verify(&k.public_key()).is_ok())
+            .unwrap_or(false)
+    })
+}
+
+fn is_registered_committee_vote(v: &FolderVote, current_win: u64) -> bool {
+    let Some(name) = folder_name_for_id(&v.folder_id) else {
+        return false;
+    };
+    let msg = FolderVote::sign_message(v.block_height, &v.block_hash, &v.state_root);
+    let start = current_win.saturating_sub(4);
+    let end = current_win.saturating_add(1);
+    (0..=4u64).chain(start..=end).any(|w| {
+        folder_keypair_for_name(name, w)
+            .map(|k| k.public_key().verify(&msg, &v.signature).is_ok())
+            .unwrap_or(false)
+    })
+}
+
+fn has_registered_witness(op: &OmissionFraudProof, current_win: u64) -> bool {
+    let start = current_win.saturating_sub(4);
+    let end = current_win.saturating_add(1);
+    op.gossip_witnesses.iter().any(|gw| {
+        ["folder-1", "folder-2", "folder-3"].into_iter().any(|name| {
+            (0..=4u64).chain(start..=end).any(|w| {
+                folder_keypair_for_name(name, w)
+                    .map(|k| k.public_key() == gw.witness_pk)
+                    .unwrap_or(false)
+            })
+        })
+    })
 }
 
 struct RuntimeShared {
@@ -311,16 +368,20 @@ impl RuntimeShared {
             let mut m = s.meta().clone();
             m.slash_events = m.slash_events.saturating_add(1);
             let _ = s.put_meta(m);
+            let (prev_missed, prev_unbonding, prev_unlock) = s
+                .get_folder(&folder_id)
+                .map(|r| (r.state.missed_epochs, r.unbonding_amount, r.unlock_epoch))
+                .unwrap_or((0, 0, 0));
             let _ = s.put_folder(PersistedFolderRecord {
                 state: FolderState {
                     id: folder_id,
                     lp_bond_b: rem_b,
                     burned_fee_f: rem_f,
-                    missed_epochs: 0,
+                    missed_epochs: prev_missed,
                     slashed: true,
                 },
-                unbonding_amount: 0,
-                unlock_epoch: 0,
+                unbonding_amount: prev_unbonding,
+                unlock_epoch: prev_unlock,
             });
         }
         let evt = format!(
@@ -379,8 +440,14 @@ impl RpcHandler for RuntimeShared {
             Ok(a) => a,
             Err(e) => return (400, format!("{{\"error\":\"{}\"}}", escape_json(&e))),
         };
-        let sender = body.get_str_or("sender", "anonymous").unwrap_or("anonymous");
-        let nonce = body.get_u64_or("nonce", unix_now_secs()).unwrap_or(0);
+        let sender = match body.get_str_or("sender", "anonymous") {
+            Ok(s) => s,
+            Err(e) => return (400, format!("{{\"error\":\"{}\"}}", escape_json(&e))),
+        };
+        let nonce = match body.get_u64_or("nonce", unix_now_secs()) {
+            Ok(n) => n,
+            Err(e) => return (400, format!("{{\"error\":\"{}\"}}", escape_json(&e))),
+        };
         let obj_id = domain_hash(b"MOTE:RPC:OBJ", &[sender.as_bytes()]);
         let pk_hash = domain_hash(b"MOTE:RPC:PK", &[sender.as_bytes()]);
         let nullifier = Nullifier::derive(&pk_hash, &obj_id, nonce);
@@ -426,6 +493,9 @@ impl RpcHandler for RuntimeShared {
 
         if kind != "causal" {
             if let Ok(mut q) = self.pending_intents.lock() {
+                if q.len() >= MAX_PENDING_INTENTS {
+                    q.remove(0);
+                }
                 q.push(msg_id.clone());
             }
         }
@@ -477,7 +547,7 @@ impl RpcHandler for RuntimeShared {
         if let Err(e) = store.put_faucet_record(recipient, rec) {
             return (500, format!("{{\"error\":\"{}\"}}", escape_json(&e.to_string())));
         }
-        let next_allowed = now + self.genesis.faucet_cooldown_secs;
+        let next_allowed = now.saturating_add(self.genesis.faucet_cooldown_secs);
         let resp = format!(
             "{{\"status\":\"ok\",\"recipient\":\"{}\",\"tmote_granted\":{},\"lp_bond_granted\":{},\"tmote_balance\":{},\"lp_bond_balance\":{},\"next_allowed_at_unix\":{}}}",
             escape_json(recipient),
@@ -500,10 +570,14 @@ impl RpcHandler for RuntimeShared {
             Ok(a) if a > 0 => a,
             _ => return (400, "{\"error\":\"positive numeric 'amount' required\"}".to_string()),
         };
-        let pool = body
-            .get_str_or("pool", "tMOTE-tUSDC")
-            .unwrap_or("tMOTE-tUSDC");
-        let folder_name = body.get_str_or("folder", "folder-1").unwrap_or("folder-1");
+        let pool = match body.get_str_or("pool", "tMOTE-tUSDC") {
+            Ok(p) => p,
+            Err(e) => return (400, format!("{{\"error\":\"{}\"}}", escape_json(&e))),
+        };
+        let folder_name = match body.get_str_or("folder", "folder-1") {
+            Ok(f) => f,
+            Err(e) => return (400, format!("{{\"error\":\"{}\"}}", escape_json(&e))),
+        };
         let fid = folder_id_for_name(folder_name);
         let mut updated_b = amount;
         let mut updated_w = 0u128;
@@ -516,7 +590,7 @@ impl RpcHandler for RuntimeShared {
             updated_b = entry.lp_bond_b;
             updated_w = entry.weight(self.genesis.kappa);
             if let Ok(mut s) = self.store.lock() {
-                let unlock_epoch = s.meta().epoch + self.genesis.lp_cooldown_epochs;
+                let unlock_epoch = s.meta().epoch.saturating_add(self.genesis.lp_cooldown_epochs);
                 let _ = s.put_folder(PersistedFolderRecord {
                     state: *entry,
                     unbonding_amount: 0,
@@ -681,14 +755,16 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
                             .map(|b| b.tip_size_bytes() as f64 / 1024.0)
                             .unwrap_or(0.0);
                         if let Ok(mut s) = shared.store.lock() {
-                            let mut meta = s.meta().clone();
-                            meta.slot = resp.slot;
-                            meta.epoch = resp.epoch;
-                            meta.state_root = resp.state_root;
-                            meta.finality_ms = resp.finality_ms;
-                            let _ = s.put_meta(meta);
-                            if let Some(bp) = resp.latest_block_proof {
-                                let _ = s.put_latest_block_proof(bp);
+                            if resp.slot >= s.meta().slot {
+                                let mut meta = s.meta().clone();
+                                meta.slot = resp.slot;
+                                meta.epoch = resp.epoch;
+                                meta.state_root = resp.state_root;
+                                meta.finality_ms = resp.finality_ms;
+                                let _ = s.put_meta(meta);
+                                if let Some(bp) = resp.latest_block_proof {
+                                    let _ = s.put_latest_block_proof(bp);
+                                }
                             }
                         }
                         println!(
@@ -748,11 +824,17 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
                     match frame.topic {
                         GossipTopic::Blocks => {
                             if let Ok(bm) = BlockMessage::decode(&frame.payload) {
-                                if verify_block_proof(&bm.block_proof, &genesis_root, None, &backend)
-                                    .is_ok()
+                                let epoch_len = loop_shared.genesis.epoch_length_slots.max(1);
+                                let slot_ok = bm.block_proof.height.checked_add(1) == Some(bm.slot)
+                                    && bm.epoch == bm.slot / epoch_len;
+                                if slot_ok
+                                    && verify_block_proof(&bm.block_proof, &genesis_root, None, &backend)
+                                        .is_ok()
                                 {
+                                    let mut accepted = false;
                                     if let Ok(mut s) = loop_shared.store.lock() {
                                         if bm.slot > s.meta().slot {
+                                            accepted = true;
                                             let mut m = s.meta().clone();
                                             m.slot = bm.slot;
                                             m.epoch = bm.epoch;
@@ -776,47 +858,62 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
                                             let _ = s.put_latest_block_proof(bm.block_proof.clone());
                                         }
                                     }
-                                    loop_shared.emit_ws(&format!(
-                                        "{{\"event\":\"slot_finalized\",\"slot\":{},\"epoch\":{},\"state_root\":\"{}\",\"finality_ms\":{},\"tip_proof_kb\":{:.2}}}",
-                                        bm.slot,
-                                        bm.epoch,
-                                        bm.block_proof.state_root.short_hex(),
-                                        bm.finality_ms,
-                                        bm.block_proof.tip_size_bytes() as f64 / 1024.0
-                                    ));
+                                    if accepted {
+                                        loop_shared.emit_ws(&format!(
+                                            "{{\"event\":\"slot_finalized\",\"slot\":{},\"epoch\":{},\"state_root\":\"{}\",\"finality_ms\":{},\"tip_proof_kb\":{:.2}}}",
+                                            bm.slot,
+                                            bm.epoch,
+                                            bm.block_proof.state_root.short_hex(),
+                                            bm.finality_ms,
+                                            bm.block_proof.tip_size_bytes() as f64 / 1024.0
+                                        ));
+                                    }
                                 }
                             }
                         }
                         GossipTopic::Votes => {
                             if let Ok(vm) = VoteMessage::decode(&frame.payload) {
+                                let current_win = produced_slots / 6;
+                                let current_height = loop_shared
+                                    .store
+                                    .lock()
+                                    .map(|s| s.meta().slot)
+                                    .unwrap_or(0);
+                                let min_height =
+                                    current_height.saturating_sub(SEEN_VOTE_RETENTION_HEIGHTS);
+                                seen_votes.retain(|(h, _), _| *h >= min_height);
                                 match vm {
                                     VoteMessage::Vote(v) => {
                                         let v = *v;
+                                        if v.block_height < min_height
+                                            || !is_registered_committee_vote(&v, current_win)
+                                        {
+                                            continue;
+                                        }
                                         let key = (v.block_height, v.folder_id);
                                         if let Some(prev_v) = seen_votes.get(&key) {
-                                            if prev_v.block_hash != v.block_hash {
+                                            if prev_v.block_hash != v.block_hash
+                                                || prev_v.state_root != v.state_root
+                                            {
                                                 let ev = EquivocationEvidence {
                                                     folder_id: v.folder_id,
                                                     height: v.block_height,
                                                     vote_a: prev_v.clone(),
                                                     vote_b: v,
                                                 };
-                                                // Verify using canonical chaos/folder window key!
-                                                let check_ok = (0..=4u64).any(|w| {
-                                                    folder_keypair_for_name("chaos", w)
-                                                        .map(|k| ev.verify(&k.public_key()).is_ok())
-                                                        .unwrap_or(false)
-                                                });
-                                                if check_ok {
-                                                    let (eq_w, tot_w, rem_b, rem_f, slashed_b, burned_f) = {
+                                                if verify_committee_equivocation(&ev, current_win) {
+                                                    let (rem_b, rem_f, slashed_b, burned_f) = {
                                                         let Ok(mut fmap) = loop_shared.folders.lock() else {
                                                             continue;
                                                         };
                                                         let tot: u128 = fmap.values().map(|f| f.weight(loop_shared.genesis.kappa)).sum();
                                                         let eq_w = fmap.get(&ev.folder_id).map(|f| f.weight(loop_shared.genesis.kappa)).unwrap_or(0);
                                                         if let Some(target) = fmap.get_mut(&ev.folder_id) {
+                                                            if target.slashed {
+                                                                continue;
+                                                            }
                                                             if let Ok(rep) = apply_equivocation_slash(target, eq_w, tot.max(1)) {
-                                                                (eq_w, tot, rep.remaining_bond_b, rep.remaining_fee_f, rep.bond_slashed, rep.fee_credit_burned)
+                                                                (rep.remaining_bond_b, rep.remaining_fee_f, rep.bond_slashed, rep.fee_credit_burned)
                                                             } else {
                                                                 continue;
                                                             }
@@ -824,7 +921,6 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
                                                             continue;
                                                         }
                                                     };
-                                                    let _ = (eq_w, tot_w);
                                                     loop_shared.record_slash_event("equivocation", ev.folder_id, slashed_b, burned_f, rem_b, rem_f);
                                                     let _ = loop_p2p.publish(
                                                         GossipTopic::Votes,
@@ -833,16 +929,16 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
                                                 }
                                             }
                                         } else {
+                                            if seen_votes.len() >= MAX_SEEN_VOTES {
+                                                if let Some(oldest_key) = seen_votes.keys().next().copied() {
+                                                    seen_votes.remove(&oldest_key);
+                                                }
+                                            }
                                             seen_votes.insert(key, v);
                                         }
                                     }
                                     VoteMessage::Equivocation(ev) => {
-                                        let check_ok = (0..=4u64).any(|w| {
-                                            folder_keypair_for_name("chaos", w)
-                                                .map(|k| ev.verify(&k.public_key()).is_ok())
-                                                .unwrap_or(false)
-                                        });
-                                        if check_ok {
+                                        if verify_committee_equivocation(&ev, current_win) {
                                             if let Ok(mut fmap) = loop_shared.folders.lock() {
                                                 let tot: u128 = fmap.values().map(|f| f.weight(loop_shared.genesis.kappa)).sum();
                                                 let eq_w = fmap.get(&ev.folder_id).map(|f| f.weight(loop_shared.genesis.kappa)).unwrap_or(0);
@@ -858,6 +954,9 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
                                         }
                                     }
                                     VoteMessage::OmissionProof(op) => {
+                                        if !has_registered_witness(&op, current_win) {
+                                            continue;
+                                        }
                                         let cid = folder_id_for_name("chaos");
                                         let maybe_rep = loop_shared.folders.lock().ok().and_then(|mut fmap| {
                                             let target = fmap.get_mut(&cid)?;
@@ -974,16 +1073,34 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
                 }
 
                 let dx_in = 10_000u128;
-                let num = amm_state.reserve_x * amm_state.reserve_y * 10_000;
-                let den = amm_state.reserve_x * 10_000
-                    + dx_in * (10_000 - u128::from(amm_state.fee_bps));
+                let Some(num) = amm_state
+                    .reserve_x
+                    .checked_mul(amm_state.reserve_y)
+                    .and_then(|k| k.checked_mul(10_000))
+                else {
+                    continue;
+                };
+                let Some(den) = amm_state
+                    .reserve_x
+                    .checked_mul(10_000)
+                    .and_then(|a| a.checked_add(dx_in.saturating_mul(10_000 - u128::from(amm_state.fee_bps))))
+                    .filter(|d| *d > 0)
+                else {
+                    continue;
+                };
                 let next_y = num.div_ceil(den);
+                let Some(next_x) = amm_state.reserve_x.checked_add(dx_in) else {
+                    continue;
+                };
                 let next_state = AmmPoolState {
-                    reserve_x: amm_state.reserve_x + dx_in,
+                    reserve_x: next_x,
                     reserve_y: next_y,
                     fee_bps: amm_state.fee_bps,
                     lp_shares: amm_state.lp_shares,
                 };
+                if let Ok(mut q) = loop_shared.pending_intents.lock() {
+                    q.clear();
+                }
                 let next_obj = StateObject {
                     version: amm_obj.version + 1,
                     payload: next_state.encode(),

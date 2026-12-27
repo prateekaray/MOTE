@@ -56,8 +56,8 @@ impl Multiaddr {
             }
         };
         let host = parts[1].to_string();
-        if host.is_empty() {
-            return Err(NetworkError::InvalidMultiaddr("empty host".to_string()));
+        if host.is_empty() || host.chars().any(|c| c.is_whitespace() || c.is_control()) {
+            return Err(NetworkError::InvalidMultiaddr("invalid host".to_string()));
         }
         let port = parts[3].parse::<u16>().map_err(|_| {
             NetworkError::InvalidMultiaddr(format!("invalid port '{}'", parts[3]))
@@ -82,7 +82,11 @@ impl Multiaddr {
         let peer_id = if next_idx == parts.len() {
             None
         } else if next_idx + 2 == parts.len() && parts[next_idx] == "p2p" {
-            Some(parts[next_idx + 1].to_string())
+            let pid = parts[next_idx + 1];
+            if pid.is_empty() || pid.chars().any(|c| c.is_whitespace() || c.is_control()) {
+                return Err(NetworkError::InvalidMultiaddr("invalid peer_id".to_string()));
+            }
+            Some(pid.to_string())
         } else {
             return Err(NetworkError::InvalidMultiaddr(format!(
                 "unexpected trailing segments in '{trimmed}'"

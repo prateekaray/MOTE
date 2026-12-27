@@ -12,7 +12,7 @@ use crate::predicate::{
 };
 use crate::verifier::{
     BlockProof, FoldedQuorumCert, Fp, FriLayerOpening, StarkProof, StarkPublicInputs,
-    StarkQueryOpening, TransitionProof, TRACE_COLS, TRACE_LEN,
+    StarkQueryOpening, TransitionProof, GOLDILOCKS_PRIME, TRACE_COLS, TRACE_LEN,
 };
 
 /// Maximum length allowed for a decoded vector field (defends against OOM on crafted frames).
@@ -408,9 +408,13 @@ impl<'a> Decoder<'a> {
         Ok(Nullifier(self.read_digest()?))
     }
 
-    /// Reads a canonical [`Fp`] field element.
+    /// Reads a strict canonical [`Fp`] field element (rejects values `>= p` to prevent malleability).
     pub fn read_fp(&mut self) -> Result<Fp, CodecError> {
-        Ok(Fp::from_u64(self.read_u64()?))
+        let raw = self.read_u64()?;
+        if raw >= GOLDILOCKS_PRIME {
+            return Err(CodecError::InvalidTag("Fp_non_canonical", 0));
+        }
+        Ok(Fp(raw))
     }
 
     /// Reads a [`MerkleProof`].
@@ -466,7 +470,14 @@ impl<'a> Decoder<'a> {
             let b = self.read_fixed(32)?;
             elem.copy_from_slice(b);
         }
-        let auth_path = read_digest_vec(self, "auth_path")?;
+        let auth_len = self.read_u32()? as usize;
+        if auth_len > usize::from(MAX_MSS_HEIGHT) {
+            return Err(CodecError::LengthLimitExceeded("auth_path", auth_len));
+        }
+        let mut auth_path = Vec::with_capacity(auth_len);
+        for _ in 0..auth_len {
+            auth_path.push(self.read_digest()?);
+        }
         Ok(PqSignature {
             leaf_index,
             wots_sig,
@@ -773,5 +784,30 @@ mod tests {
         assert!(bad.read_pq_public_key().is_ok());
         assert!(bad.read_pq_signature().is_ok());
         assert_eq!(bad.read_state_object(), Err(CodecError::UnexpectedEof));
+    }
+
+    #[test]
+    fn codec_rejects_non_canonical_fp_and_oversized_auth_path() {
+        let mut enc = Encoder::new();
+        enc.write_u64(GOLDILOCKS_PRIME);
+        let bytes = enc.finish();
+        let mut dec = Decoder::new(&bytes);
+        assert_eq!(
+            dec.read_fp(),
+            Err(CodecError::InvalidTag("Fp_non_canonical", 0))
+        );
+
+        let mut enc2 = Encoder::new();
+        enc2.write_u32(0); // leaf_index
+        for _ in 0..crate::pq_sig::WOTS_CHAINS {
+            enc2.write_digest(&Digest::ZERO);
+        }
+        enc2.write_u32((MAX_MSS_HEIGHT as u32) + 1); // oversized auth_path
+        let bad_sig_bytes = enc2.finish();
+        let mut dec2 = Decoder::new(&bad_sig_bytes);
+        assert!(matches!(
+            dec2.read_pq_signature(),
+            Err(CodecError::LengthLimitExceeded(_, _))
+        ));
     }
 }

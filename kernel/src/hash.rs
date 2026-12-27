@@ -369,6 +369,18 @@ pub fn blake3_keyed_hash(key: &[u8; KEY_LEN], data: &[u8]) -> Digest {
     h.finalize()
 }
 
+/// Constant-time byte-slice equality comparison (defends against timing side-channels on MACs).
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// Domain-separated hash over an arbitrary list of byte slices.
 ///
 /// Prefixes each part with its 8-byte little-endian length to avoid concatenation ambiguity.

@@ -121,6 +121,9 @@ pub fn encode_text_frame(text: &str) -> Vec<u8> {
     frame
 }
 
+/// Maximum concurrent WebSocket subscribers held in memory.
+pub const MAX_WS_CLIENTS: usize = 256;
+
 /// Thread-safe WebSocket subscriber hub pushing real-time JSON events to connected clients.
 #[derive(Clone, Default)]
 pub struct WsHub {
@@ -133,11 +136,18 @@ impl WsHub {
         Self::default()
     }
 
-    /// Registers an upgraded WebSocket client socket.
-    pub fn register(&self, stream: TcpStream) {
+    /// Registers an upgraded WebSocket client socket with write timeout.
+    /// Returns `false` if [`MAX_WS_CLIENTS`] is reached.
+    pub fn register(&self, stream: TcpStream) -> bool {
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(500)));
         if let Ok(mut guard) = self.clients.lock() {
+            if guard.len() >= MAX_WS_CLIENTS {
+                return false;
+            }
             guard.push(stream);
+            return true;
         }
+        false
     }
 
     /// Returns the number of active WebSocket clients.

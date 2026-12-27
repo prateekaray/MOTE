@@ -22,10 +22,11 @@ use std::path::{Path, PathBuf};
 
 use mote_consensus::weights::FolderState;
 use mote_kernel::codec::{CodecError, Decoder, Encoder, MAX_CODEC_VEC_LEN};
-use mote_kernel::hash::{blake3_hash, Digest, Nullifier, StateObject};
+use mote_kernel::hash::{blake3_hash, ct_eq, Digest, Nullifier, StateObject};
 use mote_kernel::verifier::BlockProof;
 
 const SNAPSHOT_MAGIC: &[u8; 8] = b"MOTE_DB2";
+const MAX_STORAGE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const WAL_TAG_META: u8 = 1;
 const WAL_TAG_BLOCK: u8 = 2;
 const WAL_TAG_NULLIFIER: u8 = 3;
@@ -343,7 +344,7 @@ impl DbState {
         let body = &bytes[12..body_end];
         let expected_cksum = &bytes[body_end..];
         let computed = blake3_hash(body);
-        if computed.as_bytes() != expected_cksum {
+        if !ct_eq(computed.as_bytes(), expected_cksum) {
             return Err(StorageError::CorruptedSnapshot("BLAKE3 checksum mismatch"));
         }
 
@@ -480,6 +481,12 @@ impl MoteStore {
         let wal_path = dir.join("wal.log");
 
         let mut state = if snapshot_path.exists() {
+            let meta_len = fs::metadata(&snapshot_path)
+                .map_err(|e| StorageError::Io(e.to_string()))?
+                .len();
+            if meta_len > MAX_STORAGE_FILE_BYTES {
+                return Err(StorageError::CorruptedSnapshot("snapshot exceeds max size"));
+            }
             let mut bytes = Vec::new();
             File::open(&snapshot_path)
                 .and_then(|mut f| f.read_to_end(&mut bytes))
@@ -491,44 +498,55 @@ impl MoteStore {
 
         // Replay valid WAL entries; safely ignore any torn/corrupted trailing bytes from a crash.
         let mut replayed = 0usize;
+        let mut wal_had_garbage = false;
         if wal_path.exists() {
-            let mut wal_bytes = Vec::new();
-            File::open(&wal_path)
-                .and_then(|mut f| f.read_to_end(&mut wal_bytes))
-                .map_err(|e| StorageError::Io(e.to_string()))?;
-            let mut pos = 0usize;
-            while pos + 4 + 1 + 32 <= wal_bytes.len() {
-                let len = u32::from_le_bytes([
-                    wal_bytes[pos],
-                    wal_bytes[pos + 1],
-                    wal_bytes[pos + 2],
-                    wal_bytes[pos + 3],
-                ]) as usize;
-                let tag = wal_bytes[pos + 4];
-                let end_payload = match (pos + 5).checked_add(len) {
-                    Some(v) => v,
-                    None => break,
-                };
-                let end_rec = match end_payload.checked_add(32) {
-                    Some(v) => v,
-                    None => break,
-                };
-                if end_rec > wal_bytes.len() {
-                    break; // Torn trailing WAL record from crash.
+            let wal_len = fs::metadata(&wal_path)
+                .map_err(|e| StorageError::Io(e.to_string()))?
+                .len();
+            if wal_len > MAX_STORAGE_FILE_BYTES {
+                wal_had_garbage = true;
+            } else {
+                let mut wal_bytes = Vec::new();
+                File::open(&wal_path)
+                    .and_then(|mut f| f.read_to_end(&mut wal_bytes))
+                    .map_err(|e| StorageError::Io(e.to_string()))?;
+                let mut pos = 0usize;
+                while pos + 4 + 1 + 32 <= wal_bytes.len() {
+                    let len = u32::from_le_bytes([
+                        wal_bytes[pos],
+                        wal_bytes[pos + 1],
+                        wal_bytes[pos + 2],
+                        wal_bytes[pos + 3],
+                    ]) as usize;
+                    let tag = wal_bytes[pos + 4];
+                    let end_payload = match (pos + 5).checked_add(len) {
+                        Some(v) => v,
+                        None => break,
+                    };
+                    let end_rec = match end_payload.checked_add(32) {
+                        Some(v) => v,
+                        None => break,
+                    };
+                    if end_rec > wal_bytes.len() {
+                        break; // Torn trailing WAL record from crash.
+                    }
+                    let payload = &wal_bytes[pos + 5..end_payload];
+                    let cksum = &wal_bytes[end_payload..end_rec];
+                    let mut hash_input = Vec::with_capacity(1 + payload.len());
+                    hash_input.push(tag);
+                    hash_input.extend_from_slice(payload);
+                    if !ct_eq(blake3_hash(&hash_input).as_bytes(), cksum) {
+                        break; // Corrupted trailing WAL record.
+                    }
+                    if state.apply_wal_entry(tag, payload).is_err() {
+                        break;
+                    }
+                    pos = end_rec;
+                    replayed += 1;
                 }
-                let payload = &wal_bytes[pos + 5..end_payload];
-                let cksum = &wal_bytes[end_payload..end_rec];
-                let mut hash_input = Vec::with_capacity(1 + payload.len());
-                hash_input.push(tag);
-                hash_input.extend_from_slice(payload);
-                if blake3_hash(&hash_input).as_bytes() != cksum {
-                    break; // Corrupted trailing WAL record.
+                if pos < wal_bytes.len() {
+                    wal_had_garbage = true;
                 }
-                if state.apply_wal_entry(tag, payload).is_err() {
-                    break;
-                }
-                pos = end_rec;
-                replayed += 1;
             }
         }
 
@@ -546,20 +564,22 @@ impl MoteStore {
             wal_entries_since_checkpoint: replayed,
             state,
         };
-        if !store.snapshot_path.exists() || replayed > 0 {
+        if !store.snapshot_path.exists() || replayed > 0 || wal_had_garbage {
             store.checkpoint()?;
         }
         Ok(store)
     }
 
     fn append_wal(&mut self, tag: u8, payload: &[u8]) -> Result<(), StorageError> {
+        let len_u32 = u32::try_from(payload.len())
+            .map_err(|_| StorageError::CorruptedSnapshot("WAL payload exceeds u32"))?;
         let mut hash_input = Vec::with_capacity(1 + payload.len());
         hash_input.push(tag);
         hash_input.extend_from_slice(payload);
         let cksum = blake3_hash(&hash_input);
 
         self.wal_file
-            .write_all(&(payload.len() as u32).to_le_bytes())
+            .write_all(&len_u32.to_le_bytes())
             .map_err(|e| StorageError::Io(e.to_string()))?;
         self.wal_file
             .write_all(&[tag])
@@ -713,12 +733,17 @@ impl StorageBackend for MoteStore {
             f.sync_all().map_err(|e| StorageError::Io(e.to_string()))?;
         }
         fs::rename(&tmp, &self.snapshot_path).map_err(|e| StorageError::Io(e.to_string()))?;
-        self.wal_file = OpenOptions::new()
+        if let Ok(dir_file) = File::open(&self.dir) {
+            let _ = dir_file.sync_all();
+        }
+        let wal_file = OpenOptions::new()
             .create(true)
             .write(true)
             .truncate(true)
             .open(&self.wal_path)
             .map_err(|e| StorageError::Io(e.to_string()))?;
+        let _ = wal_file.sync_all();
+        self.wal_file = wal_file;
         self.wal_entries_since_checkpoint = 0;
         Ok(())
     }
@@ -779,7 +804,7 @@ mod tests {
             wal.write_all(&[0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02]).unwrap();
         }
 
-        let reopened = MoteStore::open(&dir, meta).unwrap();
+        let mut reopened = MoteStore::open(&dir, meta.clone()).unwrap();
         assert_eq!(reopened.meta().slot, 5);
         assert_eq!(reopened.meta().state_root, domain_hash(b"ROOT", &[b"5"]));
         assert!(reopened.has_nullifier(&null));
@@ -789,6 +814,21 @@ mod tests {
         assert_eq!(f.unbonding_amount, 500_000);
         assert_eq!(reopened.get_faucet_record("alice").tmote_balance, 1_000);
         assert!(reopened.disk_usage_bytes() < 10_000);
+
+        // Write a new entry after torn-WAL recovery and verify it survives a second reopen
+        // (proves checkpoint truncated the trailing garbage bytes).
+        let mut m3 = reopened.meta().clone();
+        m3.slot = 6;
+        m3.state_root = domain_hash(b"ROOT", &[b"6"]);
+        reopened.put_meta(m3).unwrap();
+        drop(reopened);
+
+        let reopened_twice = MoteStore::open(&dir, meta).unwrap();
+        assert_eq!(reopened_twice.meta().slot, 6);
+        assert_eq!(
+            reopened_twice.meta().state_root,
+            domain_hash(b"ROOT", &[b"6"])
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

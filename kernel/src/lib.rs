@@ -14,7 +14,7 @@ pub mod predicate;
 pub mod verifier;
 
 pub use codec::{CodecError, Decoder, Encoder};
-pub use hash::{Digest, MerkleProof, MerkleTree, Nullifier, OwnershipMode, StateObject};
+pub use hash::{ct_eq, Digest, MerkleProof, MerkleTree, Nullifier, OwnershipMode, StateObject};
 pub use pq_sig::{PqError, PqKeypair, PqPublicKey, PqSignature, WOTS_CHAINS};
 pub use predicate::{
     AmmPoolState, InvariantId, LpBondAction, LpBondState, PredicateError, TokenState,

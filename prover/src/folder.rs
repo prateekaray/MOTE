@@ -151,11 +151,12 @@ pub fn fold_quorum_cert(
     let mut val_map: BTreeMap<Digest, &ValidatorEntry> = BTreeMap::new();
     let mut total_weight: u128 = 0;
     for v in validators {
-        val_map.insert(v.id, v);
-        total_weight = total_weight.saturating_add(v.weight);
+        if val_map.insert(v.id, v).is_none() {
+            total_weight = total_weight.saturating_add(v.weight);
+        }
     }
 
-    let mut seen_signers: BTreeMap<Digest, Digest> = BTreeMap::new();
+    let mut seen_signers: BTreeMap<Digest, (Digest, Digest)> = BTreeMap::new();
     let mut signer_ids: Vec<Digest> = Vec::new();
     let mut sig_commitments: Vec<Digest> = Vec::new();
     let mut signed_weight: u128 = 0;
@@ -170,8 +171,8 @@ pub fn fold_quorum_cert(
             .verify(&msg, &vote.signature)
             .map_err(FolderError::InvalidVoteSignature)?;
 
-        if let Some(prev_hash) = seen_signers.get(&vote.folder_id) {
-            if *prev_hash != vote.block_hash {
+        if let Some((prev_hash, prev_root)) = seen_signers.get(&vote.folder_id) {
+            if *prev_hash != vote.block_hash || *prev_root != vote.state_root {
                 return Err(FolderError::EquivocationDetected(vote.folder_id));
             }
             continue;
@@ -183,13 +184,16 @@ pub fn fold_quorum_cert(
             return Err(FolderError::VoteTargetMismatch);
         }
 
-        seen_signers.insert(vote.folder_id, vote.block_hash);
+        seen_signers.insert(vote.folder_id, (vote.block_hash, vote.state_root));
         signer_ids.push(vote.folder_id);
         sig_commitments.push(vote.signature.commitment(&entry.public_key.key_hash(), &msg));
         signed_weight = signed_weight.saturating_add(entry.weight);
     }
 
-    if total_weight == 0 || signed_weight.saturating_mul(3) < total_weight.saturating_mul(2) {
+    if total_weight == 0
+        || mote_kernel::predicate::u256_mul(signed_weight, 3)
+            < mote_kernel::predicate::u256_mul(total_weight, 2)
+    {
         return Err(FolderError::InsufficientQuorum {
             signed: signed_weight,
             total: total_weight,
@@ -253,25 +257,26 @@ where
         |p| p.nullifier_accumulator_root,
     );
 
+    let mut working_store = state_store.clone();
     let mut seen_nullifiers = BTreeSet::new();
     let mut tx_hashes = Vec::with_capacity(transitions.len());
     let mut null_hashes = Vec::with_capacity(transitions.len());
 
-    // Verify every transition sequentially against the evolving StateRoot.
+    // Verify every transition sequentially against the evolving working StateRoot.
     for tx in transitions {
         if !seen_nullifiers.insert(tx.nullifier) {
             return Err(FolderError::DuplicateNullifier);
         }
-        let cur_root = state_store.state_root();
+        let cur_root = working_store.state_root();
         verify_transition(tx, &cur_root, backend).map_err(FolderError::InvalidTransition)?;
-        state_store
+        working_store
             .apply_commitment(tx.leaf_index, tx.next_commitment)
             .map_err(|_| FolderError::StateUpdateFailed)?;
         tx_hashes.push(tx.tx_hash());
         null_hashes.push(tx.nullifier.digest());
     }
 
-    let next_state_root = state_store.state_root();
+    let next_state_root = working_store.state_root();
     let batch_merkle_root = merkle_root_of_digests(&tx_hashes);
     let batch_null_root = merkle_root_of_digests(&null_hashes);
     let next_null_root = domain_hash(
@@ -279,7 +284,7 @@ where
         &[prev_null_root.as_bytes(), batch_null_root.as_bytes()],
     );
     let block_txs = transitions.len() as u64;
-    let total_txs = prev_total_txs + block_txs;
+    let total_txs = prev_total_txs.saturating_add(block_txs);
 
     let header_hash = domain_hash(
         b"MOTE:BLK:V1",
@@ -328,5 +333,137 @@ where
     verify_block_proof(&block, &genesis_root, expected_prev, backend)
         .map_err(FolderError::InvalidPrevBlock)?;
 
+    *state_store = working_store;
     Ok(block)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use crate::stark::HashStarkBackend;
+    use mote_kernel::hash::OwnershipMode;
+    use mote_kernel::hash::StateObject;
+    use mote_kernel::pq_sig::PqKeypair;
+    use mote_kernel::predicate::{InvariantId, TokenState, TransitionPayload};
+
+    #[test]
+    fn duplicate_validator_entries_do_not_inflate_total_weight() {
+        let mut kp1 = PqKeypair::from_seed([0x11u8; 32], 2).unwrap();
+        let kp2 = PqKeypair::from_seed([0x22u8; 32], 2).unwrap();
+        let id1 = domain_hash(b"V", &[b"1"]);
+        let id2 = domain_hash(b"V", &[b"2"]);
+        let bh = domain_hash(b"BH", &[b"1"]);
+        let sr = domain_hash(b"SR", &[b"1"]);
+        let msg = FolderVote::sign_message(0, &bh, &sr);
+        let vote1 = FolderVote {
+            folder_id: id1,
+            block_height: 0,
+            block_hash: bh,
+            state_root: sr,
+            signature: kp1.sign(&msg).unwrap(),
+        };
+        // Duplicate entry for id1 must not inflate total_weight from 100 to 150.
+        let validators = vec![
+            ValidatorEntry {
+                id: id1,
+                public_key: kp1.public_key(),
+                weight: 50,
+            },
+            ValidatorEntry {
+                id: id1,
+                public_key: kp1.public_key(),
+                weight: 50,
+            },
+            ValidatorEntry {
+                id: id2,
+                public_key: kp2.public_key(),
+                weight: 50,
+            },
+        ];
+        // Still fails quorum (50/100 < 2/3), and proves total_weight == 100 via error or second vote.
+        assert!(matches!(
+            fold_quorum_cert(&validators, &[vote1], 0, bh, sr),
+            Err(FolderError::InsufficientQuorum {
+                signed: 50,
+                total: 100
+            })
+        ));
+    }
+
+    #[test]
+    fn fold_block_leaves_state_store_unchanged_on_failure() {
+        let mut store = LocalStateStore::new_default().unwrap();
+        let mut user_kp = PqKeypair::from_seed([0x33u8; 32], 2).unwrap();
+        let state = TokenState {
+            balance_a: 100,
+            balance_b: 0,
+            total_supply: 100,
+        };
+        let obj = StateObject {
+            id: domain_hash(b"OBJ", &[b"1"]),
+            owner: user_kp.key_hash(),
+            invariant_id: InvariantId::TokenConservation.as_u32(),
+            ownership: OwnershipMode::Owned,
+            version: 0,
+            payload: state.encode(),
+        };
+        let genesis_root = store.put_object(0, obj.clone()).unwrap();
+        let next_state = TokenState {
+            balance_a: 80,
+            balance_b: 20,
+            total_supply: 100,
+        };
+        let next_obj = StateObject {
+            version: 1,
+            payload: next_state.encode(),
+            ..obj.clone()
+        };
+        let witness = store.build_witness(0).unwrap();
+        let null = mote_kernel::hash::Nullifier::derive(&user_kp.key_hash(), &obj.id, 0);
+        let msg = domain_hash(
+            b"MOTE:SIGN_TX:V1",
+            &[
+                &InvariantId::TokenConservation.as_u32().to_le_bytes(),
+                obj.id.as_bytes(),
+                obj.commitment().as_bytes(),
+                next_obj.commitment().as_bytes(),
+                null.digest().as_bytes(),
+                &10u64.to_le_bytes(),
+            ],
+        );
+        let sig = user_kp.sign(&msg).unwrap();
+        let tx = crate::stark::prove_transition(
+            &witness,
+            next_obj.commitment(),
+            TransitionPayload::Token {
+                prior: state,
+                next: next_state,
+                fee_burned: 0,
+            },
+            OwnershipMode::Owned,
+            10,
+            &user_kp.public_key(),
+            &sig,
+        )
+        .unwrap();
+
+        let kp_v = PqKeypair::from_seed([0x44u8; 32], 2).unwrap();
+        let vals = vec![ValidatorEntry {
+            id: domain_hash(b"V", &[b"1"]),
+            public_key: kp_v.public_key(),
+            weight: 100,
+        }];
+        let res = fold_block(
+            genesis_root,
+            None,
+            &mut store,
+            &[tx],
+            &vals,
+            &HashStarkBackend,
+            |_, _, _| vec![], // Forces InsufficientQuorum after tx application on working_store.
+        );
+        assert!(res.is_err());
+        assert_eq!(store.state_root(), genesis_root);
+    }
 }

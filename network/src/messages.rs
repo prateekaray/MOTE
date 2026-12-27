@@ -373,7 +373,7 @@ impl GossipFrame {
         enc.finish()
     }
 
-    /// Decodes a gossip frame and validates its canonical `msg_id`.
+    /// Decodes a gossip frame and verifies its canonical `msg_id`.
     pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
         let mut dec = Decoder::new(bytes);
         let t = dec.read_u8()?;
@@ -383,6 +383,13 @@ impl GossipFrame {
         let msg_id = dec.read_digest()?;
         let payload = dec.read_bytes()?;
         dec.ensure_finished()?;
+        let expected_id = domain_hash(
+            b"MOTE:GOSSIP_ID:V1",
+            &[&[topic as u8], sender_id.as_bytes(), &payload],
+        );
+        if msg_id != expected_id {
+            return Err(CodecError::InvalidTag("GossipFrame_msg_id", 0));
+        }
         Ok(Self {
             topic,
             sender_id,
@@ -546,4 +553,22 @@ pub trait TransportBackend {
 
     /// Number of currently connected peers.
     fn peer_count(&self) -> usize;
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gossip_frame_rejects_spoofed_msg_id() {
+        let sender = domain_hash(b"PEER", &[b"1"]);
+        let mut frame = GossipFrame::new(GossipTopic::Intents, sender, b"hello".to_vec());
+        let ok_bytes = frame.encode();
+        assert!(GossipFrame::decode(&ok_bytes).is_ok());
+
+        frame.msg_id.0[0] ^= 0xFF;
+        let bad_bytes = frame.encode();
+        assert!(GossipFrame::decode(&bad_bytes).is_err());
+    }
 }
