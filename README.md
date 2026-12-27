@@ -21,7 +21,7 @@ Mote is a post-quantum, stateless blockchain protocol that deletes the on-chain 
 
 Run Mote directly in any phone or desktop browser with **zero VPS and zero backend servers**:
 
-- **Live Deployment:** *Pending Vercel deployment (connect the Vercel plugin to publish `web/` from `prateekaray/MOTE`).*
+- **Live Deployment (GitHub Pages):** https://prateekaray.github.io/MOTE/ *(Vercel-ready via [vercel.json](vercel.json) as well)*
 - **What Runs in Your Browser (`web/` + `mote-wasm`):**
   - Pure-Rust `mote_wasm_bg.wasm` (**324 KB**, compiled from `kernel/`, `prover/`, and `consensus/` with zero external crates)
   - Post-quantum WOTS+/MSS wallet creation (`mote1...`), real Goldilocks STARK/FRI proving, and genesis-to-tip `BlockProof` verification in milliseconds
