@@ -1,0 +1,23 @@
+[package]
+name = "mote-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency WebAssembly bindings for Mote kernel, prover, and PoF consensus"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+mote-kernel = { path = "../kernel" }
+mote-prover = { path = "../prover" }
+mote-consensus = { path = "../consensus" }
+
+[lints.rust]
+missing_docs = "warn"
+
+[lints.clippy]
+all = "warn"
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"

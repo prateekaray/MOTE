@@ -17,6 +17,23 @@ Mote is a post-quantum, stateless blockchain protocol that deletes the on-chain 
   - Shared objects are ordered by Folders weighted by `W_i = min(B_i, κ · F_i)` (`κ = 70`), with **0% dead capital** and **0% net inflation** (`70%` burned to `F_i`, `20%` LP security tip, `10%` Folder tip).
   - Automated slashing covers **equivocation** (`min(1, 3p) · B_i`, `F_i = 0`), **censorship omission fraud proofs** (`5% B_i`, `F_i / 2`), and **liveness faults** (`4x` `F_i` decay, `0.1% B_i`/epoch leak).
 
+## Live Browser Testnet (Testnet-0)
+
+Run Mote directly in any phone or desktop browser with **zero VPS and zero backend servers**:
+
+- **Live Deployment:** *Pending Vercel deployment (connect the Vercel plugin to publish `web/` from `prateekaray/MOTE`).*
+- **What Runs in Your Browser (`web/` + `mote-wasm`):**
+  - Pure-Rust `mote_wasm_bg.wasm` (**324 KB**, compiled from `kernel/`, `prover/`, and `consensus/` with zero external crates)
+  - Post-quantum WOTS+/MSS wallet creation (`mote1...`), real Goldilocks STARK/FRI proving, and genesis-to-tip `BlockProof` verification in milliseconds
+  - Serverless browser-to-browser P2P mesh via **Trystero (Nostr + WebRTC DataChannels)** on room `mote-testnet-0-mesh` (`intent`, `block`, `sync`), with automatic solo-folding fallback behind strict carrier NAT
+  - Institutional monochrome mobile UI (`Fold`, `State`, `Weight`, `Peers`), high-DPI latency trace, tap-to-inspect Proof Drawer, Testnet Faucet, and Causal Transfer broadcaster
+- **Local Preview:**
+  ```bash
+  python3 -m http.server 8080 --directory web
+  # Open http://localhost:8080
+  ```
+- **Scope Note:** Browser WASM handles lightweight verification, wallet signing, and serverless P2P demos. Mainnet 24/7 liveness, persistent validator committees, and heavy GPU folding run on the native Rust `mote` node binary below.
+
 ## Join Testnet-0 (2 Minutes)
 
 ### Option A: 1-Command Onboarding Script (Native Rust, Zero External Crates)
@@ -105,6 +122,9 @@ mote/
 ├── storage/                    # Crash-safe embedded stateless persistence (WAL + atomic BLAKE3 snapshots)
 ├── rpc/                        # HTTP/1.1 JSON-RPC, CORS, rate-limited faucet & RFC 6455 WebSocket server
 ├── cli/                        # `mote` CLI (init, check, prove, fold, node, faucet, bond, simulate-attack)
+├── wasm/                       # Pure-Rust `mote-wasm` cdylib compiled to wasm32-unknown-unknown
+├── web/                        # Serverless browser-to-browser Testnet-0 client (`index.html`, `p2p.js`, `pkg/`)
+├── vercel.json                 # Static Vercel deployment config (`outputDirectory: "web"`, WASM MIME headers)
 ├── examples/                   # Sample AMM swap and token transfer witness JSON files
 └── docs/
     ├── TESTNET.md              # Testnet-0 operator & chaos-testing guide

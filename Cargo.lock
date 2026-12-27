@@ -57,3 +57,12 @@ dependencies = [
  "mote-consensus",
  "mote-kernel",
 ]
+
+[[package]]
+name = "mote-wasm"
+version = "0.2.0-testnet"
+dependencies = [
+ "mote-consensus",
+ "mote-kernel",
+ "mote-prover",
+]
