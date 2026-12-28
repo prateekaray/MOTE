@@ -986,6 +986,13 @@ pub fn verify_transition<B: ProofBackend>(
         return Err(VerifierError::StateWitnessInvalid);
     }
 
+    // Reject zero-delta transitions to prevent identical-commitment nullifier replay.
+    if tx.next_commitment == tx.prior_commitment {
+        return Err(VerifierError::PublicInputMismatch(
+            "next_commitment must differ from prior_commitment",
+        ));
+    }
+
     // 2. Check invariant identifier consistency.
     if tx.payload.invariant_id() != tx.invariant_id {
         return Err(VerifierError::PublicInputMismatch("payload invariant mismatch"));

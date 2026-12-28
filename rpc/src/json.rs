@@ -240,16 +240,47 @@ impl<'a> Parser<'a> {
                             .ok_or_else(|| "unterminated \\u escape".to_string())?;
                         let hex_str = std::str::from_utf8(hex)
                             .map_err(|_| "invalid \\u escape".to_string())?;
-                        let code = u32::from_str_radix(hex_str, 16)
+                        let code = u16::from_str_radix(hex_str, 16)
                             .map_err(|_| "invalid \\u hex digits".to_string())?;
-                        let ch = char::from_u32(code)
-                            .ok_or_else(|| "invalid unicode scalar value in \\u escape".to_string())?;
+                        self.pos = end;
+                        let ch = if (0xD800..=0xDBFF).contains(&code) {
+                            if self.src.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                return Err("missing low surrogate".to_string());
+                            }
+                            self.pos += 2;
+                            let low_end = self
+                                .pos
+                                .checked_add(4)
+                                .ok_or_else(|| "unterminated low surrogate".to_string())?;
+                            let low_hex = self
+                                .src
+                                .get(self.pos..low_end)
+                                .ok_or_else(|| "unterminated low surrogate".to_string())?;
+                            let low_str = std::str::from_utf8(low_hex)
+                                .map_err(|_| "invalid low surrogate".to_string())?;
+                            let low = u16::from_str_radix(low_str, 16)
+                                .map_err(|_| "invalid low surrogate hex".to_string())?;
+                            if !(0xDC00..=0xDFFF).contains(&low) {
+                                return Err("invalid low surrogate range".to_string());
+                            }
+                            self.pos = low_end;
+                            let combined = 0x10000
+                                + ((u32::from(code) - 0xD800) << 10)
+                                + (u32::from(low) - 0xDC00);
+                            char::from_u32(combined)
+                                .ok_or_else(|| "invalid unicode scalar".to_string())?
+                        } else {
+                            char::from_u32(u32::from(code)).ok_or_else(|| {
+                                "invalid unicode scalar value in \\u escape".to_string()
+                            })?
+                        };
                         let mut enc = [0u8; 4];
                         out.extend_from_slice(ch.encode_utf8(&mut enc).as_bytes());
-                        self.pos = end;
                     }
                     _ => return Err(format!("unsupported escape '\\{}'", esc as char)),
                 }
+            } else if b < 0x20 {
+                return Err("unescaped control character in JSON string".to_string());
             } else {
                 out.push(b);
             }
@@ -320,6 +351,9 @@ impl<'a> Parser<'a> {
             let key = self.parse_string()?;
             self.consume(b':')?;
             let val = self.parse_value()?;
+            if map.contains_key(&key) {
+                return Err(format!("duplicate JSON object key '{key}'"));
+            }
             map.insert(key, val);
             match self.peek() {
                 Some(b',') => {
@@ -360,8 +394,13 @@ mod tests {
 
     #[test]
     fn parses_multibyte_utf8_and_unicode_escape() {
-        let val = parse_json("{\"label\":\"café\",\"esc\":\"caf\\u00e9\"}").unwrap();
+        let val = parse_json("{\"label\":\"café\",\"esc\":\"caf\\u00e9\",\"pair\":\"\\uD83D\\uDE00\"}").unwrap();
         assert_eq!(val.get_str("label").unwrap(), "café");
         assert_eq!(val.get_str("esc").unwrap(), "café");
+        assert_eq!(val.get_str("pair").unwrap(), "😀");
+
+        // Duplicate object keys and raw control characters must be rejected.
+        assert!(parse_json("{\"a\":1,\"a\":2}").is_err());
+        assert!(parse_json("{\"a\":\"bad\nline\"}").is_err());
     }
 }

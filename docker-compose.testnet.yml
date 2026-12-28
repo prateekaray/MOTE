@@ -30,7 +30,7 @@ services:
     ports:
       - "9000:9000/udp"
       - "9000:9000/tcp"
-      - "8545:8545"
+      - "127.0.0.1:8545:8545"
     volumes:
       - folder1-data:/data
     networks:
@@ -65,7 +65,7 @@ services:
     ports:
       - "9001:9001/udp"
       - "9001:9001/tcp"
-      - "8546:8546"
+      - "127.0.0.1:8546:8546"
     volumes:
       - folder2-data:/data
     networks:
@@ -100,7 +100,7 @@ services:
     ports:
       - "9002:9002/udp"
       - "9002:9002/tcp"
-      - "8547:8547"
+      - "127.0.0.1:8547:8547"
     volumes:
       - folder3-data:/data
     networks:
@@ -131,7 +131,7 @@ services:
       - --data-dir
       - /data
     ports:
-      - "8548:8548"
+      - "127.0.0.1:8548:8548"
     volumes:
       - light-data:/data
     networks:

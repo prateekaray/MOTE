@@ -140,31 +140,36 @@ pub fn init_genesis_impl(genesis_json: &str) -> Result<String, String> {
     }
 
     let (_store, canonical_root, _amm_obj, amm_state) = build_canonical_genesis()?;
-    if let Ok(expected_hex) = val.get_str("genesis_state_root") {
-        let expected =
-            Digest::from_hex(expected_hex).map_err(|e| format!("invalid genesis_state_root: {e}"))?;
-        if expected != canonical_root {
-            return Err(format!(
-                "genesis_state_root mismatch: JSON has {expected}, kernel derived {canonical_root}"
-            ));
-        }
+    let expected_hex = val.get_str("genesis_state_root")?;
+    let expected =
+        Digest::from_hex(expected_hex).map_err(|e| format!("invalid genesis_state_root: {e}"))?;
+    if expected != canonical_root {
+        return Err(format!(
+            "genesis_state_root mismatch: JSON has {expected}, kernel derived {canonical_root}"
+        ));
     }
 
-    if let Some(JsonValue::Object(invs)) = val.as_object()?.get("whitelisted_invariants") {
-        for inv in [
-            InvariantId::TokenConservation,
-            InvariantId::AmmConstantProduct,
-            InvariantId::LpCooldownBond,
-        ] {
-            if let Some(JsonValue::Str(expected_hex)) = invs.get(inv.name()) {
-                let actual = inv.digest().to_hex();
-                if expected_hex != &actual {
-                    return Err(format!(
-                        "invariant '{}' digest mismatch: expected {expected_hex}, kernel has {actual}",
-                        inv.name()
-                    ));
-                }
-            }
+    let invs = match val.as_object()?.get("whitelisted_invariants") {
+        Some(JsonValue::Object(map)) => map,
+        _ => return Err("missing or invalid 'whitelisted_invariants' object".to_string()),
+    };
+    for inv in [
+        InvariantId::TokenConservation,
+        InvariantId::AmmConstantProduct,
+        InvariantId::LpCooldownBond,
+    ] {
+        let Some(JsonValue::Str(expected_hex)) = invs.get(inv.name()) else {
+            return Err(format!(
+                "missing or non-string whitelisted_invariants entry '{}'",
+                inv.name()
+            ));
+        };
+        let actual = inv.digest().to_hex();
+        if expected_hex != &actual {
+            return Err(format!(
+                "invariant '{}' digest mismatch: expected {expected_hex}, kernel has {actual}",
+                inv.name()
+            ));
         }
     }
 
@@ -229,13 +234,23 @@ pub fn prove_and_submit_transition_impl(
         s.copy_from_slice(entropy);
         s
     } else {
-        domain_hash(b"MOTE:WASM:DEFAULT_SEED", &[invariant.as_bytes()]).0
+        return Err("missing 32-byte CSPRNG entropy or seed_hex".to_string());
     };
 
     let fee = val.get_u64_or("fee", 100)?;
     let slot = val.get_u64_or("slot", 0)?;
     let prev_slot_txs = val.get_u64_or("total_txs", slot)?;
+    let ots_index = val.get_u64_or("ots_index", 0)?;
+    let max_leaves = 1u64 << DEFAULT_MSS_HEIGHT;
+    if ots_index >= max_leaves {
+        return Err("OTS keypair exhausted; rotate PQ wallet key".to_string());
+    }
     let mut user_kp = PqKeypair::from_seed(seed, DEFAULT_MSS_HEIGHT).map_err(|e| e.to_string())?;
+    // Advance stateful MSS cursor to requested leaf index to prevent WOTS+ leaf reuse.
+    for i in 0..ots_index {
+        let skip_msg = domain_hash(b"MOTE:WASM:OTS_SKIP", &[&i.to_le_bytes()]);
+        user_kp.sign(&skip_msg).map_err(|e| e.to_string())?;
+    }
     let pk = user_kp.public_key();
     let backend = HashStarkBackend;
 
@@ -245,7 +260,12 @@ pub fn prove_and_submit_transition_impl(
             let balance_a = val.get_u128_or("prior_balance_a", 100)?;
             let balance_b = val.get_u128_or("prior_balance_b", 0)?;
             let amount = val.get_u128_or("amount", 10)?;
-            let total_supply = val.get_u128_or("total_supply", balance_a.saturating_add(balance_b))?;
+            let total_supply = val.get_u128_or(
+                "total_supply",
+                balance_a
+                    .checked_add(balance_b)
+                    .ok_or_else(|| "token total_supply overflow".to_string())?,
+            )?;
             if amount > balance_a {
                 return Err("insufficient balance_a for causal transfer".to_string());
             }
@@ -254,9 +274,12 @@ pub fn prove_and_submit_transition_impl(
                 balance_b,
                 total_supply,
             };
+            let next_b = balance_b
+                .checked_add(amount)
+                .ok_or_else(|| "balance_b overflow".to_string())?;
             let next = TokenState {
                 balance_a: balance_a - amount,
-                balance_b: balance_b.saturating_add(amount),
+                balance_b: next_b,
                 total_supply,
             };
             let obj_label = val.get_str_or("object_id", "browser-causal")?;
@@ -496,8 +519,11 @@ pub fn prove_and_submit_transition_impl(
                 current_epoch: cur_epoch,
                 is_slashed: false,
             };
+            let next_active = prior_active
+                .checked_add(amount)
+                .ok_or_else(|| "LP bond active_bond overflow".to_string())?;
             let next = LpBondState {
-                active_bond: prior_active.saturating_add(amount),
+                active_bond: next_active,
                 unbonding_amount: 0,
                 unlock_epoch: 0,
                 current_epoch: cur_epoch,
@@ -575,10 +601,21 @@ pub fn prove_and_submit_transition_impl(
     }
 }
 
+/// Maximum raw input size accepted across the WASM boundary (`2 MiB`).
+const MAX_WASM_INPUT_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum hex-encoded proof string length accepted (`4 MiB`).
+const MAX_WASM_HEX_LEN: usize = 4 * 1024 * 1024;
+
 /// Runs the real `mote-kernel` transition verifier on a serialized transition payload.
 pub fn verify_transition_impl(transition_json: &str) -> Result<String, String> {
+    if transition_json.len() > MAX_WASM_INPUT_BYTES {
+        return Err("transition JSON exceeds max allowed size".to_string());
+    }
     let val = parse_json(transition_json).map_err(|e| format!("invalid transition JSON: {e}"))?;
     let tx_hex = val.get_str("tx_hex")?;
+    if tx_hex.len() > MAX_WASM_HEX_LEN {
+        return Err("tx_hex exceeds max allowed size".to_string());
+    }
     let state_root_hex = val.get_str("state_root")?;
     let expected_root =
         Digest::from_hex(state_root_hex).map_err(|e| format!("invalid state_root: {e}"))?;
@@ -613,16 +650,24 @@ pub fn verify_transition_impl(transition_json: &str) -> Result<String, String> {
     }
 }
 
-/// Verifies a folded `BlockProof` from the canonical `mote-testnet-0` genesis root.
+/// Verifies a folded `BlockProof` pinned strictly against the canonical `mote-testnet-0` genesis root.
 pub fn verify_genesis_to_tip_impl(block_proof_json: &str) -> Result<String, String> {
+    if block_proof_json.len() > MAX_WASM_INPUT_BYTES {
+        return Err("block_proof JSON exceeds max allowed size".to_string());
+    }
     let val = parse_json(block_proof_json).map_err(|e| format!("invalid block_proof JSON: {e}"))?;
     let blk_hex = val.get_str("block_hex")?;
-    let expected_genesis = if let Ok(g_hex) = val.get_str("genesis_root") {
-        Digest::from_hex(g_hex).map_err(|e| format!("invalid genesis_root: {e}"))?
-    } else {
-        build_canonical_genesis()?.1
-    };
-    let slot_hint = val.get_u64_or("slot", 1)?;
+    if blk_hex.len() > MAX_WASM_HEX_LEN {
+        return Err("block_hex exceeds max allowed size".to_string());
+    }
+    let canonical_genesis = build_canonical_genesis()?.1;
+    if let Ok(g_hex) = val.get_str("genesis_root") {
+        let supplied =
+            Digest::from_hex(g_hex).map_err(|e| format!("invalid genesis_root: {e}"))?;
+        if supplied != canonical_genesis {
+            return Err("genesis_root does not match canonical mote-testnet-0 genesis".to_string());
+        }
+    }
     let raw = from_hex(blk_hex)?;
     let mut dec = Decoder::new(&raw);
     let block: BlockProof = dec
@@ -634,21 +679,26 @@ pub fn verify_genesis_to_tip_impl(block_proof_json: &str) -> Result<String, Stri
     let backend = HashStarkBackend;
     let tip_kb = block.tip_size_bytes() as f64 / 1024.0;
     let full_kb = block.full_proof_size_bytes() as f64 / 1024.0;
-    match verify_block_proof(&block, &expected_genesis, None, &backend) {
-        Ok(()) => Ok(format!(
-            "{{\"valid\":true,\"genesis_root\":\"{}\",\"state_root\":\"{}\",\"height\":{},\"slot\":{},\"epoch\":{},\"block_txs\":{},\"total_txs\":{},\"tip_size_kb\":{:.2},\"full_size_kb\":{:.2},\"quorum_signed\":\"{}\",\"quorum_total\":\"{}\"}}",
-            block.genesis_root,
-            block.state_root,
-            block.height,
-            slot_hint.max(block.height.saturating_add(1)),
-            slot_hint.max(block.height.saturating_add(1)) / 10,
-            block.block_txs,
-            block.total_txs,
-            tip_kb,
-            full_kb,
-            block.quorum_cert.signed_weight,
-            block.quorum_cert.total_weight,
-        )),
+    match verify_block_proof(&block, &canonical_genesis, None, &backend) {
+        Ok(()) => {
+            // Derive slot and epoch strictly from the verified block height (never trust caller slot_hint).
+            let verified_slot = block.height.saturating_add(1);
+            let verified_epoch = verified_slot / 10;
+            Ok(format!(
+                "{{\"valid\":true,\"genesis_root\":\"{}\",\"state_root\":\"{}\",\"height\":{},\"slot\":{},\"epoch\":{},\"block_txs\":{},\"total_txs\":{},\"tip_size_kb\":{:.2},\"full_size_kb\":{:.2},\"quorum_signed\":\"{}\",\"quorum_total\":\"{}\"}}",
+                block.genesis_root,
+                block.state_root,
+                block.height,
+                verified_slot,
+                verified_epoch,
+                block.block_txs,
+                block.total_txs,
+                tip_kb,
+                full_kb,
+                block.quorum_cert.signed_weight,
+                block.quorum_cert.total_weight,
+            ))
+        }
         Err(e) => Ok(format!(
             "{{\"valid\":false,\"genesis_root\":\"{}\",\"state_root\":\"{}\",\"tip_size_kb\":{:.2},\"full_size_kb\":{:.2},\"error\":\"{}\"}}",
             block.genesis_root,
@@ -707,7 +757,15 @@ mod wasm_abi {
     }
 
     fn store_result(json: String) -> i32 {
-        let len = json.len() as i32;
+        let Ok(len) = i32::try_from(json.len()) else {
+            let fallback = "{\"__error\":\"result exceeds i32::MAX\"}".to_string();
+            let flen = fallback.len() as i32;
+            RESULT_BUF.with(|buf| {
+                *buf.borrow_mut() = fallback.into_bytes();
+            });
+            let _ = flen;
+            return -1;
+        };
         RESULT_BUF.with(|buf| {
             *buf.borrow_mut() = json.into_bytes();
         });
@@ -716,12 +774,15 @@ mod wasm_abi {
 
     fn store_err(err: String) -> i32 {
         let payload = format!("{{\"__error\":\"{}\"}}", escape_json(&err));
-        store_result(payload);
+        let _ = store_result(payload);
         -1
     }
 
     #[no_mangle]
     pub extern "C" fn mote_alloc(len: usize) -> *mut u8 {
+        if len == 0 || len > MAX_WASM_INPUT_BYTES {
+            return std::ptr::null_mut();
+        }
         let mut buf = Vec::<u8>::with_capacity(len);
         let ptr = buf.as_mut_ptr();
         std::mem::forget(buf);
@@ -730,7 +791,7 @@ mod wasm_abi {
 
     #[no_mangle]
     pub unsafe extern "C" fn mote_dealloc(ptr: *mut u8, len: usize) {
-        if !ptr.is_null() {
+        if !ptr.is_null() && len > 0 && len <= MAX_WASM_INPUT_BYTES {
             drop(Vec::from_raw_parts(ptr, 0, len));
         }
     }
@@ -749,8 +810,8 @@ mod wasm_abi {
         if len == 0 {
             return Ok("");
         }
-        if ptr.is_null() {
-            return Err("null input pointer".to_string());
+        if ptr.is_null() || len > MAX_WASM_INPUT_BYTES {
+            return Err("invalid input pointer or length".to_string());
         }
         let slice = std::slice::from_raw_parts(ptr, len);
         std::str::from_utf8(slice).map_err(|_| "input is not valid UTF-8".to_string())
@@ -797,11 +858,10 @@ mod wasm_abi {
             Ok(v) => v,
             Err(e) => return store_err(e),
         };
-        let entropy = if !ent_ptr.is_null() && ent_len == 32 {
-            std::slice::from_raw_parts(ent_ptr, ent_len)
-        } else {
-            &[]
-        };
+        if ent_ptr.is_null() || ent_len != 32 {
+            return store_err("expected 32-byte CSPRNG entropy".to_string());
+        }
+        let entropy = std::slice::from_raw_parts(ent_ptr, ent_len);
         match prove_and_submit_transition_impl(inv, payload, entropy) {
             Ok(json) => store_result(json),
             Err(e) => store_err(e),
@@ -897,5 +957,41 @@ mod tests {
         let fold_capped = compute_folder_weight_impl(100_000.0, 1_000.0);
         assert!(fold_capped.contains("\"cap_status\":\"FOLD-CAPPED\""));
         assert!(fold_capped.contains("\"effective_weight\":70000"));
+    }
+
+    #[test]
+    fn wasm_blocks_genesis_override_slot_spoof_missing_entropy_and_ots_exhaustion() {
+        let seed = [0x55u8; 32];
+
+        // 1. Missing genesis_state_root or whitelisted_invariants must fail closed.
+        assert!(init_genesis_impl("{\"chain_id\":\"mote-testnet-0\"}").is_err());
+
+        // 2. Missing 32-byte entropy and no seed_hex must fail closed (no static fallback key).
+        assert!(prove_and_submit_transition_impl("token", "{\"amount\":5}", &[]).is_err());
+
+        // 3. Exhausted OTS leaf index must fail closed.
+        assert!(prove_and_submit_transition_impl(
+            "token",
+            "{\"amount\":5,\"ots_index\":8}",
+            &seed
+        )
+        .is_err());
+
+        // 4. Non-canonical genesis_root override and spoofed slot_hint must be rejected/ignored.
+        let amm_res =
+            prove_and_submit_transition_impl("amm", "{\"dx_in\":10000,\"slot\":0}", &seed)
+                .unwrap();
+        let amm_val = parse_json(&amm_res).unwrap();
+        let blk_hex = amm_val.get_str("block_proof_hex").unwrap();
+
+        let fake_gen = format!(
+            "{{\"genesis_root\":\"{}\",\"slot\":999999,\"block_hex\":\"{blk_hex}\"}}",
+            "aa".repeat(32)
+        );
+        assert!(verify_genesis_to_tip_impl(&fake_gen).is_err());
+
+        let spoof_slot = format!("{{\"slot\":999999,\"block_hex\":\"{blk_hex}\"}}");
+        let verified = verify_genesis_to_tip_impl(&spoof_slot).unwrap();
+        assert!(verified.contains("\"slot\":1,"));
     }
 }

@@ -252,6 +252,9 @@ impl<'a> Parser<'a> {
                         _ => return Err(format!("unsupported escape '\\{}'", esc as char)),
                     }
                 }
+                c if c < 0x20 => {
+                    return Err("unescaped control character in JSON string".to_string());
+                }
                 c => out.push(c),
             }
         }
@@ -294,6 +297,9 @@ impl<'a> Parser<'a> {
             let key = self.parse_string()?;
             self.consume(b':')?;
             let val = self.parse_value()?;
+            if map.contains_key(&key) {
+                return Err(format!("duplicate JSON object key '{key}'"));
+            }
             map.insert(key, val);
             match self.peek() {
                 Some(b',') => self.pos += 1,

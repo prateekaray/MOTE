@@ -525,6 +525,7 @@ pub fn check_lp_cooldown_bond(
             if next.active_bond != expected_active
                 || next.unbonding_amount != expected_unbonding
                 || next.unlock_epoch < min_unlock
+                || next.unlock_epoch > min_unlock
                 || next.is_slashed != prior.is_slashed
             {
                 return Err(PredicateError::CooldownViolation(
@@ -568,7 +569,12 @@ pub fn check_lp_cooldown_bond(
                 .ok_or(PredicateError::CooldownViolation(
                     "slash amount exceeds total slashable bond",
                 ))?;
-            if next_total != expected_next || !next.is_slashed || next.unlock_epoch != prior.unlock_epoch {
+            if next_total != expected_next
+                || !next.is_slashed
+                || next.unlock_epoch != prior.unlock_epoch
+                || next.active_bond > prior.active_bond
+                || next.unbonding_amount > prior.unbonding_amount
+            {
                 return Err(PredicateError::CooldownViolation(
                     "invalid slash transition accounting",
                 ));

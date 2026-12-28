@@ -189,6 +189,9 @@ impl PqPublicKey {
 
     /// Verifies a post-quantum signature over `message`.
     pub fn verify(&self, message: &Digest, sig: &PqSignature) -> Result<(), PqError> {
+        if self.tree_height == 0 || self.tree_height > MAX_MSS_HEIGHT {
+            return Err(PqError::InvalidTreeHeight(self.tree_height));
+        }
         let max_leaves = 1u32
             .checked_shl(u32::from(self.tree_height))
             .ok_or(PqError::InvalidTreeHeight(self.tree_height))?;

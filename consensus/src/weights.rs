@@ -74,10 +74,38 @@ pub struct FeeSplit {
     pub folder_tip: u128,
 }
 
+/// Computes `floor(a * b / denom)` without intermediate `u128` overflow (`denom > 0`).
+pub(crate) fn mul_div_u128(a: u128, b: u128, denom: u128) -> u128 {
+    if denom == 0 {
+        return 0;
+    }
+    let prod = mote_kernel::predicate::u256_mul(a, b);
+    let mut rem: u128 = 0;
+    let mut q_lo: u128 = 0;
+    for i in (0..128).rev() {
+        let bit = (prod.hi >> i) & 1;
+        let carry = rem >> 127;
+        rem = (rem << 1) | bit;
+        if carry != 0 || rem >= denom {
+            rem = rem.wrapping_sub(denom);
+        }
+    }
+    for i in (0..128).rev() {
+        let bit = (prod.lo >> i) & 1;
+        let carry = rem >> 127;
+        rem = (rem << 1) | bit;
+        if carry != 0 || rem >= denom {
+            rem = rem.wrapping_sub(denom);
+            q_lo |= 1u128 << i;
+        }
+    }
+    q_lo
+}
+
 /// Splits `total_fee` with exact integer conservation (`burned + lp_tip + folder_tip == total_fee`).
 pub fn compute_fee_split(total_fee: u128) -> FeeSplit {
-    let lp_tip = total_fee.saturating_mul(20) / 100;
-    let folder_tip = total_fee.saturating_mul(10) / 100;
+    let lp_tip = mul_div_u128(total_fee, 20, 100);
+    let folder_tip = mul_div_u128(total_fee, 10, 100);
     let burned = total_fee.saturating_sub(lp_tip).saturating_sub(folder_tip);
     FeeSplit {
         burned,
@@ -89,17 +117,29 @@ pub fn compute_fee_split(total_fee: u128) -> FeeSplit {
 /// Applies deterministic fixed-point exponential decay to `burned_fee_f`.
 ///
 /// When `accelerated_liveness_penalty` is `true`, decay runs at `4x` the normal rate per epoch.
+/// Uses O(log n) binary exponentiation and 256-bit arithmetic to avoid overflow and loop DoS.
 pub fn decay_burned_fees(
     mut burned_fee_f: u128,
     epochs: u64,
     accelerated_liveness_penalty: bool,
 ) -> u128 {
-    let steps_per_epoch = if accelerated_liveness_penalty { 4 } else { 1 };
-    for _ in 0..epochs {
-        for _ in 0..steps_per_epoch {
-            burned_fee_f = burned_fee_f.saturating_mul(DAILY_DECAY_NUM) / DECAY_DENOM;
+    let mut exp = if accelerated_liveness_penalty {
+        epochs.saturating_mul(4)
+    } else {
+        epochs
+    };
+    let mut base = DAILY_DECAY_NUM;
+    let mut factor = DECAY_DENOM;
+    while exp > 0 {
+        if exp & 1 == 1 {
+            factor = mul_div_u128(factor, base, DECAY_DENOM);
+        }
+        exp >>= 1;
+        if exp > 0 {
+            base = mul_div_u128(base, base, DECAY_DENOM);
         }
     }
+    burned_fee_f = mul_div_u128(burned_fee_f, factor, DECAY_DENOM);
     burned_fee_f
 }
 
@@ -160,5 +200,14 @@ mod tests {
         let after_90_acc = decay_burned_fees(initial, 90, true);
         let expected_acc = 62_500_000u128;
         assert!(after_90_acc.abs_diff(expected_acc) < 1_000_000);
+
+        // Overflow-safe fee split at u128::MAX (no saturating_mul clamping distortion).
+        let big = compute_fee_split(u128::MAX);
+        assert_eq!(big.burned + big.lp_tip + big.folder_tip, u128::MAX);
+        assert!(big.lp_tip > u128::MAX / 10);
+        assert!(big.folder_tip > u128::MAX / 20);
+
+        // Huge epoch count terminates immediately via O(log n) binary exponentiation.
+        assert_eq!(decay_burned_fees(initial, 1_000_000, true), 0);
     }
 }

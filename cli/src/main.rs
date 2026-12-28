@@ -130,10 +130,10 @@ fn has_flag(args: &[String], flag: &str) -> bool {
 }
 
 fn http_post_json(rpc_url: &str, path: &str, body: &str) -> Result<(u16, String), String> {
-    let stripped = rpc_url
-        .strip_prefix("http://")
-        .or_else(|| rpc_url.strip_prefix("https://"))
-        .unwrap_or(rpc_url);
+    if rpc_url.starts_with("https://") {
+        return Err("https:// RPC endpoints are not supported by the pure-Rust CLI client (refusing plaintext downgrade)".to_string());
+    }
+    let stripped = rpc_url.strip_prefix("http://").unwrap_or(rpc_url);
     let host_port = stripped.split('/').next().unwrap_or(stripped);
     let addr = if host_port.contains(':') {
         host_port.to_string()
@@ -153,6 +153,7 @@ fn http_post_json(rpc_url: &str, path: &str, body: &str) -> Result<(u16, String)
         .map_err(|e| format!("failed sending RPC request: {e}"))?;
     let mut raw = String::new();
     stream
+        .take(1024 * 1024)
         .read_to_string(&mut raw)
         .map_err(|e| format!("failed reading RPC response: {e}"))?;
     let status = raw
@@ -397,6 +398,19 @@ fn strip_lean_comments(source: &str) -> Vec<(usize, String)> {
             i += 2;
             continue;
         }
+        if b == b'\'' {
+            // Skip Lean char literal (e.g., '"', '\'', '\n') without entering string mode.
+            if i + 2 < bytes.len() && bytes[i + 1] == b'\\' && bytes.get(i + 3) == Some(&b'\'') {
+                cur.push(' ');
+                i += 4;
+                continue;
+            }
+            if i + 2 < bytes.len() && bytes[i + 2] == b'\'' {
+                cur.push(' ');
+                i += 3;
+                continue;
+            }
+        }
         if b == b'"' {
             in_string = true;
             cur.push(' ');
@@ -428,10 +442,16 @@ fn audit_lean_source(source: &str) -> (Vec<String>, Vec<String>) {
         "sorryAx",
         "sorry",
         "admit",
-        "axiom ",
-        "unsafe ",
-        "extern ",
+        "axiom",
+        "unsafe",
+        "extern",
         "implemented_by",
+        "native_decide",
+        "ofReduceBool",
+        "ofReduceNat",
+        "trustCompiler",
+        "opaque",
+        "partial",
     ];
     let mut violations = Vec::new();
     let mut theorems = Vec::new();
@@ -442,7 +462,7 @@ fn audit_lean_source(source: &str) -> (Vec<String>, Vec<String>) {
         }
         for tok in &forbidden {
             if contains_word(&code, tok) {
-                violations.push(format!("line {line_no}: forbidden token '{}'", tok.trim()));
+                violations.push(format!("line {line_no}: forbidden token '{tok}'"));
             }
         }
     }
@@ -756,7 +776,7 @@ fn run_devnet_folding(blocks: usize, txs_per_block: usize) -> Result<(BlockProof
     for i in 0..txs_per_block {
         let mut seed = [0u8; 32];
         seed[0] = 0x30;
-        seed[1] = i as u8;
+        seed[1..9].copy_from_slice(&(i as u64).to_le_bytes());
         let kp = PqKeypair::from_seed(seed, 5).map_err(|e| e.to_string())?;
         let state = AmmPoolState {
             reserve_x: 1_000_000 + (i as u128) * 10_000,
@@ -887,6 +907,9 @@ fn cmd_fold(args: &[String]) -> Result<(), String> {
         .map_err(|_| "invalid --txs-per-block integer".to_string())?;
     if blocks == 0 || blocks > 24 {
         return Err("--blocks must be between 1 and 24 for devnet MSS key budget".to_string());
+    }
+    if txs_per_block == 0 || txs_per_block > 256 {
+        return Err("--txs-per-block must be between 1 and 256".to_string());
     }
 
     let (tip, genesis_root, total_txs, sync_ms, raw_bytes) =
@@ -1272,5 +1295,14 @@ mod tests {
         let (_thms3, viols3) = audit_lean_source(after_nested);
         assert_eq!(viols3.len(), 1);
         assert!(viols3[0].contains("axiom"));
+
+        // Char literal `'"'` must NOT enter string mode and hide following `sorry` / `axiom\t` / `native_decide`.
+        let char_bypass = "def q : Char := '\"'\naxiom\tfoo : False\ntheorem t : True := by native_decide\n";
+        let (_thms4, viols4) = audit_lean_source(char_bypass);
+        assert!(viols4.iter().any(|v| v.contains("axiom")));
+        assert!(viols4.iter().any(|v| v.contains("native_decide")));
+
+        // CLI RPC client must refuse silently downgrading https:// to plaintext HTTP.
+        assert!(http_post_json("https://example.com", "/faucet", "{}").is_err());
     }
 }

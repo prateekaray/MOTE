@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -117,7 +117,7 @@ struct SharedState {
     peer_id: Digest,
     peers: Mutex<BTreeMap<Digest, PeerConn>>,
     seen: Mutex<SeenCache>,
-    event_tx: Sender<NetworkEvent>,
+    event_tx: mpsc::SyncSender<NetworkEvent>,
     sync_provider: Mutex<Option<Arc<dyn SyncProvider>>>,
     active_conns: AtomicUsize,
     shutdown: AtomicBool,
@@ -174,6 +174,33 @@ fn map_io_err(e: std::io::Error) -> NetworkError {
     }
 }
 
+fn read_exact_with_deadline(
+    stream: &mut TcpStream,
+    buf: &mut [u8],
+    deadline: std::time::Instant,
+) -> Result<(), NetworkError> {
+    let mut read = 0usize;
+    while read < buf.len() {
+        let now = std::time::Instant::now();
+        if now >= deadline {
+            return Err(NetworkError::Timeout);
+        }
+        let rem = deadline.duration_since(now).min(Duration::from_millis(500));
+        let _ = stream.set_read_timeout(Some(rem));
+        match stream.read(&mut buf[read..]) {
+            Ok(0) => return Err(NetworkError::Io("unexpected EOF".to_string())),
+            Ok(n) => read += n,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                if std::time::Instant::now() >= deadline {
+                    return Err(NetworkError::Timeout);
+                }
+            }
+            Err(e) => return Err(map_io_err(e)),
+        }
+    }
+    Ok(())
+}
+
 fn read_raw_frame_capped(stream: &mut TcpStream, max_payload: usize) -> Result<(u8, Vec<u8>), NetworkError> {
     let mut len_buf = [0u8; 4];
     stream.read_exact(&mut len_buf).map_err(map_io_err)?;
@@ -181,10 +208,17 @@ fn read_raw_frame_capped(stream: &mut TcpStream, max_payload: usize) -> Result<(
     if total_len == 0 || total_len > max_payload + 1 {
         return Err(NetworkError::InvalidFrame("invalid frame length"));
     }
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
     let mut ch_buf = [0u8; 1];
-    stream.read_exact(&mut ch_buf).map_err(map_io_err)?;
-    let mut payload = vec![0u8; total_len - 1];
-    stream.read_exact(&mut payload).map_err(map_io_err)?;
+    read_exact_with_deadline(stream, &mut ch_buf, deadline)?;
+    let payload_len = total_len - 1;
+    let mut payload = Vec::with_capacity(payload_len.min(65_536));
+    let mut chunk = [0u8; 8192];
+    while payload.len() < payload_len {
+        let need = (payload_len - payload.len()).min(chunk.len());
+        read_exact_with_deadline(stream, &mut chunk[..need], deadline)?;
+        payload.extend_from_slice(&chunk[..need]);
+    }
     Ok((ch_buf[0], payload))
 }
 
@@ -281,26 +315,29 @@ fn make_nonce(peer_id: &Digest, salt: u64) -> Digest {
 }
 
 fn broadcast_raw(shared: &SharedState, frame_bytes: &[u8], exclude: Option<Digest>) {
-    let targets: Vec<(Digest, Arc<Mutex<TcpStream>>, [u8; 32])> = match shared.peers.lock() {
+    type BroadcastTarget = (Digest, u64, Arc<Mutex<TcpStream>>, [u8; 32]);
+    let targets: Vec<BroadcastTarget> = match shared.peers.lock() {
         Ok(guard) => guard
             .iter()
             .filter(|(&pid, _)| Some(pid) != exclude)
-            .map(|(&pid, p)| (pid, Arc::clone(&p.writer), p.session_key))
+            .map(|(&pid, p)| (pid, p.conn_id, Arc::clone(&p.writer), p.session_key))
             .collect(),
         Err(_) => return,
     };
     let mut dead = Vec::new();
-    for (pid, writer, key) in targets {
+    for (pid, cid, writer, key) in targets {
         if let Ok(mut stream) = writer.lock() {
             if write_authed_gossip(&mut stream, &key, frame_bytes).is_err() {
-                dead.push(pid);
+                dead.push((pid, cid));
             }
         }
     }
     if !dead.is_empty() {
         if let Ok(mut guard) = shared.peers.lock() {
-            for pid in dead {
-                guard.remove(&pid);
+            for (pid, cid) in dead {
+                if guard.get(&pid).map(|c| c.conn_id == cid).unwrap_or(false) {
+                    guard.remove(&pid);
+                }
             }
         }
     }
@@ -383,7 +420,7 @@ fn handle_connection(
             },
         );
     }
-    let _ = shared.event_tx.send(NetworkEvent::PeerConnected {
+    let _ = shared.event_tx.try_send(NetworkEvent::PeerConnected {
         peer_id: remote_id,
         addr: addr_label,
     });
@@ -399,7 +436,7 @@ fn handle_connection(
                         .unwrap_or(false);
                     if is_new {
                         let encoded = frame.encode();
-                        let _ = shared.event_tx.send(NetworkEvent::Gossip { frame });
+                        let _ = shared.event_tx.try_send(NetworkEvent::Gossip { frame });
                         // Relay to all other peers in the mesh.
                         broadcast_raw(&shared, &encoded, Some(remote_id));
                     }
@@ -407,6 +444,9 @@ fn handle_connection(
             }
             Ok((CH_SYNC_REQ, payload)) => {
                 if let Ok(req) = SyncRequest::decode(&payload) {
+                    if req.chain_id != shared.chain_id {
+                        continue;
+                    }
                     let peer_count = shared.peers.lock().map(|p| p.len()).unwrap_or(0);
                     let provider = shared
                         .sync_provider
@@ -460,7 +500,7 @@ impl P2pNode {
             .map_err(|e| NetworkError::Io(e.to_string()))?;
         let listen_multiaddr = Multiaddr::from_socket_addr(local_addr, config.listen_addr.proto);
 
-        let (event_tx, event_rx) = mpsc::channel();
+        let (event_tx, event_rx) = mpsc::sync_channel(1024);
         let shared = Arc::new(SharedState {
             chain_id: config.chain_id.clone(),
             peer_id: config.peer_id,

@@ -280,26 +280,26 @@ impl VoteMessage {
                 let intent_id = dec.read_digest()?;
                 let intent_fee = dec.read_u128()?;
                 let s_len = dec.read_u32()? as usize;
-                if s_len > MAX_CODEC_VEC_LEN {
+                if s_len > MAX_CODEC_VEC_LEN || s_len > bytes.len() / 8 {
                     return Err(CodecError::LengthLimitExceeded("omitted_slots", s_len));
                 }
-                let mut omitted_slots = Vec::with_capacity(s_len);
+                let mut omitted_slots = Vec::with_capacity(s_len.min(64));
                 for _ in 0..s_len {
                     omitted_slots.push(dec.read_u64()?);
                 }
                 let m_len = dec.read_u32()? as usize;
-                if m_len > MAX_CODEC_VEC_LEN {
+                if m_len > MAX_CODEC_VEC_LEN || m_len > bytes.len() / 16 {
                     return Err(CodecError::LengthLimitExceeded("median_slot_fees", m_len));
                 }
-                let mut median_slot_fees = Vec::with_capacity(m_len);
+                let mut median_slot_fees = Vec::with_capacity(m_len.min(64));
                 for _ in 0..m_len {
                     median_slot_fees.push(dec.read_u128()?);
                 }
                 let l_len = dec.read_u32()? as usize;
-                if l_len > MAX_CODEC_VEC_LEN {
+                if l_len > MAX_CODEC_VEC_LEN || l_len > bytes.len() / 56 {
                     return Err(CodecError::LengthLimitExceeded("lower_fee_included", l_len));
                 }
-                let mut lower_fee_included = Vec::with_capacity(l_len);
+                let mut lower_fee_included = Vec::with_capacity(l_len.min(64));
                 for _ in 0..l_len {
                     lower_fee_included.push(IncludedTxRecord {
                         slot: dec.read_u64()?,
@@ -308,7 +308,7 @@ impl VoteMessage {
                     });
                 }
                 let w_len = dec.read_u32()? as usize;
-                if w_len > MAX_CODEC_VEC_LEN {
+                if w_len > 16 || w_len > bytes.len() / 2200 {
                     return Err(CodecError::LengthLimitExceeded("gossip_witnesses", w_len));
                 }
                 let mut gossip_witnesses = Vec::with_capacity(w_len);
@@ -570,5 +570,21 @@ mod tests {
         frame.msg_id.0[0] ^= 0xFF;
         let bad_bytes = frame.encode();
         assert!(GossipFrame::decode(&bad_bytes).is_err());
+    }
+
+    #[test]
+    fn vote_message_rejects_oversized_omission_witness_count() {
+        let mut enc = Encoder::new();
+        enc.write_u8(4); // OmissionProof tag
+        enc.write_digest(&Digest::ZERO); // intent_id
+        enc.write_u128(200); // intent_fee
+        enc.write_u32(0); // omitted_slots
+        enc.write_u32(0); // median_slot_fees
+        enc.write_u32(0); // lower_fee_included
+        enc.write_u32(4096); // forged huge gossip_witnesses count
+        assert!(matches!(
+            VoteMessage::decode(&enc.finish()),
+            Err(CodecError::LengthLimitExceeded("gossip_witnesses", 4096))
+        ));
     }
 }

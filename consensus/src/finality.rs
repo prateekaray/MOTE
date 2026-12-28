@@ -94,8 +94,7 @@ impl FinalityEngine {
     pub fn total_weight(&self) -> u128 {
         self.folders
             .values()
-            .map(|r| r.state.weight(self.kappa))
-            .sum()
+            .fold(0u128, |acc, r| acc.saturating_add(r.state.weight(self.kappa)))
     }
 
     /// Exports active validator entries for block folding.
@@ -111,7 +110,8 @@ impl FinalityEngine {
     }
 
     /// Runs 1-round PQ vote aggregation, automatically detecting & slashing equivocation,
-    /// and finalizing with a [`FoldedQuorumCert`] if honest quorum reaches `>= 2/3`.
+    /// and finalizing with a [`FoldedQuorumCert`] if honest quorum reaches `>= 2/3` of the
+    /// pre-slash validator set weight.
     pub fn finalize_round(
         &mut self,
         block_height: u64,
@@ -119,8 +119,11 @@ impl FinalityEngine {
         state_root: Digest,
         votes: &[FolderVote],
     ) -> Result<FinalityOutcome, FinalityError> {
+        // Snapshot pre-slash validator weights so equivocators cannot lower the 2/3 quorum bar.
+        let pre_slash_entries = self.validator_entries();
+
         // Detect equivocating Folders before folding quorum.
-        let mut seen_votes: BTreeMap<Digest, &FolderVote> = BTreeMap::new();
+        let mut seen_votes: BTreeMap<(u64, Digest), &FolderVote> = BTreeMap::new();
         let mut equivocators: Vec<EquivocationEvidence> = Vec::new();
         let mut bad_ids: BTreeMap<Digest, ()> = BTreeMap::new();
 
@@ -133,9 +136,9 @@ impl FinalityEngine {
                 {
                     continue;
                 }
-                if let Some(prev) = seen_votes.get(&vote.folder_id) {
-                    if prev.block_height == vote.block_height
-                        && prev.block_hash != vote.block_hash
+                let key = (vote.block_height, vote.folder_id);
+                if let Some(prev) = seen_votes.get(&key) {
+                    if (prev.block_hash != vote.block_hash || prev.state_root != vote.state_root)
                         && bad_ids.insert(vote.folder_id, ()).is_none()
                     {
                         equivocators.push(EquivocationEvidence {
@@ -146,7 +149,7 @@ impl FinalityEngine {
                         });
                     }
                 } else {
-                    seen_votes.insert(vote.folder_id, vote);
+                    seen_votes.insert(key, vote);
                 }
             }
         }
@@ -156,8 +159,7 @@ impl FinalityEngine {
         let equivocating_w: u128 = bad_ids
             .keys()
             .filter_map(|id| self.folders.get(id))
-            .map(|r| r.state.weight(self.kappa))
-            .sum();
+            .fold(0u128, |acc, r| acc.saturating_add(r.state.weight(self.kappa)));
 
         let mut slash_reports = Vec::new();
         for ev in &equivocators {
@@ -171,16 +173,15 @@ impl FinalityEngine {
             }
         }
 
-        // Exclude equivocating votes and attempt quorum finalization with remaining votes.
+        // Exclude equivocating votes and attempt quorum finalization against pre-slash snapshot.
         let honest_votes: Vec<FolderVote> = votes
             .iter()
             .filter(|v| !bad_ids.contains_key(&v.folder_id))
             .cloned()
             .collect();
 
-        let entries = self.validator_entries();
         let quorum_cert = fold_quorum_cert(
-            &entries,
+            &pre_slash_entries,
             &honest_votes,
             block_height,
             block_hash,

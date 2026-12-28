@@ -477,10 +477,22 @@ impl MoteStore {
     pub fn open(dir: impl AsRef<Path>, default_meta: ChainMeta) -> Result<Self, StorageError> {
         let dir = dir.as_ref().to_path_buf();
         fs::create_dir_all(&dir).map_err(|e| StorageError::Io(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
         let snapshot_path = dir.join("state.db");
         let wal_path = dir.join("wal.log");
 
         let mut state = if snapshot_path.exists() {
+            if fs::symlink_metadata(&snapshot_path)
+                .map_err(|e| StorageError::Io(e.to_string()))?
+                .file_type()
+                .is_symlink()
+            {
+                return Err(StorageError::CorruptedSnapshot("snapshot path is a symlink"));
+            }
             let meta_len = fs::metadata(&snapshot_path)
                 .map_err(|e| StorageError::Io(e.to_string()))?
                 .len();
@@ -496,57 +508,65 @@ impl MoteStore {
             DbState::empty(default_meta)
         };
 
-        // Replay valid WAL entries; safely ignore any torn/corrupted trailing bytes from a crash.
+        // Replay valid WAL entries; fail closed on oversized WAL or symlink.
         let mut replayed = 0usize;
         let mut wal_had_garbage = false;
         if wal_path.exists() {
+            if fs::symlink_metadata(&wal_path)
+                .map_err(|e| StorageError::Io(e.to_string()))?
+                .file_type()
+                .is_symlink()
+            {
+                return Err(StorageError::CorruptedSnapshot("WAL path is a symlink"));
+            }
             let wal_len = fs::metadata(&wal_path)
                 .map_err(|e| StorageError::Io(e.to_string()))?
                 .len();
             if wal_len > MAX_STORAGE_FILE_BYTES {
+                return Err(StorageError::CorruptedSnapshot(
+                    "WAL exceeds max size; refusing silent truncation",
+                ));
+            }
+            let mut wal_bytes = Vec::new();
+            File::open(&wal_path)
+                .and_then(|mut f| f.read_to_end(&mut wal_bytes))
+                .map_err(|e| StorageError::Io(e.to_string()))?;
+            let mut pos = 0usize;
+            while pos + 4 + 1 + 32 <= wal_bytes.len() {
+                let len = u32::from_le_bytes([
+                    wal_bytes[pos],
+                    wal_bytes[pos + 1],
+                    wal_bytes[pos + 2],
+                    wal_bytes[pos + 3],
+                ]) as usize;
+                let tag = wal_bytes[pos + 4];
+                let end_payload = match (pos + 5).checked_add(len) {
+                    Some(v) => v,
+                    None => break,
+                };
+                let end_rec = match end_payload.checked_add(32) {
+                    Some(v) => v,
+                    None => break,
+                };
+                if end_rec > wal_bytes.len() {
+                    break; // Torn trailing WAL record from crash.
+                }
+                let payload = &wal_bytes[pos + 5..end_payload];
+                let cksum = &wal_bytes[end_payload..end_rec];
+                let mut hash_input = Vec::with_capacity(1 + payload.len());
+                hash_input.push(tag);
+                hash_input.extend_from_slice(payload);
+                if !ct_eq(blake3_hash(&hash_input).as_bytes(), cksum) {
+                    break; // Corrupted trailing WAL record.
+                }
+                if state.apply_wal_entry(tag, payload).is_err() {
+                    break;
+                }
+                pos = end_rec;
+                replayed += 1;
+            }
+            if pos < wal_bytes.len() {
                 wal_had_garbage = true;
-            } else {
-                let mut wal_bytes = Vec::new();
-                File::open(&wal_path)
-                    .and_then(|mut f| f.read_to_end(&mut wal_bytes))
-                    .map_err(|e| StorageError::Io(e.to_string()))?;
-                let mut pos = 0usize;
-                while pos + 4 + 1 + 32 <= wal_bytes.len() {
-                    let len = u32::from_le_bytes([
-                        wal_bytes[pos],
-                        wal_bytes[pos + 1],
-                        wal_bytes[pos + 2],
-                        wal_bytes[pos + 3],
-                    ]) as usize;
-                    let tag = wal_bytes[pos + 4];
-                    let end_payload = match (pos + 5).checked_add(len) {
-                        Some(v) => v,
-                        None => break,
-                    };
-                    let end_rec = match end_payload.checked_add(32) {
-                        Some(v) => v,
-                        None => break,
-                    };
-                    if end_rec > wal_bytes.len() {
-                        break; // Torn trailing WAL record from crash.
-                    }
-                    let payload = &wal_bytes[pos + 5..end_payload];
-                    let cksum = &wal_bytes[end_payload..end_rec];
-                    let mut hash_input = Vec::with_capacity(1 + payload.len());
-                    hash_input.push(tag);
-                    hash_input.extend_from_slice(payload);
-                    if !ct_eq(blake3_hash(&hash_input).as_bytes(), cksum) {
-                        break; // Corrupted trailing WAL record.
-                    }
-                    if state.apply_wal_entry(tag, payload).is_err() {
-                        break;
-                    }
-                    pos = end_rec;
-                    replayed += 1;
-                }
-                if pos < wal_bytes.len() {
-                    wal_had_garbage = true;
-                }
             }
         }
 
@@ -555,6 +575,11 @@ impl MoteStore {
             .append(true)
             .open(&wal_path)
             .map_err(|e| StorageError::Io(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&wal_path, fs::Permissions::from_mode(0o600));
+        }
 
         let mut store = Self {
             dir,
@@ -640,12 +665,18 @@ impl MoteStore {
         self.state.faucet.get(recipient).copied().unwrap_or_default()
     }
 
-    /// Updates a persisted faucet claim record.
+    /// Updates a persisted faucet claim record (bounded key length and table cap).
     pub fn put_faucet_record(
         &mut self,
         recipient: &str,
         record: FaucetRecord,
     ) -> Result<(), StorageError> {
+        if recipient.len() > 128 {
+            return Err(StorageError::CorruptedSnapshot("faucet recipient exceeds 128 bytes"));
+        }
+        if !self.state.faucet.contains_key(recipient) && self.state.faucet.len() >= 4096 {
+            return Err(StorageError::CorruptedSnapshot("faucet ledger capacity reached"));
+        }
         let mut enc = Encoder::new();
         enc.write_str(recipient);
         enc.write_u128(record.tmote_balance);
@@ -725,14 +756,33 @@ impl StorageBackend for MoteStore {
 
     fn checkpoint(&mut self) -> Result<(), StorageError> {
         let snap = self.state.encode_snapshot();
-        let tmp = self.dir.join("state.db.tmp");
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp = self
+            .dir
+            .join(format!("state.db.tmp.{}.{nanos}", std::process::id()));
         {
-            let mut f = File::create(&tmp).map_err(|e| StorageError::Io(e.to_string()))?;
-            f.write_all(&snap)
+            let mut f = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&tmp)
                 .map_err(|e| StorageError::Io(e.to_string()))?;
-            f.sync_all().map_err(|e| StorageError::Io(e.to_string()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+            }
+            if let Err(e) = f.write_all(&snap).and_then(|()| f.sync_all()) {
+                let _ = fs::remove_file(&tmp);
+                return Err(StorageError::Io(e.to_string()));
+            }
         }
-        fs::rename(&tmp, &self.snapshot_path).map_err(|e| StorageError::Io(e.to_string()))?;
+        fs::rename(&tmp, &self.snapshot_path).map_err(|e| {
+            let _ = fs::remove_file(&tmp);
+            StorageError::Io(e.to_string())
+        })?;
         if let Ok(dir_file) = File::open(&self.dir) {
             let _ = dir_file.sync_all();
         }
@@ -742,6 +792,11 @@ impl StorageBackend for MoteStore {
             .truncate(true)
             .open(&self.wal_path)
             .map_err(|e| StorageError::Io(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&self.wal_path, fs::Permissions::from_mode(0o600));
+        }
         let _ = wal_file.sync_all();
         self.wal_file = wal_file;
         self.wal_entries_since_checkpoint = 0;
@@ -848,6 +903,30 @@ mod tests {
             MoteStore::open(&dir, meta),
             Err(StorageError::CorruptedSnapshot(_))
         ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_oversized_faucet_recipient_and_symlink_wal() {
+        let dir = temp_dir("sec");
+        let meta = ChainMeta::genesis("mote-testnet-0", domain_hash(b"G", &[b"2"]));
+        {
+            let mut store = MoteStore::open(&dir, meta.clone()).unwrap();
+            let huge = "a".repeat(200);
+            assert!(store.put_faucet_record(&huge, FaucetRecord::default()).is_err());
+        }
+        #[cfg(unix)]
+        {
+            let wal = dir.join("wal.log");
+            let _ = fs::remove_file(&wal);
+            let target = dir.join("real.txt");
+            fs::write(&target, b"secret").unwrap();
+            std::os::unix::fs::symlink(&target, &wal).unwrap();
+            assert!(matches!(
+                MoteStore::open(&dir, meta),
+                Err(StorageError::CorruptedSnapshot(_))
+            ));
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 }

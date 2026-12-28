@@ -136,10 +136,10 @@ impl WsHub {
         Self::default()
     }
 
-    /// Registers an upgraded WebSocket client socket with write timeout.
+    /// Registers an upgraded WebSocket client socket with a short write timeout.
     /// Returns `false` if [`MAX_WS_CLIENTS`] is reached.
     pub fn register(&self, stream: TcpStream) -> bool {
-        let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(500)));
+        let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(100)));
         if let Ok(mut guard) = self.clients.lock() {
             if guard.len() >= MAX_WS_CLIENTS {
                 return false;
@@ -155,11 +155,20 @@ impl WsHub {
         self.clients.lock().map(|g| g.len()).unwrap_or(0)
     }
 
-    /// Broadcasts a JSON event string to all connected WebSocket clients, pruning disconnected ones.
+    /// Broadcasts a JSON event string to all connected WebSocket clients without holding
+    /// the subscriber mutex across blocking socket writes. Slow/disconnected clients are dropped.
     pub fn broadcast(&self, json_event: &str) {
         let frame = encode_text_frame(json_event);
+        let mut snapshot = match self.clients.lock() {
+            Ok(mut guard) => std::mem::take(&mut *guard),
+            Err(_) => return,
+        };
+        snapshot.retain_mut(|stream| stream.write_all(&frame).and_then(|()| stream.flush()).is_ok());
         if let Ok(mut guard) = self.clients.lock() {
-            guard.retain_mut(|stream| stream.write_all(&frame).and_then(|()| stream.flush()).is_ok());
+            let room = MAX_WS_CLIENTS.saturating_sub(guard.len());
+            for s in snapshot.into_iter().take(room) {
+                guard.push(s);
+            }
         }
     }
 }

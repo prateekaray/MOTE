@@ -105,34 +105,7 @@ impl EquivocationEvidence {
     }
 }
 
-/// Computes `floor(a * b / denom)` without intermediate `u128` overflow (`denom > 0`).
-fn mul_div_u128(a: u128, b: u128, denom: u128) -> u128 {
-    if denom == 0 {
-        return 0;
-    }
-    let prod = mote_kernel::predicate::u256_mul(a, b);
-    // Binary long division on U256 / u128 (exact, zero overflow, zero unsafe).
-    let mut rem: u128 = 0;
-    let mut q_lo: u128 = 0;
-    for i in (0..128).rev() {
-        let bit = (prod.hi >> i) & 1;
-        let carry = rem >> 127;
-        rem = (rem << 1) | bit;
-        if carry != 0 || rem >= denom {
-            rem = rem.wrapping_sub(denom);
-        }
-    }
-    for i in (0..128).rev() {
-        let bit = (prod.lo >> i) & 1;
-        let carry = rem >> 127;
-        rem = (rem << 1) | bit;
-        if carry != 0 || rem >= denom {
-            rem = rem.wrapping_sub(denom);
-            q_lo |= 1u128 << i;
-        }
-    }
-    q_lo
-}
+use crate::weights::mul_div_u128;
 
 /// Applies Regime 1 (Equivocation): correlated slash `min(1.0, 3.0 * p) * B_i` and `F_i = 0`.
 ///
@@ -317,19 +290,29 @@ pub fn apply_liveness_fault(folder: &mut FolderState, missed_epochs: u64) -> Sla
     let start_b = folder.lp_bond_b;
     let start_f = folder.burned_fee_f;
 
-    let mut cur_b = start_b;
-    for _ in 0..missed_epochs {
-        let leak = cur_b.saturating_mul(LIVENESS_LEAK_PPM) / PPM_DENOM;
-        cur_b = cur_b.saturating_sub(leak);
+    // Exact fixed-point (1 - 0.001)^missed_epochs via O(log n) binary exponentiation.
+    let mut base: u128 = PPM_DENOM - LIVENESS_LEAK_PPM;
+    let mut factor: u128 = PPM_DENOM;
+    let mut exp = missed_epochs;
+    while exp > 0 {
+        if exp & 1 == 1 {
+            factor = mul_div_u128(factor, base, PPM_DENOM);
+        }
+        exp >>= 1;
+        if exp > 0 {
+            base = mul_div_u128(base, base, PPM_DENOM);
+        }
     }
+    let cur_b = mul_div_u128(start_b, factor, PPM_DENOM);
     let cur_f = decay_burned_fees(start_f, missed_epochs, true);
 
     let bond_slashed = start_b.saturating_sub(cur_b);
     let fee_burned = start_f.saturating_sub(cur_f);
-    let slash_ppm = bond_slashed
-        .saturating_mul(PPM_DENOM)
-        .checked_div(start_b)
-        .unwrap_or(0);
+    let slash_ppm = if start_b > 0 {
+        mul_div_u128(bond_slashed, PPM_DENOM, start_b)
+    } else {
+        0
+    };
 
     folder.lp_bond_b = cur_b;
     folder.burned_fee_f = cur_f;

@@ -163,10 +163,12 @@ impl CausalFastPath {
             return Err(CausalError::StaleObjectVersion);
         }
 
-        if let Some(known_comm) = self.live_objects.get(&tx.prior_object.id) {
-            if *known_comm != tx.prior_object.commitment() {
-                return Err(CausalError::StaleObjectVersion);
-            }
+        let known_comm = self
+            .live_objects
+            .get(&tx.prior_object.id)
+            .ok_or(CausalError::StaleObjectVersion)?;
+        if *known_comm != tx.prior_object.commitment() {
+            return Err(CausalError::StaleObjectVersion);
         }
 
         let expected_inv = tx.payload.invariant_id().as_u32();
@@ -183,6 +185,31 @@ impl CausalFastPath {
             return Err(CausalError::StaleObjectVersion);
         }
 
+        // Bind encoded StateObject payloads to TransitionPayload prior/next states.
+        match &tx.payload {
+            TransitionPayload::Token { prior, next, .. } => {
+                if tx.prior_object.payload != prior.encode()
+                    || tx.next_object.payload != next.encode()
+                {
+                    return Err(CausalError::StaleObjectVersion);
+                }
+            }
+            TransitionPayload::AmmSwap { prior, next, .. } => {
+                if tx.prior_object.payload != prior.encode()
+                    || tx.next_object.payload != next.encode()
+                {
+                    return Err(CausalError::StaleObjectVersion);
+                }
+            }
+            TransitionPayload::LpBond { prior, next, .. } => {
+                if tx.prior_object.payload != prior.encode()
+                    || tx.next_object.payload != next.encode()
+                {
+                    return Err(CausalError::StaleObjectVersion);
+                }
+            }
+        }
+
         let msg = tx.message();
         tx.owner_pk
             .verify(&msg, &tx.owner_sig)
@@ -193,6 +220,9 @@ impl CausalFastPath {
                 .counterparty
                 .as_ref()
                 .ok_or(CausalError::MissingCounterpartySignature)?;
+            if cp_pk.key_hash() == owner_hash {
+                return Err(CausalError::UnauthorizedOwner);
+            }
             cp_pk
                 .verify(&msg, cp_sig)
                 .map_err(CausalError::InvalidSignature)?;
@@ -327,5 +357,59 @@ mod tests {
             fp.process_transfer(&tx),
             Err(CausalError::SharedObjectNotAllowed)
         );
+    }
+
+    #[test]
+    fn causal_rejects_unregistered_object_and_bilateral_self_sign() {
+        let mut kp = PqKeypair::from_seed([0x66u8; 32], 3).unwrap();
+        let pk = kp.public_key();
+        let prior_state = TokenState {
+            balance_a: 100,
+            balance_b: 0,
+            total_supply: 100,
+        };
+        let next_state = TokenState {
+            balance_a: 60,
+            balance_b: 40,
+            total_supply: 100,
+        };
+        let prior_obj = StateObject {
+            id: domain_hash(b"OBJ", &[b"unreg"]),
+            owner: pk.key_hash(),
+            invariant_id: InvariantId::TokenConservation.as_u32(),
+            ownership: OwnershipMode::Bilateral,
+            version: 0,
+            payload: prior_state.encode(),
+        };
+        let next_obj = StateObject {
+            version: 1,
+            payload: next_state.encode(),
+            ..prior_obj.clone()
+        };
+        let nullifier = Nullifier::derive(&pk.key_hash(), &prior_obj.id, 0);
+        let msg = CausalTransfer::sign_message(&prior_obj, &next_obj, &nullifier);
+        let sig_a = kp.sign(&msg).unwrap();
+        let sig_b = kp.sign(&msg).unwrap();
+        let tx = CausalTransfer {
+            prior_object: prior_obj.clone(),
+            next_object: next_obj,
+            payload: TransitionPayload::Token {
+                prior: prior_state,
+                next: next_state,
+                fee_burned: 0,
+            },
+            nullifier,
+            owner_pk: pk,
+            owner_sig: sig_a,
+            counterparty: Some((pk, sig_b)),
+        };
+
+        let mut fp = CausalFastPath::new();
+        // Unregistered prior object must fail closed.
+        assert_eq!(fp.process_transfer(&tx), Err(CausalError::StaleObjectVersion));
+
+        // Even once registered, bilateral self-signature must be rejected.
+        fp.register_object(&prior_obj).unwrap();
+        assert_eq!(fp.process_transfer(&tx), Err(CausalError::UnauthorizedOwner));
     }
 }

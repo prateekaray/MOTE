@@ -265,7 +265,15 @@ fn read_http_request(stream: &mut TcpStream) -> ReadHttpResult {
     let mut headers = BTreeMap::new();
     for line in lines {
         if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            if key == "content-length" && headers.contains_key(&key) {
+                return ReadHttpResult::BadRequest("duplicate Content-Length header");
+            }
+            if key == "transfer-encoding" {
+                return ReadHttpResult::BadRequest("Transfer-Encoding not supported");
+            }
+            headers.insert(key, val);
         }
     }
 
@@ -295,7 +303,10 @@ fn read_http_request(stream: &mut TcpStream) -> ReadHttpResult {
     }
 
     let body_end = header_end.saturating_add(content_len).min(buf.len());
-    let body = String::from_utf8_lossy(&buf[header_end..body_end]).to_string();
+    let Ok(body_str) = std::str::from_utf8(&buf[header_end..body_end]) else {
+        return ReadHttpResult::BadRequest("invalid UTF-8 in request body");
+    };
+    let body = body_str.to_string();
     ReadHttpResult::Ok(method, path, headers, body)
 }
 
@@ -312,7 +323,7 @@ fn send_http_response(stream: &mut TcpStream, status: u16, json_body: &str) {
         _ => "Internal Server Error",
     };
     let resp = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nX-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}",
         json_body.len()
     );
     let _ = stream.write_all(resp.as_bytes());
@@ -660,6 +671,22 @@ mod tests {
             "GET /ws HTTP/1.1\r\nHost: localhost\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n",
         );
         assert!(r_ws_bad.contains("400 Bad Request"));
+
+        // Reject duplicate Content-Length and unsupported Transfer-Encoding.
+        let r_dup_cl = raw_http(
+            addr,
+            "POST /intent HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}",
+        );
+        assert!(r_dup_cl.contains("400 Bad Request"));
+        let r_te = raw_http(
+            addr,
+            "POST /intent HTTP/1.1\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n",
+        );
+        assert!(r_te.contains("400 Bad Request"));
+
+        // Verify nosniff + no-store security headers on responses.
+        assert!(r_health.contains("X-Content-Type-Options: nosniff"));
+        assert!(r_health.contains("Cache-Control: no-store"));
 
         server.shutdown();
     }

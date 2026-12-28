@@ -432,6 +432,8 @@ impl<'a> Decoder<'a> {
         let id = self.read_digest()?;
         let owner = self.read_digest()?;
         let invariant_id = self.read_u32()?;
+        InvariantId::from_u32(invariant_id)
+            .ok_or(CodecError::InvalidTag("InvariantId", invariant_id))?;
         let mode_byte = self.read_u8()?;
         let ownership = OwnershipMode::from_u8(mode_byte)
             .ok_or(CodecError::InvalidTag("OwnershipMode", u32::from(mode_byte)))?;
@@ -575,7 +577,12 @@ impl<'a> Decoder<'a> {
         if q_len > MAX_CODEC_VEC_LEN {
             return Err(CodecError::LengthLimitExceeded("queries", q_len));
         }
-        let mut queries = Vec::with_capacity(q_len);
+        let rem = self.src.len().saturating_sub(self.pos);
+        // Each StarkQueryOpening requires at least 4 + (8+8+1+1+1+1)*8 + 4*4 + 4 bytes.
+        if q_len.saturating_mul(184) > rem {
+            return Err(CodecError::UnexpectedEof);
+        }
+        let mut queries = Vec::with_capacity(q_len.min(64));
         for _ in 0..q_len {
             let index = self.read_u32()? as usize;
             let trace_pos = read_fp_array::<TRACE_COLS>(self)?;
@@ -592,7 +599,12 @@ impl<'a> Decoder<'a> {
             if fl_len > MAX_CODEC_VEC_LEN {
                 return Err(CodecError::LengthLimitExceeded("fri_layers", fl_len));
             }
-            let mut fri_layers = Vec::with_capacity(fl_len);
+            let fl_rem = self.src.len().saturating_sub(self.pos);
+            // Each FriLayerOpening requires at least 2*8 + 2*4 = 24 bytes.
+            if fl_len.saturating_mul(24) > fl_rem {
+                return Err(CodecError::UnexpectedEof);
+            }
+            let mut fri_layers = Vec::with_capacity(fl_len.min(16));
             for _ in 0..fl_len {
                 let value = self.read_fp()?;
                 let twin_value = self.read_fp()?;
@@ -725,7 +737,11 @@ fn read_digest_vec(dec: &mut Decoder<'_>, label: &'static str) -> Result<Vec<Dig
     if len > MAX_CODEC_VEC_LEN {
         return Err(CodecError::LengthLimitExceeded(label, len));
     }
-    let mut out = Vec::with_capacity(len);
+    let rem = dec.src.len().saturating_sub(dec.pos);
+    if len.saturating_mul(32) > rem {
+        return Err(CodecError::UnexpectedEof);
+    }
+    let mut out = Vec::with_capacity(len.min(64));
     for _ in 0..len {
         out.push(dec.read_digest()?);
     }
@@ -809,5 +825,13 @@ mod tests {
             dec2.read_pq_signature(),
             Err(CodecError::LengthLimitExceeded(_, _))
         ));
+
+        // Truncated StarkProof claiming 4096 queries must fail with UnexpectedEof immediately.
+        let mut enc3 = Encoder::new();
+        enc3.write_u32(0);
+        enc3.write_u32(4096);
+        let tiny = enc3.finish();
+        let mut dec3 = Decoder::new(&tiny);
+        assert!(dec3.read_stark_proof().is_err());
     }
 }

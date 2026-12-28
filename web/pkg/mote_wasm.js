@@ -1,5 +1,5 @@
 // Pure ES module wrapper for Mote's zero-dependency `mote_wasm_bg.wasm`.
-// Mirrors the wasm-bindgen `--target web` interface with zero external dependencies.
+// Hardened with allocation bounds checks, leak-free try/finally cleanup, and secret zeroization.
 
 let wasmExports = null;
 const encoder = new TextEncoder();
@@ -24,11 +24,21 @@ function getEntropy32() {
 
 function writeBytes(exports, bytes) {
   const len = bytes.length;
-  const ptr = len === 0 ? 0 : exports.mote_alloc(len);
-  if (len > 0) {
-    new Uint8Array(exports.memory.buffer, ptr, len).set(bytes);
+  if (len === 0) return { ptr: 0, len: 0 };
+  const ptr = exports.mote_alloc(len);
+  if (!ptr) {
+    throw new Error(`mote-wasm allocation failed for ${len} bytes`);
   }
+  new Uint8Array(exports.memory.buffer, ptr, len).set(bytes);
   return { ptr, len };
+}
+
+function freeBytes(exports, buf, zeroize = false) {
+  if (!buf || !buf.ptr || !buf.len) return;
+  if (zeroize) {
+    new Uint8Array(exports.memory.buffer, buf.ptr, buf.len).fill(0);
+  }
+  exports.mote_dealloc(buf.ptr, buf.len);
 }
 
 function readResult(exports, status) {
@@ -85,12 +95,13 @@ async function instantiateResponse(res) {
 export function init_genesis(genesisJson) {
   const exports = ensureReady();
   const raw = typeof genesisJson === "string" ? genesisJson : JSON.stringify(genesisJson);
-  const { ptr, len } = writeBytes(exports, encoder.encode(raw));
+  let buf = null;
   try {
-    const status = exports.mote_init_genesis(ptr, len);
+    buf = writeBytes(exports, encoder.encode(raw));
+    const status = exports.mote_init_genesis(buf.ptr, buf.len);
     return readResult(exports, status);
   } finally {
-    if (ptr) exports.mote_dealloc(ptr, len);
+    freeBytes(exports, buf, false);
   }
 }
 
@@ -98,12 +109,14 @@ export function init_genesis(genesisJson) {
 export function create_pq_wallet() {
   const exports = ensureReady();
   const seed = getEntropy32();
-  const { ptr, len } = writeBytes(exports, seed);
+  let buf = null;
   try {
-    const status = exports.mote_create_pq_wallet(ptr, len);
+    buf = writeBytes(exports, seed);
+    const status = exports.mote_create_pq_wallet(buf.ptr, buf.len);
     return readResult(exports, status);
   } finally {
-    if (ptr) exports.mote_dealloc(ptr, len);
+    seed.fill(0);
+    freeBytes(exports, buf, true);
   }
 }
 
@@ -114,11 +127,15 @@ export function create_pq_wallet() {
 export function prove_and_submit_transition(invariant, payloadJson) {
   const exports = ensureReady();
   const payloadStr = typeof payloadJson === "string" ? payloadJson : JSON.stringify(payloadJson);
-  const invBuf = writeBytes(exports, encoder.encode(invariant));
-  const payBuf = writeBytes(exports, encoder.encode(payloadStr));
-  const entBuf = writeBytes(exports, getEntropy32());
+  const entBytes = getEntropy32();
+  let invBuf = null;
+  let payBuf = null;
+  let entBuf = null;
   const t0 = performance.now();
   try {
+    invBuf = writeBytes(exports, encoder.encode(invariant));
+    payBuf = writeBytes(exports, encoder.encode(payloadStr));
+    entBuf = writeBytes(exports, entBytes);
     const status = exports.mote_prove_and_submit_transition(
       invBuf.ptr,
       invBuf.len,
@@ -131,9 +148,10 @@ export function prove_and_submit_transition(invariant, payloadJson) {
     out.prove_ms = Number((performance.now() - t0).toFixed(2));
     return out;
   } finally {
-    if (invBuf.ptr) exports.mote_dealloc(invBuf.ptr, invBuf.len);
-    if (payBuf.ptr) exports.mote_dealloc(payBuf.ptr, payBuf.len);
-    if (entBuf.ptr) exports.mote_dealloc(entBuf.ptr, entBuf.len);
+    entBytes.fill(0);
+    freeBytes(exports, invBuf, false);
+    freeBytes(exports, payBuf, true);
+    freeBytes(exports, entBuf, true);
   }
 }
 
@@ -141,31 +159,33 @@ export function prove_and_submit_transition(invariant, payloadJson) {
 export function verify_transition(transitionJson) {
   const exports = ensureReady();
   const raw = typeof transitionJson === "string" ? transitionJson : JSON.stringify(transitionJson);
-  const { ptr, len } = writeBytes(exports, encoder.encode(raw));
+  let buf = null;
   const t0 = performance.now();
   try {
-    const status = exports.mote_verify_transition(ptr, len);
+    buf = writeBytes(exports, encoder.encode(raw));
+    const status = exports.mote_verify_transition(buf.ptr, buf.len);
     const out = readResult(exports, status);
     out.verify_ms = Number((performance.now() - t0).toFixed(2));
     return out;
   } finally {
-    if (ptr) exports.mote_dealloc(ptr, len);
+    freeBytes(exports, buf, false);
   }
 }
 
-/** Verifies the latest folded `BlockProof` from canonical genesis. */
+/** Verifies the latest folded `BlockProof` pinned to canonical genesis. */
 export function verify_genesis_to_tip(blockProofJson) {
   const exports = ensureReady();
   const raw = typeof blockProofJson === "string" ? blockProofJson : JSON.stringify(blockProofJson);
-  const { ptr, len } = writeBytes(exports, encoder.encode(raw));
+  let buf = null;
   const t0 = performance.now();
   try {
-    const status = exports.mote_verify_genesis_to_tip(ptr, len);
+    buf = writeBytes(exports, encoder.encode(raw));
+    const status = exports.mote_verify_genesis_to_tip(buf.ptr, buf.len);
     const out = readResult(exports, status);
     out.verify_ms = Number((performance.now() - t0).toFixed(2));
     return out;
   } finally {
-    if (ptr) exports.mote_dealloc(ptr, len);
+    freeBytes(exports, buf, false);
   }
 }
 

@@ -151,9 +151,12 @@ pub fn fold_quorum_cert(
     let mut val_map: BTreeMap<Digest, &ValidatorEntry> = BTreeMap::new();
     let mut total_weight: u128 = 0;
     for v in validators {
-        if val_map.insert(v.id, v).is_none() {
-            total_weight = total_weight.saturating_add(v.weight);
+        if val_map.insert(v.id, v).is_some() {
+            return Err(FolderError::UnknownValidator(v.id));
         }
+        total_weight = total_weight
+            .checked_add(v.weight)
+            .ok_or(FolderError::StateUpdateFailed)?;
     }
 
     let mut seen_signers: BTreeMap<Digest, (Digest, Digest)> = BTreeMap::new();
@@ -187,7 +190,9 @@ pub fn fold_quorum_cert(
         seen_signers.insert(vote.folder_id, (vote.block_hash, vote.state_root));
         signer_ids.push(vote.folder_id);
         sig_commitments.push(vote.signature.commitment(&entry.public_key.key_hash(), &msg));
-        signed_weight = signed_weight.saturating_add(entry.weight);
+        signed_weight = signed_weight
+            .checked_add(entry.weight)
+            .ok_or(FolderError::StateUpdateFailed)?;
     }
 
     if total_weight == 0
@@ -246,9 +251,17 @@ where
     if let Some(prev) = prev_block {
         verify_block_proof(prev, &genesis_root, None, backend)
             .map_err(FolderError::InvalidPrevBlock)?;
+        if prev.state_root != state_store.state_root() {
+            return Err(FolderError::InvalidPrevBlock(
+                VerifierError::BlockLinkageInvalid("prev_block state_root != state_store root"),
+            ));
+        }
     }
 
-    let height = prev_block.map_or(0, |p| p.height + 1);
+    let height = match prev_block {
+        None => 0,
+        Some(p) => p.height.checked_add(1).ok_or(FolderError::StateUpdateFailed)?,
+    };
     let prev_state_root = state_store.state_root();
     let prev_block_proof_hash = prev_block.map_or(Digest::ZERO, BlockProof::proof_hash);
     let prev_total_txs = prev_block.map_or(0, |p| p.total_txs);
@@ -381,13 +394,11 @@ mod tests {
                 weight: 50,
             },
         ];
-        // Still fails quorum (50/100 < 2/3), and proves total_weight == 100 via error or second vote.
+        // Duplicate entry for id1 must be strictly rejected so an attacker cannot overwrite
+        // an honest validator's public key/weight without updating total_weight.
         assert!(matches!(
             fold_quorum_cert(&validators, &[vote1], 0, bh, sr),
-            Err(FolderError::InsufficientQuorum {
-                signed: 50,
-                total: 100
-            })
+            Err(FolderError::UnknownValidator(dup_id)) if dup_id == id1
         ));
     }
 

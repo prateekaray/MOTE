@@ -24,24 +24,40 @@ Options:
 EOF
 }
 
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+
+require_val() {
+  if [[ $# -lt 2 || -z "${2:-}" ]]; then
+    echo "Flag $1 requires a non-empty value" >&2
+    usage
+    exit 1
+  fi
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --light) MODE="light"; shift ;;
     --folder) MODE="folder"; shift ;;
-    --bootnodes) BOOTNODES="$2"; shift 2 ;;
-    --genesis) GENESIS="$2"; shift 2 ;;
-    --listen) LISTEN="$2"; shift 2 ;;
-    --rpc-port) RPC_PORT="$2"; shift 2 ;;
-    --data-dir) DATA_DIR="$2"; shift 2 ;;
+    --bootnodes) require_val "$@"; BOOTNODES="$2"; shift 2 ;;
+    --genesis) require_val "$@"; GENESIS="$2"; shift 2 ;;
+    --listen) require_val "$@"; LISTEN="$2"; shift 2 ;;
+    --rpc-port)
+      require_val "$@"
+      if ! [[ "$2" =~ ^[0-9]+$ ]] || (( "$2" < 1 || "$2" > 65535 )); then
+        echo "Invalid --rpc-port '$2': expected integer 1..65535" >&2
+        exit 1
+      fi
+      RPC_PORT="$2"; shift 2 ;;
+    --data-dir) require_val "$@"; DATA_DIR="$2"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) echo "Unknown flag: $1" >&2; usage; exit 1 ;;
   esac
 done
 
 echo "==> Building Mote v0.2.0-testnet CLI (zero external dependencies)..."
-cargo build --release --bin mote
+cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --release --bin mote
 
-BIN="./target/release/mote"
+BIN="$REPO_ROOT/target/release/mote"
 echo "==> Starting Mote $MODE node (bootnodes: $BOOTNODES, rpc: http://127.0.0.1:$RPC_PORT)..."
 if [[ "$MODE" == "light" ]]; then
   exec "$BIN" node \

@@ -12,6 +12,7 @@ COPY network ./network
 COPY storage ./storage
 COPY rpc ./rpc
 COPY cli ./cli
+COPY wasm ./wasm
 
 RUN cargo build --release --bin mote
 
@@ -23,7 +24,7 @@ COPY --from=builder /usr/src/mote/target/release/mote /usr/local/bin/mote
 COPY testnet/genesis.json /etc/mote/genesis.json
 COPY invariants /opt/mote/invariants
 
-RUN mkdir -p /data && chown -R mote:mote /data /etc/mote /opt/mote
+RUN mkdir -p /data && chown -R mote:mote /data
 USER mote
 WORKDIR /data
 

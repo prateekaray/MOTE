@@ -142,9 +142,15 @@ impl GenesisConfig {
             }
         }
 
-        // Verify genesis root is non-zero and valid.
+        // Verify genesis root is non-zero and matches canonical derived state.
         if genesis_state_root == Digest::ZERO {
             return Err("genesis_state_root cannot be zero".to_string());
+        }
+        let (_, derived_root, _, _) = Self::build_genesis_state()?;
+        if genesis_state_root != derived_root {
+            return Err(format!(
+                "genesis_state_root mismatch: config has {genesis_state_root}, derived canonical root is {derived_root}"
+            ));
         }
 
         Ok(Self {
@@ -286,16 +292,20 @@ fn is_registered_committee_vote(v: &FolderVote, current_win: u64) -> bool {
 }
 
 fn has_registered_witness(op: &OmissionFraudProof, current_win: u64) -> bool {
+    let Some(&first_slot) = op.omitted_slots.first() else {
+        return false;
+    };
     let start = current_win.saturating_sub(4);
     let end = current_win.saturating_add(1);
     op.gossip_witnesses.iter().any(|gw| {
-        ["folder-1", "folder-2", "folder-3"].into_iter().any(|name| {
-            (0..=4u64).chain(start..=end).any(|w| {
-                folder_keypair_for_name(name, w)
-                    .map(|k| k.public_key() == gw.witness_pk)
-                    .unwrap_or(false)
+        gw.observed_slot <= first_slot
+            && ["folder-1", "folder-2", "folder-3"].into_iter().any(|name| {
+                (0..=4u64).chain(start..=end).any(|w| {
+                    folder_keypair_for_name(name, w)
+                        .map(|k| k.public_key() == gw.witness_pk)
+                        .unwrap_or(false)
+                })
             })
-        })
     })
 }
 
@@ -441,7 +451,8 @@ impl RpcHandler for RuntimeShared {
             Err(e) => return (400, format!("{{\"error\":\"{}\"}}", escape_json(&e))),
         };
         let sender = match body.get_str_or("sender", "anonymous") {
-            Ok(s) => s,
+            Ok(s) if !s.is_empty() && s.len() <= 128 => s,
+            Ok(_) => return (400, "{\"error\":\"'sender' must be 1..=128 bytes\"}".to_string()),
             Err(e) => return (400, format!("{{\"error\":\"{}\"}}", escape_json(&e))),
         };
         let nonce = match body.get_u64_or("nonce", unix_now_secs()) {
@@ -452,32 +463,37 @@ impl RpcHandler for RuntimeShared {
         let pk_hash = domain_hash(b"MOTE:RPC:PK", &[sender.as_bytes()]);
         let nullifier = Nullifier::derive(&pk_hash, &obj_id, nonce);
 
-        // Enforce nullifier double-spend rejection cleanly!
-        let already_spent = self
-            .store
-            .lock()
-            .map(|s| s.has_nullifier(&nullifier))
-            .unwrap_or(false);
-        if already_spent {
-            return (
-                409,
-                format!(
-                    "{{\"accepted\":false,\"error\":\"double-spend nullifier already spent\",\"nullifier\":\"{}\"}}",
-                    nullifier.digest()
-                ),
-            );
+        // Hold store lock atomically across check-and-insert to eliminate TOCTOU double-spend races.
+        {
+            let mut s = match self.store.lock() {
+                Ok(g) => g,
+                Err(_) => return (500, "{\"error\":\"storage lock failed\"}".to_string()),
+            };
+            if s.has_nullifier(&nullifier) {
+                return (
+                    409,
+                    format!(
+                        "{{\"accepted\":false,\"error\":\"double-spend nullifier already spent\",\"nullifier\":\"{}\"}}",
+                        nullifier.digest()
+                    ),
+                );
+            }
+            if let Err(e) = s.insert_nullifier(nullifier) {
+                return (500, format!("{{\"error\":\"{}\"}}", escape_json(&e.to_string())));
+            }
+            if kind == "causal" {
+                let mut m = s.meta().clone();
+                m.causal_txs = m.causal_txs.saturating_add(1);
+                if let Err(e) = s.put_meta(m) {
+                    return (500, format!("{{\"error\":\"{}\"}}", escape_json(&e.to_string())));
+                }
+            }
         }
 
         let next_comm = domain_hash(
             b"MOTE:RPC:NEXT",
             &[obj_id.as_bytes(), &amount.to_le_bytes(), &nonce.to_le_bytes()],
         );
-        if let Ok(mut s) = self.store.lock() {
-            let _ = s.insert_nullifier(nullifier);
-            let mut m = s.meta().clone();
-            m.causal_txs = m.causal_txs.saturating_add(1);
-            let _ = s.put_meta(m);
-        }
 
         let intent_msg = IntentMessage::CausalAnnouncement {
             object_id: obj_id,
@@ -519,6 +535,9 @@ impl RpcHandler for RuntimeShared {
     }
 
     fn request_faucet(&self, recipient: &str) -> (u16, String) {
+        if recipient.is_empty() || recipient.len() > 128 {
+            return (400, "{\"error\":\"recipient must be 1..=128 bytes\"}".to_string());
+        }
         let now = unix_now_secs();
         let mut store = match self.store.lock() {
             Ok(g) => g,
@@ -571,33 +590,45 @@ impl RpcHandler for RuntimeShared {
             _ => return (400, "{\"error\":\"positive numeric 'amount' required\"}".to_string()),
         };
         let pool = match body.get_str_or("pool", "tMOTE-tUSDC") {
-            Ok(p) => p,
+            Ok(p) if !p.is_empty() && p.len() <= 64 => p,
+            Ok(_) => return (400, "{\"error\":\"'pool' must be 1..=64 bytes\"}".to_string()),
             Err(e) => return (400, format!("{{\"error\":\"{}\"}}", escape_json(&e))),
         };
         let folder_name = match body.get_str_or("folder", "folder-1") {
-            Ok(f) => f,
+            Ok(f) if folder_name_for_id(&folder_id_for_name(f)).is_some() => f,
+            Ok(_) => return (400, "{\"error\":\"unknown committee folder\"}".to_string()),
             Err(e) => return (400, format!("{{\"error\":\"{}\"}}", escape_json(&e))),
         };
         let fid = folder_id_for_name(folder_name);
-        let mut updated_b = amount;
-        let mut updated_w = 0u128;
 
-        if let Ok(mut map) = self.folders.lock() {
+        let (updated_b, updated_w) = {
+            let mut map = match self.folders.lock() {
+                Ok(g) => g,
+                Err(_) => return (500, "{\"error\":\"folder lock failed\"}".to_string()),
+            };
             let entry = map
                 .entry(fid)
                 .or_insert_with(|| FolderState::new(fid, 0, 50_000));
             entry.lp_bond_b = entry.lp_bond_b.saturating_add(amount);
-            updated_b = entry.lp_bond_b;
-            updated_w = entry.weight(self.genesis.kappa);
-            if let Ok(mut s) = self.store.lock() {
-                let unlock_epoch = s.meta().epoch.saturating_add(self.genesis.lp_cooldown_epochs);
-                let _ = s.put_folder(PersistedFolderRecord {
-                    state: *entry,
-                    unbonding_amount: 0,
-                    unlock_epoch,
-                });
+            let ub = entry.lp_bond_b;
+            let uw = entry.weight(self.genesis.kappa);
+            let mut s = match self.store.lock() {
+                Ok(g) => g,
+                Err(_) => return (500, "{\"error\":\"storage lock failed\"}".to_string()),
+            };
+            let (prev_unbonding, prev_unlock) = s
+                .get_folder(&fid)
+                .map(|r| (r.unbonding_amount, r.unlock_epoch))
+                .unwrap_or((0, s.meta().epoch.saturating_add(self.genesis.lp_cooldown_epochs)));
+            if let Err(e) = s.put_folder(PersistedFolderRecord {
+                state: *entry,
+                unbonding_amount: prev_unbonding,
+                unlock_epoch: prev_unlock,
+            }) {
+                return (500, format!("{{\"error\":\"{}\"}}", escape_json(&e.to_string())));
             }
-        }
+            (ub, uw)
+        };
 
         let resp = format!(
             "{{\"status\":\"bonded\",\"folder\":\"{}\",\"pool\":\"{}\",\"amount_added\":{},\"active_bond_b\":{},\"effective_weight\":{},\"cooldown_epochs\":{}}}",
@@ -834,28 +865,29 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
                                     let mut accepted = false;
                                     if let Ok(mut s) = loop_shared.store.lock() {
                                         if bm.slot > s.meta().slot {
-                                            accepted = true;
                                             let mut m = s.meta().clone();
                                             m.slot = bm.slot;
                                             m.epoch = bm.epoch;
                                             m.state_root = bm.block_proof.state_root;
                                             m.total_txs = bm.block_proof.total_txs;
                                             m.finality_ms = bm.finality_ms;
-                                            let _ = s.put_meta(m);
-                                            let _ = s.put_slot_summary(SlotProofSummary {
-                                                slot: bm.slot,
-                                                epoch: bm.epoch,
-                                                prev_state_root: bm.block_proof.prev_state_root,
-                                                state_root: bm.block_proof.state_root,
-                                                batch_merkle_root: bm.block_proof.batch_merkle_root,
-                                                nullifier_root: bm.block_proof.nullifier_accumulator_root,
-                                                quorum_cert_digest: bm.block_proof.quorum_cert.digest(),
-                                                tx_count: bm.block_proof.block_txs,
-                                                fee_burned: compute_fee_split(u128::from(bm.block_proof.block_txs) * 100).burned,
-                                                tip_proof_bytes: bm.block_proof.tip_size_bytes() as u64,
-                                                finality_ms: bm.finality_ms,
-                                            });
-                                            let _ = s.put_latest_block_proof(bm.block_proof.clone());
+                                            if s.put_meta(m).is_ok() {
+                                                accepted = true;
+                                                let _ = s.put_slot_summary(SlotProofSummary {
+                                                    slot: bm.slot,
+                                                    epoch: bm.epoch,
+                                                    prev_state_root: bm.block_proof.prev_state_root,
+                                                    state_root: bm.block_proof.state_root,
+                                                    batch_merkle_root: bm.block_proof.batch_merkle_root,
+                                                    nullifier_root: bm.block_proof.nullifier_accumulator_root,
+                                                    quorum_cert_digest: bm.block_proof.quorum_cert.digest(),
+                                                    tx_count: bm.block_proof.block_txs,
+                                                    fee_burned: compute_fee_split(u128::from(bm.block_proof.block_txs) * 100).burned,
+                                                    tip_proof_bytes: bm.block_proof.tip_size_bytes() as u64,
+                                                    finality_ms: bm.finality_ms,
+                                                });
+                                                let _ = s.put_latest_block_proof(bm.block_proof.clone());
+                                            }
                                         }
                                     }
                                     if accepted {
@@ -873,12 +905,12 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
                         }
                         GossipTopic::Votes => {
                             if let Ok(vm) = VoteMessage::decode(&frame.payload) {
-                                let current_win = produced_slots / 6;
                                 let current_height = loop_shared
                                     .store
                                     .lock()
                                     .map(|s| s.meta().slot)
                                     .unwrap_or(0);
+                                let current_win = current_height.max(produced_slots) / 6;
                                 let min_height =
                                     current_height.saturating_sub(SEEN_VOTE_RETENTION_HEIGHTS);
                                 seen_votes.retain(|(h, _), _| *h >= min_height);
@@ -906,10 +938,11 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
                                                         let Ok(mut fmap) = loop_shared.folders.lock() else {
                                                             continue;
                                                         };
-                                                        let tot: u128 = fmap.values().map(|f| f.weight(loop_shared.genesis.kappa)).sum();
+                                                        let tot: u128 = fmap.values().fold(0u128, |a, f| a.saturating_add(f.weight(loop_shared.genesis.kappa)));
                                                         let eq_w = fmap.get(&ev.folder_id).map(|f| f.weight(loop_shared.genesis.kappa)).unwrap_or(0);
                                                         if let Some(target) = fmap.get_mut(&ev.folder_id) {
-                                                            if target.slashed {
+                                                            // Do not let a prior 5% censorship slash make a validator immune to 100% equivocation slash.
+                                                            if target.lp_bond_b == 0 && target.burned_fee_f == 0 {
                                                                 continue;
                                                             }
                                                             if let Ok(rep) = apply_equivocation_slash(target, eq_w, tot.max(1)) {
@@ -940,10 +973,10 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
                                     VoteMessage::Equivocation(ev) => {
                                         if verify_committee_equivocation(&ev, current_win) {
                                             if let Ok(mut fmap) = loop_shared.folders.lock() {
-                                                let tot: u128 = fmap.values().map(|f| f.weight(loop_shared.genesis.kappa)).sum();
+                                                let tot: u128 = fmap.values().fold(0u128, |a, f| a.saturating_add(f.weight(loop_shared.genesis.kappa)));
                                                 let eq_w = fmap.get(&ev.folder_id).map(|f| f.weight(loop_shared.genesis.kappa)).unwrap_or(0);
                                                 if let Some(target) = fmap.get_mut(&ev.folder_id) {
-                                                    if !target.slashed {
+                                                    if target.lp_bond_b > 0 || target.burned_fee_f > 0 {
                                                         if let Ok(rep) = apply_equivocation_slash(target, eq_w, tot.max(1)) {
                                                             drop(fmap);
                                                             loop_shared.record_slash_event("equivocation", ev.folder_id, rep.bond_slashed, rep.fee_credit_burned, rep.remaining_bond_b, rep.remaining_fee_f);
