@@ -203,7 +203,21 @@ fn read_exact_with_deadline(
 
 fn read_raw_frame_capped(stream: &mut TcpStream, max_payload: usize) -> Result<(u8, Vec<u8>), NetworkError> {
     let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf).map_err(map_io_err)?;
+    let mut len_read = 0usize;
+    while len_read < 4 {
+        match stream.read(&mut len_buf[len_read..]) {
+            Ok(0) => return Err(NetworkError::Io("unexpected EOF".to_string())),
+            Ok(n) => len_read += n,
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                if len_read == 0 {
+                    return Err(NetworkError::Timeout);
+                }
+                // Partial header timed out mid-frame: close connection instead of desyncing stream.
+                return Err(NetworkError::InvalidFrame("timeout mid-header"));
+            }
+            Err(e) => return Err(map_io_err(e)),
+        }
+    }
     let total_len = u32::from_le_bytes(len_buf) as usize;
     if total_len == 0 || total_len > max_payload + 1 {
         return Err(NetworkError::InvalidFrame("invalid frame length"));
@@ -219,6 +233,7 @@ fn read_raw_frame_capped(stream: &mut TcpStream, max_payload: usize) -> Result<(
         read_exact_with_deadline(stream, &mut chunk[..need], deadline)?;
         payload.extend_from_slice(&chunk[..need]);
     }
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     Ok((ch_buf[0], payload))
 }
 
@@ -411,6 +426,9 @@ fn handle_connection(
     let my_conn_id = CONN_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
 
     if let Ok(mut guard) = shared.peers.lock() {
+        if guard.contains_key(&remote_id) {
+            return;
+        }
         guard.insert(
             remote_id,
             PeerConn {
@@ -425,14 +443,31 @@ fn handle_connection(
         addr: addr_label,
     });
 
+    let mut gossip_win_start = Instant::now();
+    let mut gossip_win_count = 0u32;
+    let mut last_sync_req: Option<Instant> = None;
+
     while !shared.shutdown.load(Ordering::Relaxed) {
         match read_raw_frame(&mut stream) {
             Ok((CH_GOSSIP, wrapped)) => {
+                if gossip_win_start.elapsed() >= Duration::from_secs(1) {
+                    gossip_win_start = Instant::now();
+                    gossip_win_count = 0;
+                }
+                gossip_win_count = gossip_win_count.saturating_add(1);
+                if gossip_win_count > 64 {
+                    continue;
+                }
                 if let Ok(frame) = verify_authed_gossip(&session_key, &wrapped) {
+                    // Dedup on topic + payload content so rotating unauthenticated sender_id cannot bypass SeenCache.
+                    let content_id = domain_hash(
+                        b"MOTE:GOSSIP_DEDUP:V1",
+                        &[frame.topic.as_str().as_bytes(), &frame.payload],
+                    );
                     let is_new = shared
                         .seen
                         .lock()
-                        .map(|mut s| s.insert(frame.msg_id))
+                        .map(|mut s| s.insert(content_id))
                         .unwrap_or(false);
                     if is_new {
                         let encoded = frame.encode();
@@ -443,6 +478,10 @@ fn handle_connection(
                 }
             }
             Ok((CH_SYNC_REQ, payload)) => {
+                if last_sync_req.is_some_and(|t| t.elapsed() < Duration::from_secs(1)) {
+                    continue;
+                }
+                last_sync_req = Some(Instant::now());
                 if let Ok(req) = SyncRequest::decode(&payload) {
                     if req.chain_id != shared.chain_id {
                         continue;
@@ -693,11 +732,15 @@ impl P2pNode {
                     "block_proof state_root != response state_root".to_string(),
                 ));
             }
-            if bp.height.checked_add(1) != Some(resp.slot) && bp.height != resp.slot {
+            if bp.height.checked_add(1) != Some(resp.slot) {
                 return Err(NetworkError::SyncVerificationFailed(
-                    "block_proof height inconsistent with response slot".to_string(),
+                    "block_proof height + 1 != response slot".to_string(),
                 ));
             }
+        } else if resp.slot != 0 || resp.epoch != 0 || resp.state_root != genesis_hash {
+            return Err(NetworkError::SyncVerificationFailed(
+                "non-genesis sync response missing BlockProof".to_string(),
+            ));
         }
         let verify_ms = verify_start.elapsed().as_secs_f64() * 1000.0;
 
@@ -892,6 +935,7 @@ mod tests {
             b"MOTE:SIGN_TX:V1",
             &[
                 &InvariantId::AmmConstantProduct.as_u32().to_le_bytes(),
+                &[OwnershipMode::Shared.to_u8()],
                 obj.id.as_bytes(),
                 obj.commitment().as_bytes(),
                 next_obj.commitment().as_bytes(),

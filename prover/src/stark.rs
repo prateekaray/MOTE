@@ -181,10 +181,9 @@ pub fn prove_stark_trace(
         interpolate_on_trace_domain(&public_inputs.pub_col7),
     ];
 
-    // Evaluate all trace columns (plus shifted t[3](g^{-1} * x)) over coset domain D.
+    // Evaluate all trace columns over coset domain D (no separate t3_prev leaf column).
     let mut domain_x = Vec::with_capacity(DOMAIN_SIZE);
     let mut trace_lde = Vec::with_capacity(DOMAIN_SIZE);
-    let mut t3_prev_lde = Vec::with_capacity(DOMAIN_SIZE);
     let mut trace_leaves = Vec::with_capacity(DOMAIN_SIZE);
 
     for i in 0..DOMAIN_SIZE {
@@ -194,13 +193,8 @@ pub fn prove_stark_trace(
         for c in 0..TRACE_COLS {
             row[c] = eval_poly(&trace_polys[c], x);
         }
-        let t3_prev = eval_poly(&trace_polys[3], x.mul(g_inv));
-        let mut leaf_buf = Vec::with_capacity(TRACE_COLS + 1);
-        leaf_buf.extend_from_slice(&row);
-        leaf_buf.push(t3_prev);
-        trace_leaves.push(hash_fp_row(&leaf_buf));
+        trace_leaves.push(hash_fp_row(&row));
         trace_lde.push(row);
-        t3_prev_lde.push(t3_prev);
     }
 
     let trace_tree = flat_merkle_tree(&trace_leaves)
@@ -226,7 +220,8 @@ pub fn prove_stark_trace(
     let mut quot_leaves = Vec::with_capacity(DOMAIN_SIZE);
     for i in 0..DOMAIN_SIZE {
         let x = domain_x[i];
-        let c_x = evaluate_air_constraints(&trace_lde[i], t3_prev_lde[i], &pub_polys, x, &alphas);
+        let t3_prev = eval_poly(&trace_polys[3], x.mul(g_inv));
+        let c_x = evaluate_air_constraints(&trace_lde[i], t3_prev, &pub_polys, x, &alphas);
         let zh_inv = x
             .pow(TRACE_LEN as u64)
             .sub(Fp::ONE)
@@ -263,23 +258,25 @@ pub fn prove_stark_trace(
     {
         z = tr.challenge_fp(b"ood_z_retry");
     }
+    let z_shift = z.mul(g_inv);
 
     let mut ood_trace = [Fp::ZERO; TRACE_COLS];
     for c in 0..TRACE_COLS {
         ood_trace[c] = eval_poly(&trace_polys[c], z);
     }
-    let ood_t3_prev = eval_poly(&trace_polys[3], z.mul(g_inv));
+    let ood_t3_prev = eval_poly(&trace_polys[3], z_shift);
     let ood_quotient = eval_poly(&quot_coeffs[..TRACE_LEN], z);
 
     tr.absorb_fps(b"ood_trace", &ood_trace);
     tr.absorb_fp(b"ood_t3_prev", ood_t3_prev);
     tr.absorb_fp(b"ood_quot", ood_quotient);
 
-    // Sample DEEP linear combination coefficients.
+    // Sample DEEP linear combination coefficients and degree-correction challenge.
     let mut gammas = [Fp::ZERO; TRACE_COLS + 2];
     for (i, gm) in gammas.iter_mut().enumerate() {
         *gm = tr.challenge_fp(&[b'g', i as u8]);
     }
+    let gamma_deg = tr.challenge_fp(b"g_deg");
 
     // Build layer-0 DEEP consistency polynomial evaluations on D.
     let mut layer0 = Vec::with_capacity(DOMAIN_SIZE);
@@ -289,13 +286,18 @@ pub fn prove_stark_trace(
             .sub(z)
             .inv()
             .ok_or(ProverError::StarkInternal("OOD z collided with domain"))?;
+        let denom_shift = x
+            .sub(z_shift)
+            .inv()
+            .ok_or(ProverError::StarkInternal("shifted OOD z collided with domain"))?;
         let mut acc = Fp::ZERO;
         for c in 0..TRACE_COLS {
             acc = acc.add(gammas[c].mul(trace_lde[i][c].sub(ood_trace[c]).mul(denom)));
         }
-        acc = acc.add(gammas[TRACE_COLS].mul(t3_prev_lde[i].sub(ood_t3_prev).mul(denom)));
+        acc = acc.add(gammas[TRACE_COLS].mul(trace_lde[i][3].sub(ood_t3_prev).mul(denom_shift)));
         acc = acc.add(gammas[TRACE_COLS + 1].mul(quot_lde[i].sub(ood_quotient).mul(denom)));
-        layer0.push(acc);
+        let scale = Fp::ONE.add(gamma_deg.mul(x));
+        layer0.push(acc.mul(scale));
     }
 
     // Execute FRI folding rounds down to degree-0 constant.
@@ -388,8 +390,6 @@ pub fn prove_stark_trace(
             index,
             trace_pos: trace_lde[pos_idx],
             trace_neg: trace_lde[neg_idx],
-            trace_t3_prev_pos: t3_prev_lde[pos_idx],
-            trace_t3_prev_neg: t3_prev_lde[neg_idx],
             quotient_pos: quot_lde[pos_idx],
             quotient_neg: quot_lde[neg_idx],
             trace_path_pos: open_flat_tree(&trace_tree, pos_idx),
@@ -432,10 +432,16 @@ pub fn prove_transition(
     signer_pk: &PqPublicKey,
     signature: &PqSignature,
 ) -> Result<TransitionProof, ProverError> {
-    // 1. Validate prior object Merkle witness.
+    // 1. Validate prior object Merkle witness and metadata consistency.
     witness.verify().map_err(|_| ProverError::InvalidWitness)?;
-    let prior_commitment = witness.object.commitment();
     let invariant_id = payload.invariant_id();
+    if witness.object.invariant_id != invariant_id.as_u32()
+        || witness.object.ownership != ownership
+        || (ownership == OwnershipMode::Owned && witness.object.owner != signer_pk.key_hash())
+    {
+        return Err(ProverError::InvalidWitness);
+    }
+    let prior_commitment = witness.object.commitment();
     let nullifier = Nullifier::derive(&signer_pk.key_hash(), &witness.object.id, witness.object.version);
 
     // 2. Verify post-quantum signature off-chain over the canonical transition digest.
@@ -443,6 +449,7 @@ pub fn prove_transition(
         b"MOTE:SIGN_TX:V1",
         &[
             &invariant_id.as_u32().to_le_bytes(),
+            &[ownership.to_u8()],
             witness.object.id.as_bytes(),
             prior_commitment.as_bytes(),
             next_commitment.as_bytes(),
@@ -608,9 +615,11 @@ mod tests {
     use mote_kernel::predicate::{AmmPoolState, TokenState};
     use mote_kernel::verifier::verify_transition;
 
+    #[allow(clippy::too_many_arguments)]
     fn sign_tx_for_test(
         kp: &mut PqKeypair,
         inv: InvariantId,
+        ownership: OwnershipMode,
         obj_id: &Digest,
         prior_comm: &Digest,
         next_comm: &Digest,
@@ -621,6 +630,7 @@ mod tests {
             b"MOTE:SIGN_TX:V1",
             &[
                 &inv.as_u32().to_le_bytes(),
+                &[ownership.to_u8()],
                 obj_id.as_bytes(),
                 prior_comm.as_bytes(),
                 next_comm.as_bytes(),
@@ -666,6 +676,7 @@ mod tests {
         let sig = sign_tx_for_test(
             &mut kp,
             InvariantId::AmmConstantProduct,
+            OwnershipMode::Shared,
             &obj.id,
             &obj.commitment(),
             &next_obj.commitment(),
@@ -722,6 +733,7 @@ mod tests {
         let bad_sig = sign_tx_for_test(
             &mut kp,
             InvariantId::AmmConstantProduct,
+            OwnershipMode::Shared,
             &obj.id,
             &obj.commitment(),
             &bad_next_obj.commitment(),
@@ -791,6 +803,7 @@ mod tests {
         let sig = sign_tx_for_test(
             &mut kp,
             InvariantId::TokenConservation,
+            OwnershipMode::Owned,
             &obj.id,
             &obj.commitment(),
             &next_obj.commitment(),
@@ -870,6 +883,7 @@ mod tests {
         let sig = sign_tx_for_test(
             &mut kp,
             InvariantId::AmmConstantProduct,
+            OwnershipMode::Shared,
             &obj.id,
             &obj.commitment(),
             &next_obj.commitment(),

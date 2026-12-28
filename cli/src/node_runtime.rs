@@ -323,15 +323,17 @@ impl RuntimeShared {
     fn active_weight(&self) -> u128 {
         self.folders
             .lock()
-            .map(|m| m.values().map(|f| f.weight(self.genesis.kappa)).sum())
+            .map(|m| {
+                m.values()
+                    .fold(0u128, |acc, f| acc.saturating_add(f.weight(self.genesis.kappa)))
+            })
             .unwrap_or(0)
     }
 
     fn emit_ws(&self, json_event: &str) {
-        if let Ok(guard) = self.ws_hub.lock() {
-            if let Some(hub) = guard.as_ref() {
-                hub.broadcast(json_event);
-            }
+        let maybe_hub = self.ws_hub.lock().ok().and_then(|g| g.clone());
+        if let Some(hub) = maybe_hub {
+            hub.broadcast(json_event);
         }
     }
 
@@ -535,15 +537,24 @@ impl RpcHandler for RuntimeShared {
     }
 
     fn request_faucet(&self, recipient: &str) -> (u16, String) {
-        if recipient.is_empty() || recipient.len() > 128 {
-            return (400, "{\"error\":\"recipient must be 1..=128 bytes\"}".to_string());
+        if recipient.is_empty()
+            || recipient.len() > 128
+            || !recipient
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && b != b'\\' && b != b'"')
+        {
+            return (
+                400,
+                "{\"error\":\"recipient must be 1..=128 printable ASCII chars\"}".to_string(),
+            );
         }
+        let canonical = recipient.to_ascii_lowercase();
         let now = unix_now_secs();
         let mut store = match self.store.lock() {
             Ok(g) => g,
             Err(_) => return (500, "{\"error\":\"storage lock failed\"}".to_string()),
         };
-        let mut rec = store.get_faucet_record(recipient);
+        let mut rec = store.get_faucet_record(&canonical);
         if rec.last_claim_unix > 0
             && now.saturating_sub(rec.last_claim_unix) < self.genesis.faucet_cooldown_secs
         {
@@ -563,13 +574,13 @@ impl RpcHandler for RuntimeShared {
             .lp_bond_balance
             .saturating_add(self.genesis.faucet_lp_amount);
         rec.last_claim_unix = now;
-        if let Err(e) = store.put_faucet_record(recipient, rec) {
+        if let Err(e) = store.put_faucet_record(&canonical, rec) {
             return (500, format!("{{\"error\":\"{}\"}}", escape_json(&e.to_string())));
         }
         let next_allowed = now.saturating_add(self.genesis.faucet_cooldown_secs);
         let resp = format!(
             "{{\"status\":\"ok\",\"recipient\":\"{}\",\"tmote_granted\":{},\"lp_bond_granted\":{},\"tmote_balance\":{},\"lp_bond_balance\":{},\"next_allowed_at_unix\":{}}}",
-            escape_json(recipient),
+            escape_json(&canonical),
             self.genesis.faucet_tmote_amount,
             self.genesis.faucet_lp_amount,
             rec.tmote_balance,
@@ -578,16 +589,22 @@ impl RpcHandler for RuntimeShared {
         );
         self.emit_ws(&format!(
             "{{\"event\":\"faucet_grant\",\"recipient\":\"{}\",\"tmote_granted\":{}}}",
-            escape_json(recipient),
+            escape_json(&canonical),
             self.genesis.faucet_tmote_amount
         ));
         (200, resp)
     }
 
     fn submit_bond(&self, body: &JsonValue) -> (u16, String) {
+        const MAX_BOND_ADD: u128 = 1_000_000_000_000;
         let amount = match body.get_u128("amount") {
-            Ok(a) if a > 0 => a,
-            _ => return (400, "{\"error\":\"positive numeric 'amount' required\"}".to_string()),
+            Ok(a) if a > 0 && a <= MAX_BOND_ADD => a,
+            _ => {
+                return (
+                    400,
+                    "{\"error\":\"'amount' must be within 1..=1000000000000\"}".to_string(),
+                )
+            }
         };
         let pool = match body.get_str_or("pool", "tMOTE-tUSDC") {
             Ok(p) if !p.is_empty() && p.len() <= 64 => p,
@@ -609,6 +626,12 @@ impl RpcHandler for RuntimeShared {
             let entry = map
                 .entry(fid)
                 .or_insert_with(|| FolderState::new(fid, 0, 50_000));
+            if entry.slashed {
+                return (
+                    409,
+                    "{\"error\":\"cannot bond into a slashed validator seat\"}".to_string(),
+                );
+            }
             entry.lp_bond_b = entry.lp_bond_b.saturating_add(amount);
             let ub = entry.lp_bond_b;
             let uw = entry.weight(self.genesis.kappa);
@@ -847,6 +870,10 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
 
         // Track incoming gossip votes for live equivocation detection.
         let mut seen_votes: BTreeMap<(u64, Digest), FolderVote> = BTreeMap::new();
+        let mut seen_equivocations: std::collections::BTreeSet<(u64, Digest)> =
+            std::collections::BTreeSet::new();
+        let mut seen_omissions: std::collections::BTreeSet<Digest> =
+            std::collections::BTreeSet::new();
 
         while !loop_stop.load(Ordering::Relaxed) {
             // 1. Drain live P2P gossip events.
@@ -971,34 +998,73 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
                                         }
                                     }
                                     VoteMessage::Equivocation(ev) => {
-                                        if verify_committee_equivocation(&ev, current_win) {
-                                            if let Ok(mut fmap) = loop_shared.folders.lock() {
-                                                let tot: u128 = fmap.values().fold(0u128, |a, f| a.saturating_add(f.weight(loop_shared.genesis.kappa)));
-                                                let eq_w = fmap.get(&ev.folder_id).map(|f| f.weight(loop_shared.genesis.kappa)).unwrap_or(0);
-                                                if let Some(target) = fmap.get_mut(&ev.folder_id) {
-                                                    if target.lp_bond_b > 0 || target.burned_fee_f > 0 {
-                                                        if let Ok(rep) = apply_equivocation_slash(target, eq_w, tot.max(1)) {
-                                                            drop(fmap);
-                                                            loop_shared.record_slash_event("equivocation", ev.folder_id, rep.bond_slashed, rep.fee_credit_burned, rep.remaining_bond_b, rep.remaining_fee_f);
+                                        let key = (ev.height, ev.folder_id);
+                                        if ev.height < min_height
+                                            || seen_equivocations.contains(&key)
+                                            || !verify_committee_equivocation(&ev, current_win)
+                                        {
+                                            continue;
+                                        }
+                                        if let Ok(mut fmap) = loop_shared.folders.lock() {
+                                            let tot: u128 = fmap.values().fold(0u128, |a, f| {
+                                                a.saturating_add(f.weight(loop_shared.genesis.kappa))
+                                            });
+                                            let eq_w = fmap
+                                                .get(&ev.folder_id)
+                                                .map(|f| f.weight(loop_shared.genesis.kappa))
+                                                .unwrap_or(0);
+                                            if let Some(target) = fmap.get_mut(&ev.folder_id) {
+                                                if target.lp_bond_b > 0 || target.burned_fee_f > 0 {
+                                                    if let Ok(rep) = apply_equivocation_slash(
+                                                        target,
+                                                        eq_w,
+                                                        tot.max(1),
+                                                    ) {
+                                                        if seen_equivocations.len() >= MAX_SEEN_VOTES {
+                                                            if let Some(oldest) =
+                                                                seen_equivocations.iter().next().copied()
+                                                            {
+                                                                seen_equivocations.remove(&oldest);
+                                                            }
                                                         }
+                                                        seen_equivocations.insert(key);
+                                                        drop(fmap);
+                                                        loop_shared.record_slash_event(
+                                                            "equivocation",
+                                                            ev.folder_id,
+                                                            rep.bond_slashed,
+                                                            rep.fee_credit_burned,
+                                                            rep.remaining_bond_b,
+                                                            rep.remaining_fee_f,
+                                                        );
                                                     }
                                                 }
                                             }
                                         }
                                     }
                                     VoteMessage::OmissionProof(op) => {
-                                        if !has_registered_witness(&op, current_win) {
+                                        if seen_omissions.contains(&op.intent_id)
+                                            || !has_registered_witness(&op, current_win)
+                                        {
                                             continue;
                                         }
                                         let cid = folder_id_for_name("chaos");
                                         let maybe_rep = loop_shared.folders.lock().ok().and_then(|mut fmap| {
                                             let target = fmap.get_mut(&cid)?;
-                                            if target.slashed {
+                                            if target.lp_bond_b == 0 && target.burned_fee_f == 0 {
                                                 return None;
                                             }
                                             apply_censorship_slash(target, &op).ok()
                                         });
                                         if let Some(rep) = maybe_rep {
+                                            if seen_omissions.len() >= MAX_SEEN_VOTES {
+                                                if let Some(oldest) =
+                                                    seen_omissions.iter().next().copied()
+                                                {
+                                                    seen_omissions.remove(&oldest);
+                                                }
+                                            }
+                                            seen_omissions.insert(op.intent_id);
                                             loop_shared.record_slash_event(
                                                 "omission_censorship",
                                                 cid,
@@ -1147,6 +1213,7 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
                     b"MOTE:SIGN_TX:V1",
                     &[
                         &InvariantId::AmmConstantProduct.as_u32().to_le_bytes(),
+                        &[OwnershipMode::Shared.to_u8()],
                         amm_obj.id.as_bytes(),
                         amm_obj.commitment().as_bytes(),
                         next_obj.commitment().as_bytes(),
@@ -1186,10 +1253,13 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
                             .ok()
                             .and_then(|m| m.get(&id).map(|f| f.weight(loop_shared.genesis.kappa)))
                             .unwrap_or_else(|| compute_weight(34_000_000, 600_000, loop_shared.genesis.kappa));
+                        if w == 0 {
+                            continue;
+                        }
                         val_entries.push(ValidatorEntry {
                             id,
                             public_key: kp.public_key(),
-                            weight: w.max(1),
+                            weight: w,
                         });
                         val_kps.push((id, kp));
                     }
@@ -1222,15 +1292,35 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
                     amm_obj = next_obj;
                     amm_state = next_state;
                     let finality_ms = start.elapsed().as_millis() as u64;
-                    let slot = block.height + 1;
+                    let Some(slot) = block.height.checked_add(1) else {
+                        continue;
+                    };
                     let epoch = slot / loop_shared.genesis.epoch_length_slots.max(1);
                     let fee_burned = compute_fee_split(u128::from(block.block_txs) * 100).burned;
 
-                    // Credit fee burn F_i to producer.
+                    // Credit fee burn F_i to non-slashed producer and persist.
                     let my_id = folder_id_for_name(&loop_opts.folder_name);
                     if let Ok(mut fmap) = loop_shared.folders.lock() {
                         if let Some(me) = fmap.get_mut(&my_id) {
-                            me.burned_fee_f = me.burned_fee_f.saturating_add(fee_burned);
+                            if !me.slashed {
+                                me.burned_fee_f = me.burned_fee_f.saturating_add(fee_burned);
+                                if let Ok(mut s) = loop_shared.store.lock() {
+                                    let (unb, unl) = s
+                                        .get_folder(&my_id)
+                                        .map(|r| (r.unbonding_amount, r.unlock_epoch))
+                                        .unwrap_or((
+                                            0,
+                                            epoch.saturating_add(
+                                                loop_shared.genesis.lp_cooldown_epochs,
+                                            ),
+                                        ));
+                                    let _ = s.put_folder(PersistedFolderRecord {
+                                        state: *me,
+                                        unbonding_amount: unb,
+                                        unlock_epoch: unl,
+                                    });
+                                }
+                            }
                         }
                     }
 

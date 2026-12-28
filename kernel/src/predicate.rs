@@ -340,6 +340,34 @@ pub fn check_amm_constant_product(
             "constant product decreased: x' * y' < x * y",
         ));
     }
+    // Helper: (reserve_in * 10000 + delta_in * (10000 - fee_bps)) * next_out >= reserve_in * reserve_out * 10000
+    // using exact U256 intermediates (with 256-bit+ carry via splitting or checked U256 scaling).
+    let fee_factor = BPS_DENOM - u128::from(prior.fee_bps);
+    let check_fee_adjusted = |res_in: u128,
+                              res_out: u128,
+                              delta_in: u128,
+                              next_out: u128|
+     -> Result<(), PredicateError> {
+        // Exact comparison without premature u128 overflow:
+        // Compare (res_in * next_out) * 10000 + (delta_in * next_out) * (10000 - fee_bps)
+        //      >= (res_in * res_out) * 10000
+        // Equivalently:
+        // (delta_in * next_out) * (10000 - fee_bps) >= (res_in * (res_out - next_out)) * 10000
+        let delta_out = res_out
+            .checked_sub(next_out)
+            .ok_or(PredicateError::AmmViolation("invalid swap direction"))?;
+        let d_in_out = u256_mul(delta_in, next_out);
+        let d_out_in = u256_mul(res_in, delta_out);
+        let lhs = u256_mul_u128(d_in_out, fee_factor)?;
+        let rhs = u256_mul_u128(d_out_in, BPS_DENOM)?;
+        if lhs < rhs {
+            return Err(PredicateError::AmmViolation(
+                "swap underpaid required LP fee",
+            ));
+        }
+        Ok(())
+    };
+
     if dx_in > 0 {
         let expected_x = prior
             .reserve_x
@@ -350,31 +378,41 @@ pub fn check_amm_constant_product(
                 "reserves inconsistent with declared dx_in swap",
             ));
         }
-        // Fee-adjusted check: (x * 10000 + dx * (10000 - fee_bps)) * y' >= x * y * 10000.
-        // Computed safely via u128 checked/u256 multiplication.
-        let eff_x_scaled = prior
+        check_fee_adjusted(prior.reserve_x, prior.reserve_y, dx_in, next.reserve_y)?;
+    } else if next.reserve_y < prior.reserve_y {
+        // Prevent bypassing fee_bps on X->Y swaps by passing dx_in = 0.
+        let inferred_dx = next
             .reserve_x
-            .checked_mul(BPS_DENOM)
-            .and_then(|lhs| {
-                let net_dx = dx_in.checked_mul(BPS_DENOM - u128::from(prior.fee_bps))?;
-                lhs.checked_add(net_dx)
-            })
-            .ok_or(PredicateError::ArithmeticOverflow)?;
-        let rhs = u256_mul(eff_x_scaled, next.reserve_y);
-        let lhs = u256_mul(
-            prior
-                .reserve_x
-                .checked_mul(BPS_DENOM)
-                .ok_or(PredicateError::ArithmeticOverflow)?,
-            prior.reserve_y,
-        );
-        if rhs < lhs {
-            return Err(PredicateError::AmmViolation(
-                "swap underpaid required LP fee",
-            ));
-        }
+            .checked_sub(prior.reserve_x)
+            .ok_or(PredicateError::AmmViolation(
+                "constant product cannot decrease reserves on both sides",
+            ))?;
+        check_fee_adjusted(prior.reserve_x, prior.reserve_y, inferred_dx, next.reserve_y)?;
+    } else if next.reserve_x < prior.reserve_x {
+        // Enforce symmetric fee adjustment on Y->X swaps.
+        let inferred_dy = next
+            .reserve_y
+            .checked_sub(prior.reserve_y)
+            .ok_or(PredicateError::AmmViolation(
+                "constant product cannot decrease reserves on both sides",
+            ))?;
+        check_fee_adjusted(prior.reserve_y, prior.reserve_x, inferred_dy, next.reserve_x)?;
     }
     u256_checked_sub(k_next, k_prior).ok_or(PredicateError::ArithmeticOverflow)
+}
+
+/// Multiplies a `U256` by a small `u128` scalar, returning `ArithmeticOverflow` on overflow.
+fn u256_mul_u128(v: U256, s: u128) -> Result<U256, PredicateError> {
+    let lo_prod = u256_mul(v.lo, s);
+    let hi_prod = u256_mul(v.hi, s);
+    if hi_prod.hi != 0 {
+        return Err(PredicateError::ArithmeticOverflow);
+    }
+    let hi = lo_prod
+        .hi
+        .checked_add(hi_prod.lo)
+        .ok_or(PredicateError::ArithmeticOverflow)?;
+    Ok(U256 { lo: lo_prod.lo, hi })
 }
 
 /// Permitted action for `Mote.LpCooldownBond`.
@@ -505,6 +543,8 @@ pub fn check_lp_cooldown_bond(
             {
                 return Err(PredicateError::CooldownViolation("invalid deposit transition"));
             }
+            // Ensure active_bond + unbonding_amount stays slashable without u128 overflow.
+            let _ = next.total_slashable()?;
             Ok(())
         }
         LpBondAction::RequestUnbond(amount) => {
@@ -522,10 +562,14 @@ pub fn check_lp_cooldown_bond(
                 .current_epoch
                 .checked_add(COOLDOWN_EPOCHS)
                 .ok_or(PredicateError::ArithmeticOverflow)?;
+            let required_unlock = if amount == 0 {
+                prior.unlock_epoch
+            } else {
+                prior.unlock_epoch.max(min_unlock)
+            };
             if next.active_bond != expected_active
                 || next.unbonding_amount != expected_unbonding
-                || next.unlock_epoch < min_unlock
-                || next.unlock_epoch > min_unlock
+                || next.unlock_epoch != required_unlock
                 || next.is_slashed != prior.is_slashed
             {
                 return Err(PredicateError::CooldownViolation(
@@ -562,6 +606,11 @@ pub fn check_lp_cooldown_bond(
             Ok(())
         }
         LpBondAction::Slash(slash_amount) => {
+            if slash_amount == 0 {
+                return Err(PredicateError::CooldownViolation(
+                    "slash amount must be positive",
+                ));
+            }
             let prior_total = prior.total_slashable()?;
             let next_total = next.total_slashable()?;
             let expected_next = prior_total
@@ -813,5 +862,53 @@ mod tests {
             ..ready
         };
         assert!(check_lp_cooldown_bond(&slashed, &exited, LpBondAction::FinalizeUnbond(500)).is_err());
+    }
+
+    #[test]
+    fn audit_regression_amm_fee_bypass_and_lp_deposit_overflow() {
+        // 1. dx_in = 0 cannot bypass fee_bps on X->Y swaps.
+        let prior = AmmPoolState {
+            reserve_x: 1_000_000,
+            reserve_y: 1_000_000,
+            fee_bps: 30,
+            lp_shares: 1_000_000,
+        };
+        let unpaid_xy = AmmPoolState {
+            reserve_x: 1_100_000,
+            reserve_y: 909_091, // satisfies x'*y' >= x*y, underpays 0.30% LP fee
+            fee_bps: 30,
+            lp_shares: 1_000_000,
+        };
+        assert!(check_amm_constant_product(&prior, &unpaid_xy, 0).is_err());
+
+        // 2. Y->X swaps also enforce fee_bps.
+        let unpaid_yx = AmmPoolState {
+            reserve_x: 909_091,
+            reserve_y: 1_100_000,
+            fee_bps: 30,
+            lp_shares: 1_000_000,
+        };
+        assert!(check_amm_constant_product(&prior, &unpaid_yx, 0).is_err());
+
+        // 3. LP Deposit cannot push active_bond + unbonding_amount above u128::MAX.
+        let lp_prior = LpBondState {
+            active_bond: u128::MAX - 10,
+            unbonding_amount: 5,
+            unlock_epoch: 2,
+            current_epoch: 1,
+            is_slashed: false,
+        };
+        let lp_overflow = LpBondState {
+            active_bond: u128::MAX,
+            ..lp_prior
+        };
+        assert!(check_lp_cooldown_bond(&lp_prior, &lp_overflow, LpBondAction::Deposit(10)).is_err());
+
+        // 4. Zero-amount Slash cannot mark a bond slashed with zero penalty.
+        let lp_zero_slash = LpBondState {
+            is_slashed: true,
+            ..lp_prior
+        };
+        assert!(check_lp_cooldown_bond(&lp_prior, &lp_zero_slash, LpBondAction::Slash(0)).is_err());
     }
 }

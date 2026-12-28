@@ -5,6 +5,11 @@ use std::collections::BTreeMap;
 /// Maximum JSON nesting depth allowed to prevent stack overflow on hostile input.
 const MAX_JSON_DEPTH: usize = 64;
 
+#[inline]
+fn is_strict_uint(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
 /// Parsed JSON value.
 #[derive(Clone, Debug, PartialEq)]
 pub enum JsonValue {
@@ -52,10 +57,10 @@ impl JsonValue {
     pub fn get_u64_or(&self, key: &str, default: u64) -> Result<u64, String> {
         match self.as_object()?.get(key) {
             None | Some(Self::Null) => Ok(default),
-            Some(Self::Number(s)) | Some(Self::Str(s)) => s
+            Some(Self::Number(s)) | Some(Self::Str(s)) if is_strict_uint(s) => s
                 .parse::<u64>()
                 .map_err(|_| format!("field '{key}' is not a valid u64")),
-            Some(_) => Err(format!("field '{key}' must be a u64")),
+            Some(_) => Err(format!("field '{key}' must be an unsigned integer")),
         }
     }
 
@@ -63,10 +68,10 @@ impl JsonValue {
     pub fn get_u128_or(&self, key: &str, default: u128) -> Result<u128, String> {
         match self.as_object()?.get(key) {
             None | Some(Self::Null) => Ok(default),
-            Some(Self::Number(s)) | Some(Self::Str(s)) => s
+            Some(Self::Number(s)) | Some(Self::Str(s)) if is_strict_uint(s) => s
                 .parse::<u128>()
                 .map_err(|_| format!("field '{key}' is not a valid u128")),
-            Some(_) => Err(format!("field '{key}' must be a u128")),
+            Some(_) => Err(format!("field '{key}' must be an unsigned integer")),
         }
     }
 
@@ -176,15 +181,37 @@ impl<'a> Parser<'a> {
         if self.src.get(self.pos) == Some(&b'-') {
             self.pos += 1;
         }
-        while let Some(&b) = self.src.get(self.pos) {
-            if b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-') {
+        match self.src.get(self.pos) {
+            Some(b'0') => {
                 self.pos += 1;
-            } else {
-                break;
+            }
+            Some(b) if (b'1'..=b'9').contains(b) => {
+                while self.src.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                    self.pos += 1;
+                }
+            }
+            _ => return Err("invalid number".to_string()),
+        }
+        if self.src.get(self.pos) == Some(&b'.') {
+            self.pos += 1;
+            if !self.src.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                return Err("invalid number fraction".to_string());
+            }
+            while self.src.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                self.pos += 1;
             }
         }
-        if self.pos == start {
-            return Err("invalid number".to_string());
+        if matches!(self.src.get(self.pos), Some(b'e' | b'E')) {
+            self.pos += 1;
+            if matches!(self.src.get(self.pos), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            if !self.src.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                return Err("invalid number exponent".to_string());
+            }
+            while self.src.get(self.pos).is_some_and(u8::is_ascii_digit) {
+                self.pos += 1;
+            }
         }
         let s = std::str::from_utf8(&self.src[start..self.pos])
             .map_err(|_| "invalid UTF-8 in number".to_string())?;

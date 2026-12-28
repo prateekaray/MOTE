@@ -9,8 +9,26 @@
 # Trigger live Omission Fraud Proof censorship slashing:
 #   docker compose -f docker-compose.testnet.yml --profile censorship up --build
 
+x-hardening: &hardening
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  read_only: true
+  tmpfs:
+    - /tmp
+  mem_limit: 512m
+  cpus: "1.0"
+  pids_limit: 128
+  logging:
+    driver: json-file
+    options:
+      max-size: "10m"
+      max-file: "3"
+
 services:
   folder-1:
+    <<: *hardening
     build: .
     container_name: mote-folder-1
     command:
@@ -21,6 +39,8 @@ services:
       - folder-1
       - --listen
       - /ip4/0.0.0.0/udp/9000/quic-v1
+      - --rpc-host
+      - 0.0.0.0
       - --rpc-port
       - "8545"
       - --slot-ms
@@ -28,8 +48,8 @@ services:
       - --data-dir
       - /data
     ports:
-      - "9000:9000/udp"
-      - "9000:9000/tcp"
+      - "127.0.0.1:9000:9000/udp"
+      - "127.0.0.1:9000:9000/tcp"
       - "127.0.0.1:8545:8545"
     volumes:
       - folder1-data:/data
@@ -42,6 +62,7 @@ services:
       retries: 10
 
   folder-2:
+    <<: *hardening
     build: .
     container_name: mote-folder-2
     depends_on:
@@ -58,13 +79,15 @@ services:
       - /ip4/0.0.0.0/udp/9001/quic-v1
       - --bootnodes
       - /dns4/folder-1/udp/9000/quic-v1
+      - --rpc-host
+      - 0.0.0.0
       - --rpc-port
       - "8546"
       - --data-dir
       - /data
     ports:
-      - "9001:9001/udp"
-      - "9001:9001/tcp"
+      - "127.0.0.1:9001:9001/udp"
+      - "127.0.0.1:9001:9001/tcp"
       - "127.0.0.1:8546:8546"
     volumes:
       - folder2-data:/data
@@ -77,6 +100,7 @@ services:
       retries: 10
 
   folder-3:
+    <<: *hardening
     build: .
     container_name: mote-folder-3
     depends_on:
@@ -93,13 +117,15 @@ services:
       - /ip4/0.0.0.0/udp/9002/quic-v1
       - --bootnodes
       - /dns4/folder-1/udp/9000/quic-v1,/dns4/folder-2/udp/9001/quic-v1
+      - --rpc-host
+      - 0.0.0.0
       - --rpc-port
       - "8547"
       - --data-dir
       - /data
     ports:
-      - "9002:9002/udp"
-      - "9002:9002/tcp"
+      - "127.0.0.1:9002:9002/udp"
+      - "127.0.0.1:9002:9002/tcp"
       - "127.0.0.1:8547:8547"
     volumes:
       - folder3-data:/data
@@ -112,6 +138,7 @@ services:
       retries: 10
 
   light-node:
+    <<: *hardening
     build: .
     container_name: mote-light-node
     depends_on:
@@ -126,6 +153,8 @@ services:
       - /ip4/0.0.0.0/udp/9003/quic-v1
       - --bootnodes
       - /dns4/folder-1/udp/9000/quic-v1
+      - --rpc-host
+      - 0.0.0.0
       - --rpc-port
       - "8548"
       - --data-dir
@@ -136,8 +165,16 @@ services:
       - light-data:/data
     networks:
       - mote-testnet
+    healthcheck:
+      test: ["CMD", "curl", "-sf", "http://127.0.0.1:8548/health"]
+      interval: 5s
+      timeout: 2s
+      retries: 10
 
+  # Note: Run only one chaos profile at a time (`--profile chaos` OR `--profile censorship`),
+  # because both simulate offences on the single Testnet-0 `chaos` committee seat.
   chaos-node:
+    <<: *hardening
     build: .
     container_name: mote-chaos-node
     profiles: ["chaos"]
@@ -165,6 +202,7 @@ services:
       - mote-testnet
 
   chaos-censor:
+    <<: *hardening
     build: .
     container_name: mote-chaos-censor
     profiles: ["censorship"]

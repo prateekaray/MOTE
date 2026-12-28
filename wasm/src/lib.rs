@@ -105,9 +105,11 @@ fn folder_keypair_for_name(name: &str, window: u64) -> Result<PqKeypair, String>
     PqKeypair::from_seed(seed, 3).map_err(|e| e.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sign_tx_msg(
     kp: &mut PqKeypair,
     inv: InvariantId,
+    ownership: OwnershipMode,
     obj_id: &Digest,
     prior_comm: &Digest,
     next_comm: &Digest,
@@ -118,6 +120,7 @@ fn sign_tx_msg(
         b"MOTE:SIGN_TX:V1",
         &[
             &inv.as_u32().to_le_bytes(),
+            &[ownership.to_u8()],
             obj_id.as_bytes(),
             prior_comm.as_bytes(),
             next_comm.as_bytes(),
@@ -135,6 +138,12 @@ pub fn init_genesis_impl(genesis_json: &str) -> Result<String, String> {
     let version = val.get_str_or("version", "0.2.0-testnet")?;
     let kappa = val.get_u128_or("kappa", DEFAULT_KAPPA)?;
     let epoch_length_slots = val.get_u64_or("epoch_length_slots", 10)?;
+    if chain_id != "mote-testnet-0" {
+        return Err(format!("unexpected chain_id '{chain_id}' (expected 'mote-testnet-0')"));
+    }
+    if kappa != DEFAULT_KAPPA {
+        return Err(format!("unexpected kappa {kappa} (expected {DEFAULT_KAPPA})"));
+    }
     if epoch_length_slots == 0 {
         return Err("epoch_length_slots must be >= 1".to_string());
     }
@@ -305,6 +314,7 @@ pub fn prove_and_submit_transition_impl(
             let sig = sign_tx_msg(
                 &mut user_kp,
                 InvariantId::TokenConservation,
+                OwnershipMode::Owned,
                 &obj_id,
                 &prior_obj.commitment(),
                 &next_obj.commitment(),
@@ -398,6 +408,7 @@ pub fn prove_and_submit_transition_impl(
             let sig = sign_tx_msg(
                 &mut user_kp,
                 InvariantId::AmmConstantProduct,
+                OwnershipMode::Shared,
                 &amm_obj.id,
                 &amm_obj.commitment(),
                 &next_obj.commitment(),
@@ -550,6 +561,7 @@ pub fn prove_and_submit_transition_impl(
             let sig = sign_tx_msg(
                 &mut user_kp,
                 InvariantId::LpCooldownBond,
+                OwnershipMode::Shared,
                 &obj_id,
                 &prior_obj.commitment(),
                 &next_obj.commitment(),
@@ -632,10 +644,11 @@ pub fn verify_transition_impl(transition_json: &str) -> Result<String, String> {
     let size_kb = (size_bytes as f64) / 1024.0;
     match kernel_verify_transition(&tx, &expected_root, &backend) {
         Ok(()) => Ok(format!(
-            "{{\"valid\":true,\"state_root\":\"{}\",\"invariant\":\"{}\",\"nullifier\":\"{}\",\"size_bytes\":{},\"size_kb\":{:.2}}}",
+            "{{\"valid\":true,\"state_root\":\"{}\",\"invariant\":\"{}\",\"nullifier\":\"{}\",\"sig_commitment\":\"{}\",\"size_bytes\":{},\"size_kb\":{:.2}}}",
             expected_root,
             tx.invariant_id.name(),
             tx.nullifier.digest(),
+            tx.sig_commitment,
             size_bytes,
             size_kb,
         )),
@@ -685,7 +698,7 @@ pub fn verify_genesis_to_tip_impl(block_proof_json: &str) -> Result<String, Stri
             let verified_slot = block.height.saturating_add(1);
             let verified_epoch = verified_slot / 10;
             Ok(format!(
-                "{{\"valid\":true,\"genesis_root\":\"{}\",\"state_root\":\"{}\",\"height\":{},\"slot\":{},\"epoch\":{},\"block_txs\":{},\"total_txs\":{},\"tip_size_kb\":{:.2},\"full_size_kb\":{:.2},\"quorum_signed\":\"{}\",\"quorum_total\":\"{}\"}}",
+                "{{\"valid\":true,\"genesis_root\":\"{}\",\"state_root\":\"{}\",\"height\":{},\"slot\":{},\"epoch\":{},\"block_txs\":{},\"total_txs\":{},\"nullifier_root\":\"{}\",\"qc_digest\":\"{}\",\"tip_size_kb\":{:.2},\"full_size_kb\":{:.2},\"quorum_signed\":\"{}\",\"quorum_total\":\"{}\"}}",
                 block.genesis_root,
                 block.state_root,
                 block.height,
@@ -693,6 +706,8 @@ pub fn verify_genesis_to_tip_impl(block_proof_json: &str) -> Result<String, Stri
                 verified_epoch,
                 block.block_txs,
                 block.total_txs,
+                block.nullifier_accumulator_root,
+                block.quorum_cert.digest(),
                 tip_kb,
                 full_kb,
                 block.quorum_cert.signed_weight,
@@ -759,11 +774,9 @@ mod wasm_abi {
     fn store_result(json: String) -> i32 {
         let Ok(len) = i32::try_from(json.len()) else {
             let fallback = "{\"__error\":\"result exceeds i32::MAX\"}".to_string();
-            let flen = fallback.len() as i32;
             RESULT_BUF.with(|buf| {
                 *buf.borrow_mut() = fallback.into_bytes();
             });
-            let _ = flen;
             return -1;
         };
         RESULT_BUF.with(|buf| {
@@ -804,6 +817,17 @@ mod wasm_abi {
     #[no_mangle]
     pub extern "C" fn mote_result_len() -> usize {
         RESULT_BUF.with(|buf| buf.borrow().len())
+    }
+
+    #[no_mangle]
+    pub extern "C" fn mote_clear_result() {
+        RESULT_BUF.with(|buf| {
+            let mut b = buf.borrow_mut();
+            b.fill(0);
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+            let _ = core::hint::black_box(b.as_slice());
+            b.clear();
+        });
     }
 
     unsafe fn read_utf8<'a>(ptr: *const u8, len: usize) -> Result<&'a str, String> {

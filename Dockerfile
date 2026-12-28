@@ -14,15 +14,15 @@ COPY rpc ./rpc
 COPY cli ./cli
 COPY wasm ./wasm
 
-RUN cargo build --release --bin mote
+RUN cargo build --locked --release --bin mote
 
 FROM debian:bookworm-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && rm -rf /var/lib/apt/lists/*
-RUN useradd -m -u 1000 mote
+RUN useradd --system --no-create-home --shell /usr/sbin/nologin -u 10001 mote
 
-COPY --from=builder /usr/src/mote/target/release/mote /usr/local/bin/mote
-COPY testnet/genesis.json /etc/mote/genesis.json
-COPY invariants /opt/mote/invariants
+COPY --from=builder --chmod=0555 /usr/src/mote/target/release/mote /usr/local/bin/mote
+COPY --chmod=0444 testnet/genesis.json /etc/mote/genesis.json
+COPY --chmod=0444 invariants /opt/mote/invariants
 
 RUN mkdir -p /data && chown -R mote:mote /data
 USER mote
@@ -32,4 +32,4 @@ WORKDIR /data
 EXPOSE 9000/udp 9000/tcp 8545/tcp
 
 ENTRYPOINT ["mote"]
-CMD ["node", "--genesis", "/etc/mote/genesis.json", "--listen", "/ip4/0.0.0.0/udp/9000/quic-v1", "--rpc-port", "8545", "--data-dir", "/data"]
+CMD ["node", "--genesis", "/etc/mote/genesis.json", "--listen", "/ip4/0.0.0.0/udp/9000/quic-v1", "--rpc-host", "127.0.0.1", "--rpc-port", "8545", "--data-dir", "/data"]

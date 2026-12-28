@@ -219,19 +219,24 @@ enum ReadHttpResult {
     Closed,
 }
 
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const MAX_HEADER_COUNT: usize = 64;
+
 fn read_http_request(stream: &mut TcpStream) -> ReadHttpResult {
     let _ = stream.set_nonblocking(false);
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
     let deadline = Instant::now() + Duration::from_secs(5);
     let mut buf = Vec::with_capacity(1024);
     let mut tmp = [0u8; 2048];
+    let mut scan_from = 0usize;
     let header_end;
 
     loop {
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             return ReadHttpResult::Closed;
         }
+        let _ = stream.set_read_timeout(Some(deadline.duration_since(now).min(Duration::from_secs(3))));
         let Ok(n) = stream.read(&mut tmp) else {
             return ReadHttpResult::Closed;
         };
@@ -239,57 +244,85 @@ fn read_http_request(stream: &mut TcpStream) -> ReadHttpResult {
             return ReadHttpResult::Closed;
         }
         buf.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-            header_end = pos + 4;
+        if let Some(rel) = buf[scan_from..].windows(4).position(|w| w == b"\r\n\r\n") {
+            header_end = scan_from + rel + 4;
+            if header_end > MAX_HEADER_BYTES {
+                return ReadHttpResult::PayloadTooLarge;
+            }
             break;
         }
-        if buf.len() > MAX_HTTP_BYTES {
+        if buf.len() > MAX_HEADER_BYTES {
             return ReadHttpResult::PayloadTooLarge;
         }
+        scan_from = buf.len().saturating_sub(3);
     }
 
-    let Ok(header_str) = std::str::from_utf8(&buf[..header_end]) else {
+    let Ok(header_str) = std::str::from_utf8(&buf[..header_end - 4]) else {
         return ReadHttpResult::BadRequest("invalid UTF-8 in headers");
     };
     let mut lines = header_str.split("\r\n");
     let Some(req_line) = lines.next() else {
         return ReadHttpResult::BadRequest("missing request line");
     };
-    let mut parts = req_line.split_whitespace();
-    let (Some(method), Some(path)) = (parts.next(), parts.next()) else {
+    let mut parts = req_line.split(' ');
+    let (Some(method), Some(path), Some(version), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
         return ReadHttpResult::BadRequest("malformed request line");
     };
+    if method.is_empty() || path.is_empty() || !matches!(version, "HTTP/1.1" | "HTTP/1.0") {
+        return ReadHttpResult::BadRequest("unsupported HTTP request line");
+    }
     let method = method.to_string();
     let path = path.to_string();
 
     let mut headers = BTreeMap::new();
     for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            let key = k.trim().to_ascii_lowercase();
-            let val = v.trim().to_string();
-            if key == "content-length" && headers.contains_key(&key) {
-                return ReadHttpResult::BadRequest("duplicate Content-Length header");
-            }
-            if key == "transfer-encoding" {
-                return ReadHttpResult::BadRequest("Transfer-Encoding not supported");
-            }
-            headers.insert(key, val);
+        if headers.len() >= MAX_HEADER_COUNT {
+            return ReadHttpResult::BadRequest("too many HTTP headers");
         }
+        if line.is_empty() || line.starts_with(' ') || line.starts_with('\t') {
+            return ReadHttpResult::BadRequest("malformed or folded HTTP header");
+        }
+        let Some((k, v)) = line.split_once(':') else {
+            return ReadHttpResult::BadRequest("missing colon in HTTP header");
+        };
+        if k.is_empty() || k.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
+            return ReadHttpResult::BadRequest("invalid HTTP header name");
+        }
+        let key = k.to_ascii_lowercase();
+        let val = v.trim().to_string();
+        if matches!(
+            key.as_str(),
+            "content-length" | "host" | "upgrade" | "sec-websocket-key"
+        ) && headers.contains_key(&key)
+        {
+            return ReadHttpResult::BadRequest("duplicate sensitive HTTP header");
+        }
+        if key == "transfer-encoding" {
+            return ReadHttpResult::BadRequest("Transfer-Encoding not supported");
+        }
+        headers.insert(key, val);
     }
 
     let content_len = match headers.get("content-length") {
         None => 0usize,
-        Some(v) => match v.parse::<usize>() {
-            Ok(n) if n <= MAX_HTTP_BYTES => n,
-            Ok(_) => return ReadHttpResult::PayloadTooLarge,
-            Err(_) => return ReadHttpResult::BadRequest("invalid Content-Length"),
-        },
+        Some(v) if !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()) => {
+            match v.parse::<usize>() {
+                Ok(n) if n <= MAX_HTTP_BYTES => n,
+                Ok(_) => return ReadHttpResult::PayloadTooLarge,
+                Err(_) => return ReadHttpResult::BadRequest("invalid Content-Length"),
+            }
+        }
+        Some(_) => return ReadHttpResult::BadRequest("invalid Content-Length"),
     };
 
     while buf.len().saturating_sub(header_end) < content_len {
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             return ReadHttpResult::Closed;
         }
+        let _ = stream.set_read_timeout(Some(deadline.duration_since(now).min(Duration::from_secs(3))));
         let Ok(n) = stream.read(&mut tmp) else {
             return ReadHttpResult::Closed;
         };
@@ -379,10 +412,21 @@ fn handle_http_client(
     if method == "GET" && path == "/ws" {
         let is_ws_upgrade = headers
             .get("upgrade")
-            .map(|v| v.to_ascii_lowercase().contains("websocket"))
-            .unwrap_or(false);
+            .is_some_and(|v| v.eq_ignore_ascii_case("websocket"));
+        let has_conn_upgrade = headers.get("connection").is_some_and(|v| {
+            v.split(',')
+                .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
+        });
+        let version_ok = headers
+            .get("sec-websocket-version")
+            .is_some_and(|v| v == "13");
         if let Some(ws_key) = headers.get("sec-websocket-key") {
-            if !is_ws_upgrade || ws_key.contains('\r') || ws_key.contains('\n') {
+            let key_ok = ws_key.len() == 24
+                && ws_key.ends_with("==")
+                && ws_key[..22]
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/');
+            if !is_ws_upgrade || !has_conn_upgrade || !version_ok || !key_ok {
                 send_http_response(
                     &mut stream,
                     400,
@@ -400,8 +444,9 @@ fn handle_http_client(
             }
             let accept = compute_accept_key(ws_key);
             let upgrade = format!(
-                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\nAccess-Control-Allow-Origin: *\r\n\r\n"
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
             );
+            let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
             if stream.write_all(upgrade.as_bytes()).and_then(|()| stream.flush()).is_ok() {
                 let status_json = format!(
                     "{{\"event\":\"connected\",\"status\":{}}}",

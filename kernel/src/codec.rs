@@ -12,7 +12,8 @@ use crate::predicate::{
 };
 use crate::verifier::{
     BlockProof, FoldedQuorumCert, Fp, FriLayerOpening, StarkProof, StarkPublicInputs,
-    StarkQueryOpening, TransitionProof, GOLDILOCKS_PRIME, TRACE_COLS, TRACE_LEN,
+    StarkQueryOpening, TransitionProof, DOMAIN_SIZE, FRI_ROUNDS, GOLDILOCKS_PRIME, NUM_QUERIES,
+    TRACE_COLS, TRACE_LEN,
 };
 
 /// Maximum length allowed for a decoded vector field (defends against OOM on crafted frames).
@@ -240,8 +241,6 @@ impl Encoder {
             for &e in &q.trace_neg {
                 self.write_fp(e);
             }
-            self.write_fp(q.trace_t3_prev_pos);
-            self.write_fp(q.trace_t3_prev_neg);
             self.write_fp(q.quotient_pos);
             self.write_fp(q.quotient_neg);
             write_digest_vec(self, &q.trace_path_pos);
@@ -572,23 +571,28 @@ impl<'a> Decoder<'a> {
         let ood_t3_prev = self.read_fp()?;
         let ood_quotient = self.read_fp()?;
         let fri_roots = read_digest_vec(self, "fri_roots")?;
+        if fri_roots.len() != FRI_ROUNDS - 1 {
+            return Err(CodecError::LengthLimitExceeded("fri_roots", fri_roots.len()));
+        }
         let fri_final_constant = self.read_fp()?;
         let q_len = self.read_u32()? as usize;
-        if q_len > MAX_CODEC_VEC_LEN {
+        if q_len != NUM_QUERIES {
             return Err(CodecError::LengthLimitExceeded("queries", q_len));
         }
         let rem = self.src.len().saturating_sub(self.pos);
-        // Each StarkQueryOpening requires at least 4 + (8+8+1+1+1+1)*8 + 4*4 + 4 bytes.
-        if q_len.saturating_mul(184) > rem {
+        // Each StarkQueryOpening requires at least 4 + (8+8+1+1)*8 + 4*4 + 4 bytes.
+        if q_len.saturating_mul(168) > rem {
             return Err(CodecError::UnexpectedEof);
         }
         let mut queries = Vec::with_capacity(q_len.min(64));
+        let base_half = DOMAIN_SIZE / 2;
         for _ in 0..q_len {
             let index = self.read_u32()? as usize;
+            if index >= base_half {
+                return Err(CodecError::InvalidTag("query_index", index as u32));
+            }
             let trace_pos = read_fp_array::<TRACE_COLS>(self)?;
             let trace_neg = read_fp_array::<TRACE_COLS>(self)?;
-            let trace_t3_prev_pos = self.read_fp()?;
-            let trace_t3_prev_neg = self.read_fp()?;
             let quotient_pos = self.read_fp()?;
             let quotient_neg = self.read_fp()?;
             let trace_path_pos = read_digest_vec(self, "trace_path_pos")?;
@@ -596,7 +600,7 @@ impl<'a> Decoder<'a> {
             let quotient_path_pos = read_digest_vec(self, "quotient_path_pos")?;
             let quotient_path_neg = read_digest_vec(self, "quotient_path_neg")?;
             let fl_len = self.read_u32()? as usize;
-            if fl_len > MAX_CODEC_VEC_LEN {
+            if fl_len != FRI_ROUNDS - 1 {
                 return Err(CodecError::LengthLimitExceeded("fri_layers", fl_len));
             }
             let fl_rem = self.src.len().saturating_sub(self.pos);
@@ -621,8 +625,6 @@ impl<'a> Decoder<'a> {
                 index,
                 trace_pos,
                 trace_neg,
-                trace_t3_prev_pos,
-                trace_t3_prev_neg,
                 quotient_pos,
                 quotient_neg,
                 trace_path_pos,

@@ -485,25 +485,49 @@ impl MoteStore {
         let snapshot_path = dir.join("state.db");
         let wal_path = dir.join("wal.log");
 
-        let mut state = if snapshot_path.exists() {
-            if fs::symlink_metadata(&snapshot_path)
+        let open_regular_bounded = |path: &Path, label: &'static str| -> Result<Vec<u8>, StorageError> {
+            if fs::symlink_metadata(path)
                 .map_err(|e| StorageError::Io(e.to_string()))?
                 .file_type()
                 .is_symlink()
             {
-                return Err(StorageError::CorruptedSnapshot("snapshot path is a symlink"));
+                return Err(StorageError::CorruptedSnapshot(label));
             }
-            let meta_len = fs::metadata(&snapshot_path)
-                .map_err(|e| StorageError::Io(e.to_string()))?
-                .len();
-            if meta_len > MAX_STORAGE_FILE_BYTES {
-                return Err(StorageError::CorruptedSnapshot("snapshot exceeds max size"));
+            let mut opts = OpenOptions::new();
+            opts.read(true);
+            #[cfg(target_os = "linux")]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                // O_NOFOLLOW on Linux defends against symlink swap TOCTOU.
+                opts.custom_flags(0x20000);
+            }
+            let f = opts.open(path).map_err(|e| StorageError::Io(e.to_string()))?;
+            let meta = f.metadata().map_err(|e| StorageError::Io(e.to_string()))?;
+            if !meta.is_file() || meta.len() > MAX_STORAGE_FILE_BYTES {
+                return Err(StorageError::CorruptedSnapshot(label));
             }
             let mut bytes = Vec::new();
-            File::open(&snapshot_path)
-                .and_then(|mut f| f.read_to_end(&mut bytes))
+            f.take(MAX_STORAGE_FILE_BYTES.saturating_add(1))
+                .read_to_end(&mut bytes)
                 .map_err(|e| StorageError::Io(e.to_string()))?;
-            DbState::decode_snapshot(&bytes)?
+            if (bytes.len() as u64) > MAX_STORAGE_FILE_BYTES {
+                return Err(StorageError::CorruptedSnapshot(label));
+            }
+            Ok(bytes)
+        };
+
+        let mut state = if snapshot_path.exists() {
+            let bytes = open_regular_bounded(&snapshot_path, "invalid or oversized snapshot")?;
+            let decoded = DbState::decode_snapshot(&bytes)?;
+            if !default_meta.chain_id.is_empty()
+                && (decoded.meta.chain_id != default_meta.chain_id
+                    || decoded.meta.genesis_root != default_meta.genesis_root)
+            {
+                return Err(StorageError::CorruptedSnapshot(
+                    "snapshot chain_id or genesis_root mismatch",
+                ));
+            }
+            decoded
         } else {
             DbState::empty(default_meta)
         };
@@ -512,25 +536,7 @@ impl MoteStore {
         let mut replayed = 0usize;
         let mut wal_had_garbage = false;
         if wal_path.exists() {
-            if fs::symlink_metadata(&wal_path)
-                .map_err(|e| StorageError::Io(e.to_string()))?
-                .file_type()
-                .is_symlink()
-            {
-                return Err(StorageError::CorruptedSnapshot("WAL path is a symlink"));
-            }
-            let wal_len = fs::metadata(&wal_path)
-                .map_err(|e| StorageError::Io(e.to_string()))?
-                .len();
-            if wal_len > MAX_STORAGE_FILE_BYTES {
-                return Err(StorageError::CorruptedSnapshot(
-                    "WAL exceeds max size; refusing silent truncation",
-                ));
-            }
-            let mut wal_bytes = Vec::new();
-            File::open(&wal_path)
-                .and_then(|mut f| f.read_to_end(&mut wal_bytes))
-                .map_err(|e| StorageError::Io(e.to_string()))?;
+            let wal_bytes = open_regular_bounded(&wal_path, "invalid or oversized WAL")?;
             let mut pos = 0usize;
             while pos + 4 + 1 + 32 <= wal_bytes.len() {
                 let len = u32::from_le_bytes([
@@ -570,9 +576,14 @@ impl MoteStore {
             }
         }
 
-        let wal_file = OpenOptions::new()
-            .create(true)
-            .append(true)
+        let mut wal_opts = OpenOptions::new();
+        wal_opts.create(true).read(true).append(true);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            wal_opts.custom_flags(0x20000);
+        }
+        let wal_file = wal_opts
             .open(&wal_path)
             .map_err(|e| StorageError::Io(e.to_string()))?;
         #[cfg(unix)]
@@ -603,21 +614,27 @@ impl MoteStore {
         hash_input.extend_from_slice(payload);
         let cksum = blake3_hash(&hash_input);
 
-        self.wal_file
-            .write_all(&len_u32.to_le_bytes())
-            .map_err(|e| StorageError::Io(e.to_string()))?;
-        self.wal_file
-            .write_all(&[tag])
-            .map_err(|e| StorageError::Io(e.to_string()))?;
-        self.wal_file
-            .write_all(payload)
-            .map_err(|e| StorageError::Io(e.to_string()))?;
-        self.wal_file
-            .write_all(cksum.as_bytes())
-            .map_err(|e| StorageError::Io(e.to_string()))?;
-        self.wal_file
-            .sync_all()
-            .map_err(|e| StorageError::Io(e.to_string()))?;
+        let mut frame = Vec::with_capacity(4 + 1 + payload.len() + 32);
+        frame.extend_from_slice(&len_u32.to_le_bytes());
+        frame.push(tag);
+        frame.extend_from_slice(payload);
+        frame.extend_from_slice(cksum.as_bytes());
+
+        // Capture pre-write offset so partial writes roll back instead of stranding later entries.
+        let pre_len = self
+            .wal_file
+            .metadata()
+            .map_err(|e| StorageError::Io(e.to_string()))?
+            .len();
+        if let Err(e) = self
+            .wal_file
+            .write_all(&frame)
+            .and_then(|()| self.wal_file.sync_all())
+        {
+            let _ = self.wal_file.set_len(pre_len);
+            let _ = self.wal_file.sync_all();
+            return Err(StorageError::Io(e.to_string()));
+        }
         self.wal_entries_since_checkpoint += 1;
         if self.wal_entries_since_checkpoint >= 64 {
             self.checkpoint()?;
@@ -726,6 +743,11 @@ impl StorageBackend for MoteStore {
     }
 
     fn insert_nullifier(&mut self, nullifier: Nullifier) -> Result<(), StorageError> {
+        if !self.state.nullifiers.contains(&nullifier)
+            && self.state.nullifiers.len() >= MAX_CODEC_VEC_LEN * 4
+        {
+            return Err(StorageError::CorruptedSnapshot("nullifier table limit reached"));
+        }
         let mut enc = Encoder::new();
         enc.write_nullifier(&nullifier);
         self.append_wal(WAL_TAG_NULLIFIER, &enc.finish())?;
@@ -756,6 +778,11 @@ impl StorageBackend for MoteStore {
 
     fn checkpoint(&mut self) -> Result<(), StorageError> {
         let snap = self.state.encode_snapshot();
+        if (snap.len() as u64) > MAX_STORAGE_FILE_BYTES {
+            return Err(StorageError::CorruptedSnapshot(
+                "snapshot exceeds MAX_STORAGE_FILE_BYTES",
+            ));
+        }
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -783,13 +810,17 @@ impl StorageBackend for MoteStore {
             let _ = fs::remove_file(&tmp);
             StorageError::Io(e.to_string())
         })?;
-        if let Ok(dir_file) = File::open(&self.dir) {
-            let _ = dir_file.sync_all();
+        File::open(&self.dir)
+            .and_then(|dir_file| dir_file.sync_all())
+            .map_err(|e| StorageError::Io(e.to_string()))?;
+        let mut wal_opts = OpenOptions::new();
+        wal_opts.create(true).write(true).truncate(true);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            wal_opts.custom_flags(0x20000);
         }
-        let wal_file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(true)
+        let wal_file = wal_opts
             .open(&self.wal_path)
             .map_err(|e| StorageError::Io(e.to_string()))?;
         #[cfg(unix)]
@@ -797,7 +828,9 @@ impl StorageBackend for MoteStore {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&self.wal_path, fs::Permissions::from_mode(0o600));
         }
-        let _ = wal_file.sync_all();
+        wal_file
+            .sync_all()
+            .map_err(|e| StorageError::Io(e.to_string()))?;
         self.wal_file = wal_file;
         self.wal_entries_since_checkpoint = 0;
         Ok(())

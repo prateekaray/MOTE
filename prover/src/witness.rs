@@ -142,6 +142,7 @@ impl LocalStateStore {
         leaf_index: u64,
         next_commitment: Digest,
     ) -> Result<Digest, WitnessError> {
+        self.objects.remove(&leaf_index);
         Ok(self.tree.update(leaf_index, next_commitment)?)
     }
 }

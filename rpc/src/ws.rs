@@ -128,6 +128,7 @@ pub const MAX_WS_CLIENTS: usize = 256;
 #[derive(Clone, Default)]
 pub struct WsHub {
     clients: Arc<Mutex<Vec<TcpStream>>>,
+    broadcast_lock: Arc<Mutex<()>>,
 }
 
 impl WsHub {
@@ -158,6 +159,9 @@ impl WsHub {
     /// Broadcasts a JSON event string to all connected WebSocket clients without holding
     /// the subscriber mutex across blocking socket writes. Slow/disconnected clients are dropped.
     pub fn broadcast(&self, json_event: &str) {
+        let Ok(_b_guard) = self.broadcast_lock.lock() else {
+            return;
+        };
         let frame = encode_text_frame(json_event);
         let mut snapshot = match self.clients.lock() {
             Ok(mut guard) => std::mem::take(&mut *guard),
@@ -165,10 +169,11 @@ impl WsHub {
         };
         snapshot.retain_mut(|stream| stream.write_all(&frame).and_then(|()| stream.flush()).is_ok());
         if let Ok(mut guard) = self.clients.lock() {
-            let room = MAX_WS_CLIENTS.saturating_sub(guard.len());
-            for s in snapshot.into_iter().take(room) {
-                guard.push(s);
-            }
+            // Preserve all newly registered clients and re-append healthy surviving ones.
+            let mut merged = std::mem::take(&mut *guard);
+            let room = MAX_WS_CLIENTS.saturating_sub(merged.len());
+            merged.extend(snapshot.into_iter().take(room));
+            *guard = merged;
         }
     }
 }

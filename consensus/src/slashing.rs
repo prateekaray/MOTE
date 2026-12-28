@@ -90,9 +90,11 @@ impl EquivocationEvidence {
         if self.vote_a.block_height != self.height || self.vote_b.block_height != self.height {
             return Err(SlashError::InvalidEquivocation("height mismatch"));
         }
-        if self.vote_a.block_hash == self.vote_b.block_hash {
+        if self.vote_a.block_hash == self.vote_b.block_hash
+            && self.vote_a.state_root == self.vote_b.state_root
+        {
             return Err(SlashError::InvalidEquivocation(
-                "votes attest identical block hash",
+                "votes attest identical block hash and state root",
             ));
         }
         folder_pk
@@ -120,10 +122,14 @@ pub fn apply_equivocation_slash(
         return Err(SlashError::ZeroTotalWeight);
     }
     let capped_eq = equivocating_weight.min(total_weight);
-    // p in ppm = floor(capped_eq * 1_000_000 / total_weight), exact for all u128 inputs.
-    let p_ppm = mul_div_u128(capped_eq, PPM_DENOM, total_weight);
-    // Correlated slash: min(1.0, 3.0 * p). At p >= 334_000 ppm (33.4%), 3 * p = 1_002_000 -> 100%.
-    let slash_ppm = p_ppm.saturating_mul(3).min(PPM_DENOM);
+    // Exact correlated slash: min(1.0, 3.0 * capped_eq / total_weight) in ppm without 1 ppm loss at 1/3.
+    let slash_ppm = if mote_kernel::predicate::u256_mul(capped_eq, 3)
+        >= mote_kernel::predicate::u256_mul(total_weight, 1)
+    {
+        PPM_DENOM
+    } else {
+        mul_div_u128(capped_eq.saturating_mul(3), PPM_DENOM, total_weight).min(PPM_DENOM)
+    };
 
     let bond_slashed = mul_div_u128(folder.lp_bond_b, slash_ppm, PPM_DENOM);
     let fee_burned = folder.burned_fee_f;
@@ -436,5 +442,41 @@ mod tests {
             }],
         };
         assert!(verify_omission_fraud_proof(&bad_slot_proof).is_err());
+    }
+
+    #[test]
+    fn audit_regression_state_root_equivocation_and_exact_one_third() {
+        let mut kp = PqKeypair::from_seed([0x88u8; 32], 2).unwrap();
+        let fid = domain_hash(b"F", &[b"sr-eq"]);
+        let bh = domain_hash(b"B", &[b"same-hash"]);
+        let sr1 = domain_hash(b"SR", &[b"1"]);
+        let sr2 = domain_hash(b"SR", &[b"2"]);
+        let va = FolderVote {
+            folder_id: fid,
+            block_height: 7,
+            block_hash: bh,
+            state_root: sr1,
+            signature: kp.sign(&FolderVote::sign_message(7, &bh, &sr1)).unwrap(),
+        };
+        let vb = FolderVote {
+            folder_id: fid,
+            block_height: 7,
+            block_hash: bh,
+            state_root: sr2,
+            signature: kp.sign(&FolderVote::sign_message(7, &bh, &sr2)).unwrap(),
+        };
+        let ev = EquivocationEvidence {
+            folder_id: fid,
+            height: 7,
+            vote_a: va,
+            vote_b: vb,
+        };
+        assert!(ev.verify(&kp.public_key()).is_ok());
+
+        // Exact 1/3 equivocation now hits 100% slash (no 1 ppm rounding shortfall).
+        let mut f = FolderState::new(fid, 1_000_000, 50_000);
+        let rep = apply_equivocation_slash(&mut f, 1, 3).unwrap();
+        assert_eq!(rep.slash_ppm, PPM_DENOM);
+        assert_eq!(rep.remaining_bond_b, 0);
     }
 }

@@ -159,7 +159,7 @@ pub fn fold_quorum_cert(
             .ok_or(FolderError::StateUpdateFailed)?;
     }
 
-    let mut seen_signers: BTreeMap<Digest, (Digest, Digest)> = BTreeMap::new();
+    let mut seen_signers: BTreeMap<Digest, (u64, Digest, Digest)> = BTreeMap::new();
     let mut signer_ids: Vec<Digest> = Vec::new();
     let mut sig_commitments: Vec<Digest> = Vec::new();
     let mut signed_weight: u128 = 0;
@@ -168,14 +168,20 @@ pub fn fold_quorum_cert(
         let entry = val_map
             .get(&vote.folder_id)
             .ok_or(FolderError::UnknownValidator(vote.folder_id))?;
+        if entry.weight == 0 {
+            continue;
+        }
         let msg = vote.message();
         entry
             .public_key
             .verify(&msg, &vote.signature)
             .map_err(FolderError::InvalidVoteSignature)?;
 
-        if let Some((prev_hash, prev_root)) = seen_signers.get(&vote.folder_id) {
-            if *prev_hash != vote.block_hash || *prev_root != vote.state_root {
+        if let Some((prev_h, prev_hash, prev_root)) = seen_signers.get(&vote.folder_id) {
+            if *prev_h != vote.block_height
+                || *prev_hash != vote.block_hash
+                || *prev_root != vote.state_root
+            {
                 return Err(FolderError::EquivocationDetected(vote.folder_id));
             }
             continue;
@@ -187,7 +193,7 @@ pub fn fold_quorum_cert(
             return Err(FolderError::VoteTargetMismatch);
         }
 
-        seen_signers.insert(vote.folder_id, (vote.block_hash, vote.state_root));
+        seen_signers.insert(vote.folder_id, (vote.block_height, vote.block_hash, vote.state_root));
         signer_ids.push(vote.folder_id);
         sig_commitments.push(vote.signature.commitment(&entry.public_key.key_hash(), &msg));
         signed_weight = signed_weight
@@ -206,6 +212,7 @@ pub fn fold_quorum_cert(
     }
 
     let val_root = validator_set_root(validators);
+    let signers_root = merkle_root_of_digests(&signer_ids);
     let sigs_root = merkle_root_of_digests(&sig_commitments);
     let fold_commitment = domain_hash(
         b"MOTE:QC_FOLD:V1",
@@ -214,6 +221,7 @@ pub fn fold_quorum_cert(
             block_hash.as_bytes(),
             state_root.as_bytes(),
             val_root.as_bytes(),
+            signers_root.as_bytes(),
             sigs_root.as_bytes(),
             &signed_weight.to_le_bytes(),
             &total_weight.to_le_bytes(),
@@ -256,6 +264,10 @@ where
                 VerifierError::BlockLinkageInvalid("prev_block state_root != state_store root"),
             ));
         }
+    } else if state_store.state_root() != genesis_root {
+        return Err(FolderError::InvalidPrevBlock(
+            VerifierError::BlockLinkageInvalid("state_store root != genesis_root"),
+        ));
     }
 
     let height = match prev_block {
@@ -297,7 +309,9 @@ where
         &[prev_null_root.as_bytes(), batch_null_root.as_bytes()],
     );
     let block_txs = transitions.len() as u64;
-    let total_txs = prev_total_txs.saturating_add(block_txs);
+    let total_txs = prev_total_txs
+        .checked_add(block_txs)
+        .ok_or(FolderError::StateUpdateFailed)?;
 
     let header_hash = domain_hash(
         b"MOTE:BLK:V1",
@@ -436,6 +450,7 @@ mod tests {
             b"MOTE:SIGN_TX:V1",
             &[
                 &InvariantId::TokenConservation.as_u32().to_le_bytes(),
+                &[OwnershipMode::Owned.to_u8()],
                 obj.id.as_bytes(),
                 obj.commitment().as_bytes(),
                 next_obj.commitment().as_bytes(),

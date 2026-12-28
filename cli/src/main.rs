@@ -102,7 +102,7 @@ fn print_node_help() {
     println!("  --listen <multiaddr>       Listen address (default: /ip4/0.0.0.0/udp/9000/quic-v1)");
     println!("  --bootnodes <csv>          Comma-separated bootnode multiaddresses");
     println!("  --rpc-port <port>          Enable HTTP/1.1 + CORS + WebSocket RPC server");
-    println!("  --rpc-host <host>          RPC bind host (default: 0.0.0.0)");
+    println!("  --rpc-host <host>          RPC bind host (default: 127.0.0.1)");
     println!("  --data-dir <dir>           Persistent storage directory (default: .mote/testnet-0)");
     println!("  --folder-id <name>         Folder identity label (folder-1|folder-2|folder-3|chaos)");
     println!("  --slot-ms <ms>             Slot duration in ms (default: 2000)");
@@ -118,7 +118,11 @@ fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     let mut i = 0;
     while i < args.len() {
         if args[i] == flag {
-            return args.get(i + 1).map(String::as_str);
+            let val = args.get(i + 1).map(String::as_str)?;
+            if val.starts_with("--") {
+                return None;
+            }
+            return Some(val);
         }
         i += 1;
     }
@@ -126,12 +130,50 @@ fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
 }
 
 fn has_flag(args: &[String], flag: &str) -> bool {
-    args.iter().any(|a| a == flag)
+    let value_flags = [
+        "--genesis",
+        "--listen",
+        "--bootnodes",
+        "--rpc-port",
+        "--rpc-host",
+        "--data-dir",
+        "--folder-id",
+        "--slot-ms",
+        "--slots",
+        "--out",
+        "--invariant",
+        "--witness",
+        "--type",
+        "--rpc",
+        "--to",
+        "--amount",
+        "--pool",
+        "--folder",
+    ];
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == flag {
+            return true;
+        }
+        if value_flags.contains(&args[i].as_str()) {
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    false
 }
 
 fn http_post_json(rpc_url: &str, path: &str, body: &str) -> Result<(u16, String), String> {
     if rpc_url.starts_with("https://") {
         return Err("https:// RPC endpoints are not supported by the pure-Rust CLI client (refusing plaintext downgrade)".to_string());
+    }
+    if rpc_url.contains('\r')
+        || rpc_url.contains('\n')
+        || path.contains('\r')
+        || path.contains('\n')
+    {
+        return Err("CRLF characters are forbidden in RPC URL or path".to_string());
     }
     let stripped = rpc_url.strip_prefix("http://").unwrap_or(rpc_url);
     let host_port = stripped.split('/').next().unwrap_or(stripped);
@@ -143,6 +185,7 @@ fn http_post_json(rpc_url: &str, path: &str, body: &str) -> Result<(u16, String)
     let mut stream = TcpStream::connect(&addr)
         .map_err(|e| format!("failed connecting to RPC {addr}: {e}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
@@ -233,9 +276,11 @@ fn cmd_bond(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sign_transition_digest(
     kp: &mut PqKeypair,
     inv: InvariantId,
+    ownership: OwnershipMode,
     obj_id: &Digest,
     prior_comm: &Digest,
     next_comm: &Digest,
@@ -246,6 +291,7 @@ fn sign_transition_digest(
         b"MOTE:SIGN_TX:V1",
         &[
             &inv.as_u32().to_le_bytes(),
+            &[ownership.to_u8()],
             obj_id.as_bytes(),
             prior_comm.as_bytes(),
             next_comm.as_bytes(),
@@ -452,6 +498,9 @@ fn audit_lean_source(source: &str) -> (Vec<String>, Vec<String>) {
         "trustCompiler",
         "opaque",
         "partial",
+        "run_cmd",
+        "addDecl",
+        "#eval",
     ];
     let mut violations = Vec::new();
     let mut theorems = Vec::new();
@@ -466,14 +515,23 @@ fn audit_lean_source(source: &str) -> (Vec<String>, Vec<String>) {
             }
         }
     }
+    if source.contains("s!\"") || source.contains("r#\"") || source.contains("r\"") {
+        violations.push("interpolated or raw string literals require manual Lean kernel review".to_string());
+    }
     (theorems, violations)
 }
 
 fn cmd_check(args: &[String]) -> Result<(), String> {
+    const MAX_LEAN_FILE_BYTES: u64 = 1024 * 1024;
     let path_str = args
         .first()
         .ok_or_else(|| "usage: mote check <file.lean>".to_string())?;
     let path = Path::new(path_str);
+    let meta = fs::metadata(path)
+        .map_err(|e| format!("failed reading metadata for {}: {e}", path.display()))?;
+    if !meta.is_file() || meta.len() > MAX_LEAN_FILE_BYTES {
+        return Err(format!("refusing non-regular or oversized Lean file: {}", path.display()));
+    }
     let source = fs::read_to_string(path)
         .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
 
@@ -532,10 +590,21 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
         if !output.status.success() {
             return Err(format!("Lean 4 verification failed:\n{stdout}\n{stderr}"));
         }
+        for line in stdout.lines().chain(stderr.lines()) {
+            if let Some((_, rest)) = line.split_once("depends on axioms: [") {
+                if let Some((list_str, _)) = rest.split_once(']') {
+                    for ax in list_str.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        if !matches!(ax, "propext" | "Classical.choice" | "Quot.sound") {
+                            return Err(format!("Lean 4 `#print axioms` reported non-standard axiom: {ax}"));
+                        }
+                    }
+                }
+            }
+        }
         if stdout.contains("sorryAx") || stderr.contains("sorryAx") {
             return Err("Lean 4 `#print axioms` reported sorryAx!".to_string());
         }
-        println!("  Lean 4 kernel check : PASSED (0 sorryAx in #print axioms)");
+        println!("  Lean 4 kernel check : PASSED (only standard axioms in #print axioms)");
     } else {
         println!("  Lean 4 kernel check : SKIPPED (`lean` binary not installed in this environment)");
     }
@@ -706,6 +775,7 @@ fn cmd_prove(args: &[String]) -> Result<(), String> {
     let sig = sign_transition_digest(
         &mut kp,
         inv_id,
+        ownership,
         &obj_id,
         &prior_obj.commitment(),
         &next_obj.commitment(),
@@ -823,6 +893,7 @@ fn run_devnet_folding(blocks: usize, txs_per_block: usize) -> Result<(BlockProof
             let sig = sign_transition_digest(
                 kp,
                 InvariantId::AmmConstantProduct,
+                OwnershipMode::Shared,
                 &obj.id,
                 &obj.commitment(),
                 &next_obj.commitment(),
@@ -967,7 +1038,7 @@ fn cmd_node(args: &[String]) -> Result<(), String> {
         Some(p) => Some(p.parse::<u16>().map_err(|_| "invalid --rpc-port".to_string())?),
         None => None,
     };
-    let rpc_host = flag_value(args, "--rpc-host").unwrap_or("0.0.0.0").to_string();
+    let rpc_host = flag_value(args, "--rpc-host").unwrap_or("127.0.0.1").to_string();
     let data_dir = PathBuf::from(flag_value(args, "--data-dir").unwrap_or(".mote/testnet-0"));
     let folder_name = flag_value(args, "--folder-id")
         .unwrap_or(if light_mode { "light-node" } else { "folder-1" })

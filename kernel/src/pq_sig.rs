@@ -279,12 +279,21 @@ impl PqSignature {
 }
 
 /// Post-quantum keypair managing `2^height` deterministic WOTS+ one-time keys.
-#[derive(Clone)]
+///
+/// Intentionally does not implement `Clone` to prevent accidental WOTS+ one-time leaf reuse.
 pub struct PqKeypair {
     seed: [u8; 32],
     pub_key: PqPublicKey,
     tree_layers: Vec<Vec<Digest>>,
     next_leaf: u32,
+}
+
+impl Drop for PqKeypair {
+    fn drop(&mut self) {
+        self.seed.fill(0);
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        let _ = core::hint::black_box(&self.seed);
+    }
 }
 
 impl PqKeypair {

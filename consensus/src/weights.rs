@@ -103,10 +103,13 @@ pub(crate) fn mul_div_u128(a: u128, b: u128, denom: u128) -> u128 {
 }
 
 /// Splits `total_fee` with exact integer conservation (`burned + lp_tip + folder_tip == total_fee`).
+///
+/// Rounds `burned` (70%) and `folder_tip` (10%) down and routes rounding dust to `lp_tip` (20%+)
+/// so fee-splitting cannot artificially inflate Folder consensus weight `F_i`.
 pub fn compute_fee_split(total_fee: u128) -> FeeSplit {
-    let lp_tip = mul_div_u128(total_fee, 20, 100);
+    let burned = mul_div_u128(total_fee, 70, 100);
     let folder_tip = mul_div_u128(total_fee, 10, 100);
-    let burned = total_fee.saturating_sub(lp_tip).saturating_sub(folder_tip);
+    let lp_tip = total_fee.saturating_sub(burned).saturating_sub(folder_tip);
     FeeSplit {
         burned,
         lp_tip,
@@ -186,6 +189,11 @@ mod tests {
         assert_eq!(s100.burned, 70);
         assert_eq!(s100.lp_tip, 20);
         assert_eq!(s100.folder_tip, 10);
+        // Dust from small fees goes to lp_tip (never inflating F_i above 70%).
+        let s4 = compute_fee_split(4);
+        assert_eq!(s4.burned, 2);
+        assert_eq!(s4.folder_tip, 0);
+        assert_eq!(s4.lp_tip, 2);
     }
 
     #[test]

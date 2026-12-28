@@ -473,10 +473,6 @@ pub struct StarkQueryOpening {
     pub trace_pos: [Fp; TRACE_COLS],
     /// Trace row evaluations at `-x_i`.
     pub trace_neg: [Fp; TRACE_COLS],
-    /// Trace `t[3]` evaluation at `g^{-1} * x_i`.
-    pub trace_t3_prev_pos: Fp,
-    /// Trace `t[3]` evaluation at `g^{-1} * (-x_i)`.
-    pub trace_t3_prev_neg: Fp,
     /// Quotient evaluation `Q(x_i)`.
     pub quotient_pos: Fp,
     /// Quotient evaluation `Q(-x_i)`.
@@ -497,7 +493,7 @@ impl StarkQueryOpening {
     /// Approximate serialized byte size.
     pub fn serialized_size(&self) -> usize {
         // Store compact proof accounting (indices + field elems + Merkle siblings).
-        4 + (TRACE_COLS * 2 + 4) * 8
+        4 + (TRACE_COLS * 2 + 2) * 8
             + (self.trace_path_pos.len()
                 + self.trace_path_neg.len()
                 + self.quotient_path_pos.len()
@@ -537,7 +533,7 @@ pub struct StarkProof {
 impl StarkProof {
     /// Returns a compact summary digest representing this proof.
     pub fn digest(&self) -> Digest {
-        let mut buf = Vec::with_capacity(32 * (2 + self.fri_roots.len()) + 8 * (TRACE_COLS + 3));
+        let mut buf = Vec::with_capacity(32 * (2 + self.fri_roots.len()) + 8 * (TRACE_COLS + 5));
         buf.extend_from_slice(self.trace_root.as_bytes());
         buf.extend_from_slice(self.quotient_root.as_bytes());
         for &e in &self.ood_trace {
@@ -545,10 +541,56 @@ impl StarkProof {
         }
         buf.extend_from_slice(&self.ood_t3_prev.to_le_bytes());
         buf.extend_from_slice(&self.ood_quotient.to_le_bytes());
+        buf.extend_from_slice(&(self.fri_roots.len() as u64).to_le_bytes());
         for r in &self.fri_roots {
             buf.extend_from_slice(r.as_bytes());
         }
         buf.extend_from_slice(&self.fri_final_constant.to_le_bytes());
+
+        let mut pub_buf = Vec::with_capacity(TRACE_LEN * 8 * 3 + 8);
+        pub_buf.extend_from_slice(&self.public_inputs.fee.to_le_bytes());
+        for &e in &self.public_inputs.pub_col0 {
+            pub_buf.extend_from_slice(&e.to_le_bytes());
+        }
+        for &e in &self.public_inputs.pub_col1 {
+            pub_buf.extend_from_slice(&e.to_le_bytes());
+        }
+        for &e in &self.public_inputs.pub_col7 {
+            pub_buf.extend_from_slice(&e.to_le_bytes());
+        }
+
+        let mut q_buf = Vec::with_capacity(self.queries.len() * 64);
+        q_buf.extend_from_slice(&(self.queries.len() as u64).to_le_bytes());
+        for q in &self.queries {
+            q_buf.extend_from_slice(&(q.index as u64).to_le_bytes());
+            for &e in &q.trace_pos {
+                q_buf.extend_from_slice(&e.to_le_bytes());
+            }
+            for &e in &q.trace_neg {
+                q_buf.extend_from_slice(&e.to_le_bytes());
+            }
+            q_buf.extend_from_slice(&q.quotient_pos.to_le_bytes());
+            q_buf.extend_from_slice(&q.quotient_neg.to_le_bytes());
+            for d in q
+                .trace_path_pos
+                .iter()
+                .chain(&q.trace_path_neg)
+                .chain(&q.quotient_path_pos)
+                .chain(&q.quotient_path_neg)
+            {
+                q_buf.extend_from_slice(d.as_bytes());
+            }
+            q_buf.extend_from_slice(&(q.fri_layers.len() as u64).to_le_bytes());
+            for fl in &q.fri_layers {
+                q_buf.extend_from_slice(&fl.value.to_le_bytes());
+                q_buf.extend_from_slice(&fl.twin_value.to_le_bytes());
+                for d in fl.path.iter().chain(&fl.twin_path) {
+                    q_buf.extend_from_slice(d.as_bytes());
+                }
+            }
+        }
+        let queries_hash = domain_hash(b"MOTE:STARK_QUERIES:V1", &[&q_buf]);
+
         domain_hash(
             b"MOTE:STARK_PROOF:V1",
             &[
@@ -557,7 +599,9 @@ impl StarkProof {
                 self.public_inputs.next_commitment.as_bytes(),
                 self.public_inputs.nullifier.digest().as_bytes(),
                 self.public_inputs.sig_commitment.as_bytes(),
+                &pub_buf,
                 &buf,
+                queries_hash.as_bytes(),
             ],
         )
     }
@@ -604,30 +648,42 @@ fn verify_flat_path(
     node == *root
 }
 
-/// Computes `D_deep(x)` from trace/quotient evaluations and OOD evaluations.
+/// Returns `true` if `f` is canonically reduced (`< GOLDILOCKS_PRIME`).
+#[inline]
+fn is_canonical_fp(f: Fp) -> bool {
+    f.as_u64() < GOLDILOCKS_PRIME
+}
+
+/// Computes `D_deep(x)` from trace/quotient evaluations and OOD evaluations, including:
+/// - true shifted opening `(t_3(x) - t_3(g^{-1} * z)) / (x - g^{-1} * z)` against column 3, and
+/// - degree-correction term `(1 + gamma_deg * x)` to enforce `deg(f) <= TRACE_LEN - 1` strictly.
 #[allow(clippy::too_many_arguments)]
 fn compute_deep_eval(
     trace_row: &[Fp; TRACE_COLS],
-    t3_prev: Fp,
     quotient_val: Fp,
     ood_trace: &[Fp; TRACE_COLS],
     ood_t3_prev: Fp,
     ood_quotient: Fp,
     x: Fp,
     z: Fp,
+    z_shift: Fp,
     gammas: &[Fp; TRACE_COLS + 2],
+    gamma_deg: Fp,
 ) -> Option<Fp> {
     let denom = x.sub(z).inv()?;
+    let denom_shift = x.sub(z_shift).inv()?;
     let mut acc = Fp::ZERO;
     for c in 0..TRACE_COLS {
         let term = trace_row[c].sub(ood_trace[c]).mul(denom);
         acc = acc.add(gammas[c].mul(term));
     }
-    let shift_term = t3_prev.sub(ood_t3_prev).mul(denom);
+    let shift_term = trace_row[3].sub(ood_t3_prev).mul(denom_shift);
     acc = acc.add(gammas[TRACE_COLS].mul(shift_term));
     let q_term = quotient_val.sub(ood_quotient).mul(denom);
     acc = acc.add(gammas[TRACE_COLS + 1].mul(q_term));
-    Some(acc)
+    // Bump target max degree from TRACE_LEN - 2 (= 6) to TRACE_LEN - 1 (= 7) so FRI rejects deg >= 8.
+    let scale = Fp::ONE.add(gamma_deg.mul(x));
+    Some(acc.mul(scale))
 }
 
 /// Verifies a [`StarkProof`] completely from scratch.
@@ -639,6 +695,45 @@ pub fn verify_stark_proof(proof: &StarkProof) -> Result<(), VerifierError> {
         return Err(VerifierError::MalformedProof("unexpected query count"));
     }
 
+    // Validate canonical field representation even for direct Rust API callers bypassing codec.
+    if !proof
+        .public_inputs
+        .pub_col0
+        .iter()
+        .chain(&proof.public_inputs.pub_col1)
+        .chain(&proof.public_inputs.pub_col7)
+        .chain(&proof.ood_trace)
+        .chain(&[
+            proof.ood_t3_prev,
+            proof.ood_quotient,
+            proof.fri_final_constant,
+        ])
+        .all(|&f| is_canonical_fp(f))
+    {
+        return Err(VerifierError::MalformedProof("non-canonical field element"));
+    }
+    for q in &proof.queries {
+        if !q
+            .trace_pos
+            .iter()
+            .chain(&q.trace_neg)
+            .chain(&[q.quotient_pos, q.quotient_neg])
+            .all(|&f| is_canonical_fp(f))
+        {
+            return Err(VerifierError::MalformedProof("non-canonical query field element"));
+        }
+        for fl in &q.fri_layers {
+            if !is_canonical_fp(fl.value) || !is_canonical_fp(fl.twin_value) {
+                return Err(VerifierError::MalformedProof("non-canonical FRI field element"));
+            }
+        }
+    }
+
+    let g = Fp::root_of_unity(TRACE_LEN)
+        .ok_or(VerifierError::MalformedProof("missing trace root of unity"))?;
+    let g_inv = g
+        .inv()
+        .ok_or(VerifierError::MalformedProof("missing trace root inverse"))?;
     let w = Fp::root_of_unity(DOMAIN_SIZE)
         .ok_or(VerifierError::MalformedProof("missing domain root of unity"))?;
 
@@ -654,12 +749,13 @@ pub fn verify_stark_proof(proof: &StarkProof) -> Result<(), VerifierError> {
     tr.absorb_digest(b"quot_root", &proof.quotient_root);
 
     let mut z = tr.challenge_fp(b"ood_z");
-    // Ensure z lies outside both H and D.
+    // Ensure z (and g^{-1} * z) lie outside both H and D.
     while z.pow(TRACE_LEN as u64) == Fp::ONE
         || z.pow(DOMAIN_SIZE as u64) == Fp(COSET_SHIFT).pow(DOMAIN_SIZE as u64)
     {
         z = tr.challenge_fp(b"ood_z_retry");
     }
+    let z_shift = z.mul(g_inv);
 
     tr.absorb_fps(b"ood_trace", &proof.ood_trace);
     tr.absorb_fp(b"ood_t3_prev", proof.ood_t3_prev);
@@ -679,11 +775,12 @@ pub fn verify_stark_proof(proof: &StarkProof) -> Result<(), VerifierError> {
         return Err(VerifierError::ConstraintCheckFailed);
     }
 
-    // Sample DEEP linear combination coefficients.
+    // Sample DEEP linear combination coefficients and degree-correction challenge.
     let mut gammas = [Fp::ZERO; TRACE_COLS + 2];
     for (i, gm) in gammas.iter_mut().enumerate() {
         *gm = tr.challenge_fp(&[b'g', i as u8]);
     }
+    let gamma_deg = tr.challenge_fp(b"g_deg");
 
     // Sample FRI folding challenges beta_0..beta_{FRI_ROUNDS - 1}.
     let mut betas = [Fp::ZERO; FRI_ROUNDS];
@@ -714,25 +811,18 @@ pub fn verify_stark_proof(proof: &StarkProof) -> Result<(), VerifierError> {
         let pos_idx = q.index;
         let neg_idx = q.index + base_half;
 
-        // Verify trace Merkle openings.
-        let mut row_pos_ext = Vec::with_capacity(TRACE_COLS + 1);
-        row_pos_ext.extend_from_slice(&q.trace_pos);
-        row_pos_ext.push(q.trace_t3_prev_pos);
-        let mut row_neg_ext = Vec::with_capacity(TRACE_COLS + 1);
-        row_neg_ext.extend_from_slice(&q.trace_neg);
-        row_neg_ext.push(q.trace_t3_prev_neg);
-
+        // Verify trace Merkle openings over the exact TRACE_COLS columns (no separate t3_prev leaf).
         let base_depth = DOMAIN_SIZE.trailing_zeros() as usize;
         if !verify_flat_path(
             pos_idx,
             base_depth,
-            &hash_fp_row(&row_pos_ext),
+            &hash_fp_row(&q.trace_pos),
             &q.trace_path_pos,
             &proof.trace_root,
         ) || !verify_flat_path(
             neg_idx,
             base_depth,
-            &hash_fp_row(&row_neg_ext),
+            &hash_fp_row(&q.trace_neg),
             &q.trace_path_neg,
             &proof.trace_root,
         ) {
@@ -761,26 +851,28 @@ pub fn verify_stark_proof(proof: &StarkProof) -> Result<(), VerifierError> {
         let x_neg = x_pos.neg();
         let d_pos = compute_deep_eval(
             &q.trace_pos,
-            q.trace_t3_prev_pos,
             q.quotient_pos,
             &proof.ood_trace,
             proof.ood_t3_prev,
             proof.ood_quotient,
             x_pos,
             z,
+            z_shift,
             &gammas,
+            gamma_deg,
         )
         .ok_or(VerifierError::ConstraintCheckFailed)?;
         let d_neg = compute_deep_eval(
             &q.trace_neg,
-            q.trace_t3_prev_neg,
             q.quotient_neg,
             &proof.ood_trace,
             proof.ood_t3_prev,
             proof.ood_quotient,
             x_neg,
             z,
+            z_shift,
             &gammas,
+            gamma_deg,
         )
         .ok_or(VerifierError::ConstraintCheckFailed)?;
 
@@ -1169,19 +1261,14 @@ pub fn verify_quorum_cert(
     if qc.signed_weight > qc.total_weight {
         return Err(VerifierError::QuorumFailed("signed weight exceeds total weight"));
     }
-    let lhs = qc
-        .signed_weight
-        .checked_mul(3)
-        .ok_or(VerifierError::QuorumFailed("weight multiplication overflow"))?;
-    let rhs = qc
-        .total_weight
-        .checked_mul(2)
-        .ok_or(VerifierError::QuorumFailed("weight multiplication overflow"))?;
+    let lhs = crate::predicate::u256_mul(qc.signed_weight, 3);
+    let rhs = crate::predicate::u256_mul(qc.total_weight, 2);
     if lhs < rhs {
         return Err(VerifierError::QuorumFailed(
             "insufficient quorum weight (< 2/3 supermajority)",
         ));
     }
+    let signers_root = merkle_root_of_digests(&qc.signer_ids);
     let expected_fold = domain_hash(
         b"MOTE:QC_FOLD:V1",
         &[
@@ -1189,6 +1276,7 @@ pub fn verify_quorum_cert(
             qc.block_hash.as_bytes(),
             qc.state_root.as_bytes(),
             qc.validator_set_root.as_bytes(),
+            signers_root.as_bytes(),
             qc.sigs_merkle_root.as_bytes(),
             &qc.signed_weight.to_le_bytes(),
             &qc.total_weight.to_le_bytes(),
@@ -1324,10 +1412,32 @@ pub fn verify_block_proof<B: ProofBackend>(
     if pi.pub_col7[0] != Fp(u64::from(InvariantId::FoldingStep.as_u32()))
         || pi.pub_col7[1] != Fp(block.height)
         || pi.pub_col7[2] != Fp(block.total_txs)
+        || pi.pub_col7[3] != Fp(block.block_txs)
     {
         return Err(VerifierError::PublicInputMismatch(
             "folding STARK metadata does not match block height/tx count",
         ));
+    }
+    let batch_hash = merkle_root_of_digests(&[block.prev_block_proof_hash, block.batch_merkle_root]);
+    for i in 0..TRACE_LEN {
+        let base = i * 4;
+        let exp0 = Fp(u64::from(u32::from_le_bytes([
+            block.prev_block_proof_hash.0[base],
+            block.prev_block_proof_hash.0[base + 1],
+            block.prev_block_proof_hash.0[base + 2],
+            block.prev_block_proof_hash.0[base + 3],
+        ])));
+        let exp1 = Fp(u64::from(u32::from_le_bytes([
+            batch_hash.0[base],
+            batch_hash.0[base + 1],
+            batch_hash.0[base + 2],
+            batch_hash.0[base + 3],
+        ])));
+        if pi.pub_col0[i] != exp0 || pi.pub_col1[i] != exp1 {
+            return Err(VerifierError::PublicInputMismatch(
+                "folding STARK batch/prev_proof columns mismatch",
+            ));
+        }
     }
 
     backend.verify(&block.folding_proof)
@@ -1382,6 +1492,7 @@ mod tests {
         let vroot = domain_hash(b"V", &[b"1"]);
         let sroot = domain_hash(b"S", &[b"1"]);
         let signer = domain_hash(b"F", &[b"1"]);
+        let signers_root = merkle_root_of_digests(&[signer]);
         let fold = domain_hash(
             b"MOTE:QC_FOLD:V1",
             &[
@@ -1389,6 +1500,7 @@ mod tests {
                 header.as_bytes(),
                 root.as_bytes(),
                 vroot.as_bytes(),
+                signers_root.as_bytes(),
                 sroot.as_bytes(),
                 &66u128.to_le_bytes(),
                 &100u128.to_le_bytes(),
@@ -1415,6 +1527,7 @@ mod tests {
                 header.as_bytes(),
                 root.as_bytes(),
                 vroot.as_bytes(),
+                signers_root.as_bytes(),
                 sroot.as_bytes(),
                 &67u128.to_le_bytes(),
                 &100u128.to_le_bytes(),

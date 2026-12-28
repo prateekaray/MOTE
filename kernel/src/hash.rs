@@ -661,8 +661,25 @@ pub struct MerkleProof {
 impl MerkleProof {
     /// Recomputes the root from `leaf_value` and verifies equality with `expected_root`.
     pub fn verify(&self, leaf_value: &Digest, expected_root: &Digest) -> bool {
+        let depth = self.siblings.len();
+        if depth >= u64::BITS as usize || self.leaf_index >= (1u64 << depth) {
+            return false;
+        }
         let computed = self.compute_root(leaf_value);
         computed == *expected_root
+    }
+
+    /// Verifies equality with `expected_root` while pinning the exact tree depth.
+    pub fn verify_with_depth(
+        &self,
+        expected_depth: usize,
+        leaf_value: &Digest,
+        expected_root: &Digest,
+    ) -> bool {
+        if self.siblings.len() != expected_depth {
+            return false;
+        }
+        self.verify(leaf_value, expected_root)
     }
 
     /// Recomputes the Merkle root implied by `leaf_value` and this authentication path.

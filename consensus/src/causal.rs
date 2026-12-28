@@ -121,10 +121,13 @@ impl CausalFastPath {
         Self::default()
     }
 
-    /// Registers an initial owned or bilateral object commitment.
+    /// Registers an initial owned or bilateral object commitment (rejects overwriting existing IDs).
     pub fn register_object(&mut self, object: &StateObject) -> Result<(), CausalError> {
         if !object.ownership.uses_fast_path() {
             return Err(CausalError::SharedObjectNotAllowed);
+        }
+        if self.live_objects.contains_key(&object.id) {
+            return Err(CausalError::StaleObjectVersion);
         }
         self.live_objects.insert(object.id, object.commitment());
         Ok(())

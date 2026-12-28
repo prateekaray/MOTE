@@ -64,6 +64,7 @@ impl From<FolderError> for FinalityError {
 pub struct FinalityEngine {
     kappa: u128,
     folders: BTreeMap<Digest, FolderRecord>,
+    last_finalized_height: Option<u64>,
 }
 
 impl FinalityEngine {
@@ -72,6 +73,7 @@ impl FinalityEngine {
         Self {
             kappa,
             folders: BTreeMap::new(),
+            last_finalized_height: None,
         }
     }
 
@@ -119,15 +121,23 @@ impl FinalityEngine {
         state_root: Digest,
         votes: &[FolderVote],
     ) -> Result<FinalityOutcome, FinalityError> {
+        if let Some(last_h) = self.last_finalized_height {
+            if block_height <= last_h {
+                return Err(FinalityError::Folder(FolderError::VoteTargetMismatch));
+            }
+        }
         // Snapshot pre-slash validator weights so equivocators cannot lower the 2/3 quorum bar.
         let pre_slash_entries = self.validator_entries();
 
-        // Detect equivocating Folders before folding quorum.
-        let mut seen_votes: BTreeMap<(u64, Digest), &FolderVote> = BTreeMap::new();
+        // Detect equivocating Folders for this exact block height before folding quorum.
+        let mut seen_votes: BTreeMap<Digest, &FolderVote> = BTreeMap::new();
         let mut equivocators: Vec<EquivocationEvidence> = Vec::new();
         let mut bad_ids: BTreeMap<Digest, ()> = BTreeMap::new();
 
         for vote in votes {
+            if vote.block_height != block_height {
+                continue;
+            }
             if let Some(record) = self.folders.get(&vote.folder_id) {
                 if record
                     .public_key
@@ -136,47 +146,59 @@ impl FinalityEngine {
                 {
                     continue;
                 }
-                let key = (vote.block_height, vote.folder_id);
-                if let Some(prev) = seen_votes.get(&key) {
+                if let Some(prev) = seen_votes.get(&vote.folder_id) {
                     if (prev.block_hash != vote.block_hash || prev.state_root != vote.state_root)
                         && bad_ids.insert(vote.folder_id, ()).is_none()
                     {
                         equivocators.push(EquivocationEvidence {
                             folder_id: vote.folder_id,
-                            height: vote.block_height,
+                            height: block_height,
                             vote_a: (*prev).clone(),
                             vote_b: vote.clone(),
                         });
                     }
                 } else {
-                    seen_votes.insert(key, vote);
+                    seen_votes.insert(vote.folder_id, vote);
                 }
             }
         }
+
+        // Verify all collected evidence strictly before summing equivocating_w.
+        let verified_equivocators: Vec<EquivocationEvidence> = equivocators
+            .into_iter()
+            .filter(|ev| {
+                self.folders
+                    .get(&ev.folder_id)
+                    .is_some_and(|rec| ev.verify(&rec.public_key).is_ok())
+            })
+            .collect();
 
         // Compute total and combined equivocating weights prior to applying correlated slash.
         let total_w = self.total_weight();
-        let equivocating_w: u128 = bad_ids
-            .keys()
-            .filter_map(|id| self.folders.get(id))
+        let equivocating_w: u128 = verified_equivocators
+            .iter()
+            .filter_map(|ev| self.folders.get(&ev.folder_id))
             .fold(0u128, |acc, r| acc.saturating_add(r.state.weight(self.kappa)));
 
         let mut slash_reports = Vec::new();
-        for ev in &equivocators {
+        for ev in &verified_equivocators {
             if let Some(rec) = self.folders.get_mut(&ev.folder_id) {
-                if ev.verify(&rec.public_key).is_ok() {
-                    if let Ok(rep) = apply_equivocation_slash(&mut rec.state, equivocating_w, total_w)
-                    {
-                        slash_reports.push(rep);
-                    }
+                if let Ok(rep) = apply_equivocation_slash(&mut rec.state, equivocating_w, total_w) {
+                    slash_reports.push(rep);
                 }
             }
         }
 
-        // Exclude equivocating votes and attempt quorum finalization against pre-slash snapshot.
+        // Pass only valid, known, non-equivocating votes for this exact block height.
         let honest_votes: Vec<FolderVote> = votes
             .iter()
-            .filter(|v| !bad_ids.contains_key(&v.folder_id))
+            .filter(|v| {
+                v.block_height == block_height
+                    && !bad_ids.contains_key(&v.folder_id)
+                    && self.folders.get(&v.folder_id).is_some_and(|rec| {
+                        rec.public_key.verify(&v.message(), &v.signature).is_ok()
+                    })
+            })
             .cloned()
             .collect();
 
@@ -187,6 +209,7 @@ impl FinalityEngine {
             block_hash,
             state_root,
         )?;
+        self.last_finalized_height = Some(block_height);
         Ok(FinalityOutcome {
             quorum_cert,
             slash_reports,

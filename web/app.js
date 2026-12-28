@@ -85,11 +85,32 @@ function safeLoadStorage() {
   }
 }
 
+function sanitizeProofEntry(p) {
+  return {
+    kind: sanitizeShortText(p.kind, 20),
+    summary: sanitizeShortText(p.summary, 120),
+    origin: sanitizeShortText(p.origin, 48),
+    valid: true,
+    verifyMs: Number.isFinite(p.verifyMs) ? p.verifyMs : 0,
+    sizeKb: Number.isFinite(p.sizeKb) ? p.sizeKb : 0,
+    root: isSafeHex64(p.root) ? p.root : "",
+    nullifier: isSafeHex64(p.nullifier) ? p.nullifier : "",
+    sigCommit: isSafeHex64(p.sigCommit) ? p.sigCommit : "",
+    raw: {
+      invariant: sanitizeShortText(p.raw?.invariant || p.kind, 32),
+      state_root: isSafeHex64(p.raw?.state_root) ? p.raw.state_root : "",
+    },
+  };
+}
+
 function safeSaveStorage() {
   try {
     // SECURITY: Never persist plaintext secret seed_hex in localStorage.
-    localStorage.setItem(
-      STORAGE_KEY,
+    let proofs = appState.proofs
+      .filter((p) => p && typeof p === "object" && p.valid === true)
+      .slice(0, 16)
+      .map(sanitizeProofEntry);
+    const build = (list) =>
       JSON.stringify({
         tmoteBalance: appState.tmoteBalance,
         bondUsd: appState.bondUsd,
@@ -101,26 +122,16 @@ function safeSaveStorage() {
         stateRoot: appState.stateRoot,
         tipSizeKb: appState.tipSizeKb,
         latestBlockProofJson: appState.latestBlockProofJson,
-        proofs: appState.proofs
-          .filter((p) => p && p.valid === true)
-          .slice(0, 16)
-          .map((p) => ({
-            kind: sanitizeShortText(p.kind, 20),
-            summary: sanitizeShortText(p.summary, 120),
-            origin: sanitizeShortText(p.origin, 48),
-            valid: true,
-            verifyMs: Number.isFinite(p.verifyMs) ? p.verifyMs : 0,
-            sizeKb: Number.isFinite(p.sizeKb) ? p.sizeKb : 0,
-            root: isSafeHex64(p.root) ? p.root : "",
-            nullifier: isSafeHex64(p.nullifier) ? p.nullifier : "",
-            sigCommit: isSafeHex64(p.sigCommit) ? p.sigCommit : "",
-            raw: {
-              invariant: sanitizeShortText(p.raw?.invariant || p.kind, 32),
-              state_root: isSafeHex64(p.raw?.state_root) ? p.raw.state_root : "",
-            },
-          })),
-      })
-    );
+        proofs: list,
+      });
+    let payload = build(proofs);
+    while (payload.length > 240_000 && proofs.length > 0) {
+      proofs = proofs.slice(0, -1);
+      payload = build(proofs);
+    }
+    if (payload.length <= 262_144) {
+      localStorage.setItem(STORAGE_KEY, payload);
+    }
   } catch {
     // Ignore quota / restricted storage errors.
   }
@@ -130,11 +141,13 @@ function consumeWalletKey() {
   if (!appState.wallet) {
     appState.wallet = create_pq_wallet();
     appState.otsIndex = 0;
+    appState.txVersion = 0;
   }
   const maxLeaves = 1 << (appState.wallet.tree_height || 3);
   if (appState.otsIndex >= maxLeaves) {
     appState.wallet = create_pq_wallet();
     appState.otsIndex = 0;
+    appState.txVersion = 0;
   }
   const used = appState.otsIndex;
   appState.otsIndex += 1;
@@ -435,144 +448,179 @@ function syncWeightInputs() {
 }
 
 function handleFaucet() {
-  if (!appState.wallet) return;
-  const { seedHex, otsIndex } = consumeWalletKey();
-  const proved = prove_and_submit_transition("lp", {
-    amount: 4200,
-    prior_active: appState.bondUsd,
-    current_epoch: appState.epoch + 1,
-    slot: appState.slot,
-    seed_hex: seedHex,
-    ots_index: otsIndex,
-  });
-  const verified = verify_transition(proved.transition_json);
-  if (!verified.valid) return;
+  if (!appState.wallet || !appState.genesis) return false;
+  try {
+    const { seedHex, otsIndex } = consumeWalletKey();
+    const proved = prove_and_submit_transition("lp", {
+      amount: 4200,
+      prior_active: appState.bondUsd,
+      current_epoch: appState.epoch + 1,
+      slot: appState.slot,
+      seed_hex: seedHex,
+      ots_index: otsIndex,
+    });
+    const verified = verify_transition(proved.transition_json);
+    if (!verified.valid) return false;
 
-  appState.tmoteBalance += 100;
-  appState.bondUsd += 4200;
-  appState.feeBurnF += 70;
-  pushLatency(verified.verify_ms);
-  recordProof({
-    kind: "FAUCET-LP",
-    summary: "Minted 100 tMOTE + $4,200 LP cooldown bond",
-    origin: "local-wasm",
-    valid: true,
-    verifyMs: verified.verify_ms,
-    sizeKb: verified.size_kb,
-    root: proved.state_root,
-    nullifier: proved.nullifier,
-    sigCommit: proved.sig_commitment,
-    raw: proved,
-  });
-  renderMetrics();
-  syncWeightInputs();
+    appState.tmoteBalance += 100;
+    appState.bondUsd += 4200;
+    appState.feeBurnF += 70;
+    pushLatency(verified.verify_ms);
+    recordProof({
+      kind: "FAUCET-LP",
+      summary: "Minted 100 tMOTE + $4,200 LP cooldown bond",
+      origin: "local-wasm",
+      valid: true,
+      verifyMs: verified.verify_ms,
+      sizeKb: verified.size_kb,
+      root: proved.state_root,
+      nullifier: verified.nullifier || proved.nullifier,
+      sigCommit: verified.sig_commitment || proved.sig_commitment,
+      raw: proved,
+    });
+    renderMetrics();
+    syncWeightInputs();
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function handleCausalTransfer() {
-  if (!appState.wallet) return;
-  if (appState.tmoteBalance < 10) {
-    handleFaucet();
+  if (!appState.wallet || !appState.genesis) return;
+  if (appState.tmoteBalance < 10 && !handleFaucet()) {
+    return;
   }
-  const sendAmt = 10;
-  const { seedHex, otsIndex } = consumeWalletKey();
-  const proved = prove_and_submit_transition("token", {
-    prior_balance_a: appState.tmoteBalance,
-    prior_balance_b: 0,
-    amount: sendAmt,
-    version: appState.txVersion,
-    slot: appState.slot,
-    seed_hex: seedHex,
-    ots_index: otsIndex,
-  });
-  const verified = verify_transition(proved.transition_json);
-  if (!verified.valid) return;
-
-  appState.tmoteBalance = Math.max(0, appState.tmoteBalance - sendAmt);
-  appState.txVersion += 1;
-  appState.feeBurnF += 10;
-  pushLatency(verified.verify_ms);
-
-  recordProof({
-    kind: "CAUSAL",
-    summary: `Sent ${sendAmt} tMOTE (1-round PQ nullifier)`,
-    origin: "local-wasm",
-    valid: true,
-    verifyMs: verified.verify_ms,
-    sizeKb: verified.size_kb,
-    root: proved.state_root,
-    nullifier: proved.nullifier,
-    sigCommit: proved.sig_commitment,
-    raw: proved,
-  });
-
-  if (mesh) {
-    mesh.broadcastIntent({
-      kind: "causal",
-      invariant: "TokenConservation",
+  try {
+    const sendAmt = 10;
+    const { seedHex, otsIndex } = consumeWalletKey();
+    const proved = prove_and_submit_transition("token", {
+      prior_balance_a: appState.tmoteBalance,
+      prior_balance_b: 0,
       amount: sendAmt,
-      transition_json: proved.transition_json,
-      nullifier: proved.nullifier,
-      sig_commitment: proved.sig_commitment,
+      version: appState.txVersion,
+      slot: appState.slot,
+      seed_hex: seedHex,
+      ots_index: otsIndex,
     });
+    const verified = verify_transition(proved.transition_json);
+    if (!verified.valid) return;
+
+    appState.tmoteBalance = Math.max(0, appState.tmoteBalance - sendAmt);
+    appState.txVersion += 1;
+    appState.feeBurnF += 10;
+    pushLatency(verified.verify_ms);
+
+    recordProof({
+      kind: "CAUSAL",
+      summary: `Sent ${sendAmt} tMOTE (1-round PQ nullifier)`,
+      origin: "local-wasm",
+      valid: true,
+      verifyMs: verified.verify_ms,
+      sizeKb: verified.size_kb,
+      root: proved.state_root,
+      nullifier: verified.nullifier || proved.nullifier,
+      sigCommit: verified.sig_commitment || proved.sig_commitment,
+      raw: proved,
+    });
+
+    if (mesh) {
+      mesh.broadcastIntent({
+        kind: "causal",
+        invariant: "TokenConservation",
+        amount: sendAmt,
+        transition_json: proved.transition_json,
+      });
+    }
+    renderMetrics();
+    syncWeightInputs();
+  } catch {
+    // Fail closed without mutating balances or state.
   }
-  renderMetrics();
-  syncWeightInputs();
 }
 
 function handleFoldBlock() {
-  if (!appState.wallet) return;
-  const { seedHex, otsIndex } = consumeWalletKey();
-  const proved = prove_and_submit_transition("amm", {
-    dx_in: 10000,
-    slot: appState.slot,
-    total_txs: appState.totalTxs,
-    fee: 100,
-    seed_hex: seedHex,
-    ots_index: otsIndex,
-  });
-  const verified = verify_genesis_to_tip(proved.block_proof_json);
-  if (!verified.valid) return;
-
-  appState.slot = Math.max(appState.slot + 1, verified.slot);
-  appState.epoch = Math.floor(appState.slot / 10);
-  appState.totalTxs = appState.totalTxs + 1;
-  appState.stateRoot = verified.state_root;
-  appState.tipSizeKb = verified.tip_size_kb;
-  appState.latestBlockProofJson = proved.block_proof_json;
-  appState.feeBurnF += Number(proved.fee_burned || 70);
-  pushLatency(verified.verify_ms);
-
-  recordProof({
-    kind: "BLOCK",
-    summary: `Folded AMM swap -> Slot ${appState.slot} (QC 3/3)`,
-    origin: "local-folder",
-    valid: true,
-    verifyMs: verified.verify_ms,
-    sizeKb: verified.tip_size_kb,
-    root: verified.state_root,
-    nullifier: proved.nullifier,
-    sigCommit: proved.sig_commitment,
-    raw: proved,
-  });
-
-  if (mesh) {
-    mesh.broadcastBlock({
-      slot: verified.slot,
-      epoch: verified.epoch,
-      total_txs: verified.total_txs,
-      state_root: verified.state_root,
-      block_proof_json: proved.block_proof_json,
-      nullifier: proved.nullifier,
-      sig_commitment: proved.sig_commitment,
+  if (!appState.wallet || !appState.genesis) return;
+  try {
+    const { seedHex, otsIndex } = consumeWalletKey();
+    const proved = prove_and_submit_transition("amm", {
+      dx_in: 10000,
+      slot: appState.slot,
+      total_txs: appState.totalTxs,
+      fee: 100,
+      seed_hex: seedHex,
+      ots_index: otsIndex,
     });
+    const verified = verify_genesis_to_tip(proved.block_proof_json);
+    if (!verified.valid) return;
+
+    appState.slot = Math.max(appState.slot + 1, verified.slot);
+    appState.epoch = Math.floor(appState.slot / 10);
+    appState.totalTxs = appState.totalTxs + 1;
+    appState.stateRoot = verified.state_root;
+    appState.tipSizeKb = verified.tip_size_kb;
+    appState.latestBlockProofJson = proved.block_proof_json;
+    appState.feeBurnF += Number(proved.fee_burned || 70);
+    pushLatency(verified.verify_ms);
+
+    recordProof({
+      kind: "BLOCK",
+      summary: `Folded AMM swap -> Slot ${appState.slot} (QC 3/3)`,
+      origin: "local-folder",
+      valid: true,
+      verifyMs: verified.verify_ms,
+      sizeKb: verified.tip_size_kb,
+      root: verified.state_root,
+      nullifier: verified.nullifier_root || "",
+      sigCommit: verified.qc_digest || "",
+      raw: proved,
+    });
+
+    if (mesh) {
+      mesh.broadcastBlock({
+        slot: verified.slot,
+        epoch: verified.epoch,
+        total_txs: verified.total_txs,
+        state_root: verified.state_root,
+        block_proof_json: proved.block_proof_json,
+      });
+    }
+    renderMetrics();
+    syncWeightInputs();
+  } catch {
+    // Fail closed without mutating tip state.
   }
-  renderMetrics();
-  syncWeightInputs();
+}
+
+const seenRemoteProofs = new Set();
+const MAX_SEEN_REMOTE = 256;
+function hashProofKey(prefix, s) {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  for (let i = 0; i < s.length; i += 1) {
+    const c = s.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
+  }
+  return `${prefix}:${s.length}:${h1.toString(16)}:${h2.toString(16)}`;
+}
+function rememberRemoteProof(prefix, s) {
+  const key = hashProofKey(prefix, s);
+  if (seenRemoteProofs.has(key)) return false;
+  if (seenRemoteProofs.size >= MAX_SEEN_REMOTE) {
+    const oldest = seenRemoteProofs.values().next().value;
+    if (oldest !== undefined) seenRemoteProofs.delete(oldest);
+  }
+  seenRemoteProofs.add(key);
+  return true;
 }
 
 function handleRemoteIntent(data, peerId, transport) {
-  if (!data || typeof data !== "object" || !data.transition_json) return;
+  if (!data || typeof data !== "object" || typeof data.transition_json !== "string") return;
   if (typeof data.invariant !== "undefined" && !ALLOWED_INVARIANTS.has(data.invariant)) return;
+  if (!rememberRemoteProof("tx", data.transition_json)) {
+    return;
+  }
   let verified;
   try {
     verified = verify_transition(data.transition_json);
@@ -590,11 +638,12 @@ function handleRemoteIntent(data, peerId, transport) {
     sizeKb: verified.size_kb,
     root: isSafeHex64(verified.state_root) ? verified.state_root : "",
     nullifier: isSafeHex64(verified.nullifier) ? verified.nullifier : "",
-    sigCommit: isSafeHex64(data.sig_commitment) ? data.sig_commitment : "",
+    sigCommit: isSafeHex64(verified.sig_commitment) ? verified.sig_commitment : "",
     raw: {
       invariant: verified.invariant,
       state_root: verified.state_root,
       nullifier: verified.nullifier,
+      sig_commitment: verified.sig_commitment,
       size_kb: verified.size_kb,
       from: sanitizeShortText(peerId, 64),
       transport: sanitizeShortText(transport, 12),
@@ -604,7 +653,10 @@ function handleRemoteIntent(data, peerId, transport) {
 }
 
 function handleRemoteBlock(data, peerId, transport) {
-  if (!data || typeof data !== "object" || !data.block_proof_json) return;
+  if (!data || typeof data !== "object" || typeof data.block_proof_json !== "string") return;
+  if (!rememberRemoteProof("blk", data.block_proof_json)) {
+    return;
+  }
   let verified;
   try {
     verified = verify_genesis_to_tip(data.block_proof_json);
@@ -614,6 +666,9 @@ function handleRemoteBlock(data, peerId, transport) {
   if (!verified || verified.valid !== true) return;
   if (!isSafeNonNegInt(verified.slot) || !isSafeHex64(verified.state_root)) return;
 
+  if (mesh && typeof mesh.recordVerifiedPeerState === "function") {
+    mesh.recordVerifiedPeerState(peerId, verified.slot, verified.state_root);
+  }
   pushLatency(verified.verify_ms);
   // Strictly trust WASM-verified fields (never untrusted peer envelope slot/epoch/total_txs).
   if (verified.slot > appState.slot) {
@@ -632,8 +687,8 @@ function handleRemoteBlock(data, peerId, transport) {
     verifyMs: verified.verify_ms,
     sizeKb: verified.tip_size_kb,
     root: verified.state_root,
-    nullifier: isSafeHex64(data.nullifier) ? data.nullifier : "",
-    sigCommit: isSafeHex64(data.sig_commitment) ? data.sig_commitment : "",
+    nullifier: isSafeHex64(verified.nullifier_root) ? verified.nullifier_root : "",
+    sigCommit: isSafeHex64(verified.qc_digest) ? verified.qc_digest : "",
     raw: {
       genesis_root: verified.genesis_root,
       state_root: verified.state_root,
@@ -641,6 +696,8 @@ function handleRemoteBlock(data, peerId, transport) {
       slot: verified.slot,
       epoch: verified.epoch,
       total_txs: verified.total_txs,
+      nullifier_root: verified.nullifier_root,
+      qc_digest: verified.qc_digest,
       tip_size_kb: verified.tip_size_kb,
       from: sanitizeShortText(peerId, 64),
       transport: sanitizeShortText(transport, 12),
@@ -670,10 +727,15 @@ function bindUiEvents() {
   });
 
   document.getElementById("btnNewWallet").addEventListener("click", () => {
-    appState.wallet = create_pq_wallet();
-    appState.otsIndex = 0;
-    appState.txVersion = 0;
-    renderMetrics();
+    if (!appState.genesis) return;
+    try {
+      appState.wallet = create_pq_wallet();
+      appState.otsIndex = 0;
+      appState.txVersion = 0;
+      renderMetrics();
+    } catch {
+      // Ignore pre-init or poisoned WASM state.
+    }
   });
 
   document.getElementById("btnSyncNow").addEventListener("click", () => {
@@ -683,7 +745,7 @@ function bindUiEvents() {
   const syncWeightInputs = (srcId, dstId) => {
     document.getElementById(srcId).addEventListener("input", (e) => {
       document.getElementById(dstId).value = e.target.value;
-      renderWeight();
+      if (appState.genesis) renderWeight();
     });
   };
   syncWeightInputs("inputBond", "rangeBond");
@@ -702,6 +764,9 @@ async function boot() {
     throw new Error(`Failed loading genesis.json (HTTP ${genesisResp.status})`);
   }
   const genesisRaw = await genesisResp.text();
+  if (genesisRaw.length > 65_536) {
+    throw new Error("genesis.json exceeds expected size limit");
+  }
   appState.genesis = init_genesis(genesisRaw);
   appState.stateRoot = appState.genesis.state_root;
   document.getElementById("footerWasmInfo").textContent = "mote_wasm_bg.wasm ready";
@@ -736,7 +801,8 @@ async function boot() {
     if (Array.isArray(saved.proofs)) {
       appState.proofs = saved.proofs
         .filter((p) => p && typeof p === "object" && p.valid === true)
-        .slice(0, MAX_PROOFS);
+        .slice(0, MAX_PROOFS)
+        .map(sanitizeProofEntry);
     }
   }
 
