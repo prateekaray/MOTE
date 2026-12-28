@@ -1,6 +1,6 @@
 // Serverless Browser-to-Browser P2P Mesh for Mote Testnet-0
 // Uses Trystero (Nostr signaling + encrypted WebRTC DataChannels) with graceful solo-folding
-// fallback when relays are blocked or a device is behind strict carrier NAT.
+// fallback, strict schema/size checks, peer caps, sync rate limits, and CSPRNG peer IDs.
 
 export const ROOM_ID = "mote-testnet-0-mesh";
 export const NOSTR_RELAYS = [
@@ -11,18 +11,48 @@ export const NOSTR_RELAYS = [
 ];
 
 const TRYSTERO_URL = "https://esm.sh/trystero@0.20.1/nostr";
+const MAX_PEERS = 64;
+const PEER_TTL_MS = 120_000;
+const MAX_PAYLOAD_BYTES = 192_000;
+const SYNC_COOLDOWN_MS = 2_000;
+const MAX_SYNC_WINDOW_MS = 15_000;
+const HEX_64_RE = /^[0-9a-f]{64}$/i;
+
+function makeLocalId() {
+  const bytes = new Uint8Array(12);
+  if (globalThis.crypto && typeof globalThis.crypto.getRandomValues === "function") {
+    globalThis.crypto.getRandomValues(bytes);
+    return `node-${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
+  }
+  throw new Error("CSPRNG crypto.getRandomValues is unavailable");
+}
+
+function isValidPeerId(id) {
+  return typeof id === "string" && id.length > 0 && id.length <= 128 && /^[\w.:-]+$/.test(id);
+}
+
+function withinPayloadBudget(data) {
+  if (!data || typeof data !== "object" || Array.isArray(data)) return false;
+  try {
+    return JSON.stringify(data).length <= MAX_PAYLOAD_BYTES;
+  } catch {
+    return false;
+  }
+}
 
 export class MoteMesh {
   constructor(handlers = {}) {
     this.handlers = handlers;
-    this.peers = new Map(); // peerId -> { id, transport, joinedAt, lastSeen, slot, stateRoot }
+    this.peers = new Map();
+    this.lastSyncSent = new Map(); // peerId -> ms timestamp
+    this.lastSyncReqAt = 0;
     this.room = null;
     this.sendIntentFn = null;
     this.sendBlockFn = null;
     this.sendSyncFn = null;
     this.bc = null;
-    this.localId = `local-${Math.random().toString(16).slice(2, 10)}`;
-    this.status = "solo"; // "connecting" | "mesh" | "solo"
+    this.localId = makeLocalId();
+    this.status = "solo";
     this.relayInfo = "Initializing transport";
   }
 
@@ -33,11 +63,15 @@ export class MoteMesh {
     this.relayInfo = `Joining ${ROOM_ID} via ${NOSTR_RELAYS.length} Nostr relays`;
     this.#emitStatus();
 
+    let timer = null;
     try {
       const mod = await Promise.race([
         import(/* @vite-ignore */ TRYSTERO_URL),
-        new Promise((_, reject) => setTimeout(() => reject(new Error("relay module timeout")), 6000)),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error("relay module timeout")), 6000);
+        }),
       ]);
+      if (timer) clearTimeout(timer);
       if (!mod || typeof mod.joinRoom !== "function") {
         throw new Error("Trystero joinRoom unavailable");
       }
@@ -57,39 +91,39 @@ export class MoteMesh {
       this.sendSyncFn = sendSync;
 
       onIntent((data, peerId) => {
+        if (!isValidPeerId(peerId) || !withinPayloadBudget(data)) return;
         this.#touchPeer(peerId, "webrtc");
         if (this.handlers.onIntent) this.handlers.onIntent(data, peerId, "webrtc");
       });
 
       onBlock((data, peerId) => {
+        if (!isValidPeerId(peerId) || !withinPayloadBudget(data)) return;
         this.#touchPeer(peerId, "webrtc");
         if (this.handlers.onBlock) this.handlers.onBlock(data, peerId, "webrtc");
       });
 
       onSync((data, peerId) => {
+        if (!isValidPeerId(peerId) || !withinPayloadBudget(data)) return;
         this.#touchPeer(peerId, "webrtc");
-        if (data && data.kind === "request") {
-          const snap = this.getLocalSyncSnapshot ? this.getLocalSyncSnapshot() : null;
-          if (snap) {
-            try {
-              sendSync({ kind: "response", ...snap }, peerId);
-            } catch {
-              // Ignore disconnected peer send failure.
-            }
-          }
+        if (data.kind === "request") {
+          this.#respondSync(peerId, (payload) => {
+            sendSync({ kind: "response", ...payload }, peerId);
+          });
           return;
         }
-        if (data && data.kind === "response" && this.handlers.onSync) {
+        if (data.kind === "response" && Date.now() - this.lastSyncReqAt <= MAX_SYNC_WINDOW_MS) {
           this.#updatePeerMeta(peerId, data.slot, data.state_root);
-          this.handlers.onSync(data, peerId, "webrtc");
+          if (this.handlers.onSync) this.handlers.onSync(data, peerId, "webrtc");
         }
       });
 
       room.onPeerJoin((peerId) => {
+        if (!isValidPeerId(peerId)) return;
         this.#touchPeer(peerId, "webrtc");
         this.status = "mesh";
         this.relayInfo = `WebRTC mesh active (${this.peers.size} peer${this.peers.size === 1 ? "" : "s"})`;
         this.#emitStatus();
+        this.lastSyncReqAt = Date.now();
         try {
           sendSync({ kind: "request", from: this.localId }, peerId);
         } catch {
@@ -99,6 +133,7 @@ export class MoteMesh {
 
       room.onPeerLeave((peerId) => {
         this.peers.delete(peerId);
+        this.lastSyncSent.delete(peerId);
         this.status = this.peers.size > 0 ? "mesh" : "solo";
         this.relayInfo =
           this.peers.size > 0
@@ -111,9 +146,24 @@ export class MoteMesh {
       this.relayInfo = `Listening on ${NOSTR_RELAYS.length} Nostr relays (solo folding until peer joins)`;
       this.#emitStatus();
     } catch {
+      if (timer) clearTimeout(timer);
       this.status = this.peers.size > 0 ? "mesh" : "solo";
       this.relayInfo = "Solo folding mode (Nostr/WebRTC offline; BroadcastChannel active)";
       this.#emitStatus();
+    }
+  }
+
+  #respondSync(peerId, sendFn) {
+    const now = Date.now();
+    const prev = this.lastSyncSent.get(peerId) || 0;
+    if (now - prev < SYNC_COOLDOWN_MS) return;
+    const snap = this.getLocalSyncSnapshot ? this.getLocalSyncSnapshot() : null;
+    if (!snap) return;
+    this.lastSyncSent.set(peerId, now);
+    try {
+      sendFn(snap);
+    } catch {
+      // Ignore disconnected peer send failure.
     }
   }
 
@@ -124,17 +174,20 @@ export class MoteMesh {
       this.bc = bc;
       bc.onmessage = (evt) => {
         const msg = evt.data;
-        if (!msg || msg.from === this.localId) return;
+        if (!msg || typeof msg !== "object" || Array.isArray(msg)) return;
         const peerId = msg.from;
+        if (!isValidPeerId(peerId) || peerId === this.localId) return;
+        if (msg.channel !== "sync-req" && !withinPayloadBudget(msg.payload)) return;
         this.#touchPeer(peerId, "tab-bc");
         if (msg.channel === "sync-req") {
-          const snap = this.getLocalSyncSnapshot ? this.getLocalSyncSnapshot() : null;
-          if (snap) {
-            bc.postMessage({ from: this.localId, channel: "sync-res", payload: snap });
-          }
+          this.#respondSync(peerId, (payload) => {
+            bc.postMessage({ from: this.localId, channel: "sync-res", payload });
+          });
         } else if (msg.channel === "sync-res") {
-          this.#updatePeerMeta(peerId, msg.payload?.slot, msg.payload?.state_root);
-          if (this.handlers.onSync) this.handlers.onSync(msg.payload, peerId, "tab-bc");
+          if (Date.now() - this.lastSyncReqAt <= MAX_SYNC_WINDOW_MS) {
+            this.#updatePeerMeta(peerId, msg.payload?.slot, msg.payload?.state_root);
+            if (this.handlers.onSync) this.handlers.onSync(msg.payload, peerId, "tab-bc");
+          }
         } else if (msg.channel === "intent") {
           if (this.handlers.onIntent) this.handlers.onIntent(msg.payload, peerId, "tab-bc");
         } else if (msg.channel === "block") {
@@ -142,9 +195,25 @@ export class MoteMesh {
           if (this.handlers.onBlock) this.handlers.onBlock(msg.payload, peerId, "tab-bc");
         }
       };
+      this.lastSyncReqAt = Date.now();
       bc.postMessage({ from: this.localId, channel: "sync-req" });
     } catch {
       // BroadcastChannel unsupported or blocked by privacy settings.
+    }
+  }
+
+  #prunePeers(now) {
+    for (const [pid, info] of this.peers.entries()) {
+      if (info.transport === "tab-bc" && now - info.lastSeen > PEER_TTL_MS) {
+        this.peers.delete(pid);
+        this.lastSyncSent.delete(pid);
+      }
+    }
+    while (this.peers.size >= MAX_PEERS) {
+      const oldestKey = this.peers.keys().next().value;
+      if (oldestKey === undefined) break;
+      this.peers.delete(oldestKey);
+      this.lastSyncSent.delete(oldestKey);
     }
   }
 
@@ -154,16 +223,17 @@ export class MoteMesh {
     if (existing) {
       existing.lastSeen = now;
       existing.transport = transport;
-    } else {
-      this.peers.set(peerId, {
-        id: peerId,
-        transport,
-        joinedAt: now,
-        lastSeen: now,
-        slot: null,
-        stateRoot: null,
-      });
+      return;
     }
+    this.#prunePeers(now);
+    this.peers.set(peerId, {
+      id: peerId,
+      transport,
+      joinedAt: now,
+      lastSeen: now,
+      slot: null,
+      stateRoot: null,
+    });
     this.status = "mesh";
     this.#emitPeers();
   }
@@ -171,12 +241,13 @@ export class MoteMesh {
   #updatePeerMeta(peerId, slot, stateRoot) {
     const p = this.peers.get(peerId);
     if (!p) return;
-    if (typeof slot === "number") p.slot = slot;
-    if (typeof stateRoot === "string") p.stateRoot = stateRoot;
+    if (Number.isSafeInteger(slot) && slot >= 0) p.slot = slot;
+    if (typeof stateRoot === "string" && HEX_64_RE.test(stateRoot)) p.stateRoot = stateRoot;
     this.#emitPeers();
   }
 
   broadcastIntent(payload) {
+    if (!withinPayloadBudget(payload)) return;
     if (this.sendIntentFn) {
       try {
         this.sendIntentFn(payload);
@@ -194,6 +265,7 @@ export class MoteMesh {
   }
 
   broadcastBlock(payload) {
+    if (!withinPayloadBudget(payload)) return;
     if (this.sendBlockFn) {
       try {
         this.sendBlockFn(payload);
@@ -211,6 +283,7 @@ export class MoteMesh {
   }
 
   requestSync() {
+    this.lastSyncReqAt = Date.now();
     if (this.sendSyncFn) {
       try {
         this.sendSyncFn({ kind: "request", from: this.localId });
