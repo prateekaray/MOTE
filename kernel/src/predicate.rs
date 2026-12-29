@@ -340,27 +340,25 @@ pub fn check_amm_constant_product(
             "constant product decreased: x' * y' < x * y",
         ));
     }
-    // Helper: (reserve_in * 10000 + delta_in * (10000 - fee_bps)) * next_out >= reserve_in * reserve_out * 10000
-    // using exact U256 intermediates (with 256-bit+ carry via splitting or checked U256 scaling).
+    // Exact 384-bit comparison without spurious U256 overflow:
+    // (delta_in * next_out) * (10000 - fee_bps) >= (res_in * (res_out - next_out)) * 10000
     let fee_factor = BPS_DENOM - u128::from(prior.fee_bps);
     let check_fee_adjusted = |res_in: u128,
                               res_out: u128,
                               delta_in: u128,
                               next_out: u128|
      -> Result<(), PredicateError> {
-        // Exact comparison without premature u128 overflow:
-        // Compare (res_in * next_out) * 10000 + (delta_in * next_out) * (10000 - fee_bps)
-        //      >= (res_in * res_out) * 10000
-        // Equivalently:
-        // (delta_in * next_out) * (10000 - fee_bps) >= (res_in * (res_out - next_out)) * 10000
         let delta_out = res_out
             .checked_sub(next_out)
             .ok_or(PredicateError::AmmViolation("invalid swap direction"))?;
+        if delta_out == 0 {
+            return Ok(());
+        }
         let d_in_out = u256_mul(delta_in, next_out);
         let d_out_in = u256_mul(res_in, delta_out);
-        let lhs = u256_mul_u128(d_in_out, fee_factor)?;
-        let rhs = u256_mul_u128(d_out_in, BPS_DENOM)?;
-        if lhs < rhs {
+        let lhs = u256_mul_u128_exact(d_in_out, fee_factor);
+        let rhs = u256_mul_u128_exact(d_out_in, BPS_DENOM);
+        if u384_lt(lhs, rhs) {
             return Err(PredicateError::AmmViolation(
                 "swap underpaid required LP fee",
             ));
@@ -401,18 +399,24 @@ pub fn check_amm_constant_product(
     u256_checked_sub(k_next, k_prior).ok_or(PredicateError::ArithmeticOverflow)
 }
 
-/// Multiplies a `U256` by a small `u128` scalar, returning `ArithmeticOverflow` on overflow.
-fn u256_mul_u128(v: U256, s: u128) -> Result<U256, PredicateError> {
+/// Multiplies a `U256` by a `u128` returning an exact little-endian 384-bit limb array `[w0, w1, w2]`.
+fn u256_mul_u128_exact(v: U256, s: u128) -> [u128; 3] {
     let lo_prod = u256_mul(v.lo, s);
     let hi_prod = u256_mul(v.hi, s);
-    if hi_prod.hi != 0 {
-        return Err(PredicateError::ArithmeticOverflow);
+    let (w1, carry) = lo_prod.hi.overflowing_add(hi_prod.lo);
+    let w2 = hi_prod.hi + u128::from(carry);
+    [lo_prod.lo, w1, w2]
+}
+
+/// Returns `true` iff little-endian 384-bit integer `a < b`.
+fn u384_lt(a: [u128; 3], b: [u128; 3]) -> bool {
+    if a[2] != b[2] {
+        return a[2] < b[2];
     }
-    let hi = lo_prod
-        .hi
-        .checked_add(hi_prod.lo)
-        .ok_or(PredicateError::ArithmeticOverflow)?;
-    Ok(U256 { lo: lo_prod.lo, hi })
+    if a[1] != b[1] {
+        return a[1] < b[1];
+    }
+    a[0] < b[0]
 }
 
 /// Permitted action for `Mote.LpCooldownBond`.
@@ -558,13 +562,13 @@ pub fn check_lp_cooldown_bond(
                 .unbonding_amount
                 .checked_add(amount)
                 .ok_or(PredicateError::ArithmeticOverflow)?;
-            let min_unlock = prior
-                .current_epoch
-                .checked_add(COOLDOWN_EPOCHS)
-                .ok_or(PredicateError::ArithmeticOverflow)?;
             let required_unlock = if amount == 0 {
                 prior.unlock_epoch
             } else {
+                let min_unlock = prior
+                    .current_epoch
+                    .checked_add(COOLDOWN_EPOCHS)
+                    .ok_or(PredicateError::ArithmeticOverflow)?;
                 prior.unlock_epoch.max(min_unlock)
             };
             if next.active_bond != expected_active
@@ -910,5 +914,44 @@ mod tests {
             ..lp_prior
         };
         assert!(check_lp_cooldown_bond(&lp_prior, &lp_zero_slash, LpBondAction::Slash(0)).is_err());
+    }
+
+    #[test]
+    fn large_reserve_amm_swap_and_zero_unbond_at_max_epoch() {
+        let rx = 1u128 << 122;
+        let ry = 1u128 << 122;
+        let prior = AmmPoolState {
+            reserve_x: rx,
+            reserve_y: ry,
+            fee_bps: 30,
+            lp_shares: 1_000_000,
+        };
+        let dx_in = 1u128 << 118;
+        let next = AmmPoolState {
+            reserve_x: rx + dx_in,
+            reserve_y: ry, // conservative: 0 output always pays >= required fee
+            fee_bps: 30,
+            lp_shares: 1_000_000,
+        };
+        assert!(check_amm_constant_product(&prior, &next, dx_in).is_ok());
+
+        // Non-zero output with sufficient fee at large reserves also avoids spurious U256 overflow.
+        let dy_out = 1u128 << 117;
+        let next_valid = AmmPoolState {
+            reserve_x: rx + dx_in,
+            reserve_y: ry - dy_out,
+            fee_bps: 30,
+            lp_shares: 1_000_000,
+        };
+        assert!(check_amm_constant_product(&prior, &next_valid, dx_in).is_ok());
+
+        let lp_max = LpBondState {
+            active_bond: 1_000,
+            unbonding_amount: 0,
+            unlock_epoch: 0,
+            current_epoch: u64::MAX,
+            is_slashed: false,
+        };
+        assert!(check_lp_cooldown_bond(&lp_max, &lp_max, LpBondAction::RequestUnbond(0)).is_ok());
     }
 }

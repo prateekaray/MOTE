@@ -17,8 +17,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use mote_consensus::weights::FolderState;
 use mote_kernel::codec::{CodecError, Decoder, Encoder, MAX_CODEC_VEC_LEN};
@@ -486,11 +487,8 @@ impl MoteStore {
         let wal_path = dir.join("wal.log");
 
         let open_regular_bounded = |path: &Path, label: &'static str| -> Result<Vec<u8>, StorageError> {
-            if fs::symlink_metadata(path)
-                .map_err(|e| StorageError::Io(e.to_string()))?
-                .file_type()
-                .is_symlink()
-            {
+            let lmeta = fs::symlink_metadata(path).map_err(|e| StorageError::Io(e.to_string()))?;
+            if !lmeta.file_type().is_file() {
                 return Err(StorageError::CorruptedSnapshot(label));
             }
             let mut opts = OpenOptions::new();
@@ -498,8 +496,13 @@ impl MoteStore {
             #[cfg(target_os = "linux")]
             {
                 use std::os::unix::fs::OpenOptionsExt;
-                // O_NOFOLLOW on Linux defends against symlink swap TOCTOU.
-                opts.custom_flags(0x20000);
+                // O_NOFOLLOW | O_NONBLOCK prevents symlink swaps and FIFO hangs.
+                #[cfg(target_arch = "aarch64")]
+                const O_NOFOLLOW: i32 = 0x8000;
+                #[cfg(not(target_arch = "aarch64"))]
+                const O_NOFOLLOW: i32 = 0x20000;
+                const O_NONBLOCK: i32 = 0x800;
+                opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
             }
             let f = opts.open(path).map_err(|e| StorageError::Io(e.to_string()))?;
             let meta = f.metadata().map_err(|e| StorageError::Io(e.to_string()))?;
@@ -516,7 +519,7 @@ impl MoteStore {
             Ok(bytes)
         };
 
-        let mut state = if snapshot_path.exists() {
+        let mut state = if fs::symlink_metadata(&snapshot_path).is_ok() {
             let bytes = open_regular_bounded(&snapshot_path, "invalid or oversized snapshot")?;
             let decoded = DbState::decode_snapshot(&bytes)?;
             if !default_meta.chain_id.is_empty()
@@ -532,10 +535,10 @@ impl MoteStore {
             DbState::empty(default_meta)
         };
 
-        // Replay valid WAL entries; fail closed on oversized WAL or symlink.
+        // Replay valid WAL entries; fail closed on oversized WAL, FIFO, or symlink.
         let mut replayed = 0usize;
         let mut wal_had_garbage = false;
-        if wal_path.exists() {
+        if fs::symlink_metadata(&wal_path).is_ok() {
             let wal_bytes = open_regular_bounded(&wal_path, "invalid or oversized WAL")?;
             let mut pos = 0usize;
             while pos + 4 + 1 + 32 <= wal_bytes.len() {
@@ -581,7 +584,11 @@ impl MoteStore {
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            wal_opts.custom_flags(0x20000);
+            #[cfg(target_arch = "aarch64")]
+            const O_NOFOLLOW: i32 = 0x8000;
+            #[cfg(not(target_arch = "aarch64"))]
+            const O_NOFOLLOW: i32 = 0x20000;
+            wal_opts.custom_flags(O_NOFOLLOW);
         }
         let wal_file = wal_opts
             .open(&wal_path)
@@ -620,7 +627,7 @@ impl MoteStore {
         frame.extend_from_slice(payload);
         frame.extend_from_slice(cksum.as_bytes());
 
-        // Capture pre-write offset so partial writes roll back instead of stranding later entries.
+        // Capture pre-write offset so partial writes roll back both size and fd cursor.
         let pre_len = self
             .wal_file
             .metadata()
@@ -632,10 +639,16 @@ impl MoteStore {
             .and_then(|()| self.wal_file.sync_all())
         {
             let _ = self.wal_file.set_len(pre_len);
+            let _ = self.wal_file.seek(SeekFrom::Start(pre_len));
             let _ = self.wal_file.sync_all();
             return Err(StorageError::Io(e.to_string()));
         }
         self.wal_entries_since_checkpoint += 1;
+        Ok(())
+    }
+
+    /// Triggers automatic checkpoint strictly *after* in-memory `self.state` reflects the latest WAL write.
+    fn maybe_checkpoint(&mut self) -> Result<(), StorageError> {
         if self.wal_entries_since_checkpoint >= 64 {
             self.checkpoint()?;
         }
@@ -654,6 +667,7 @@ impl MoteStore {
                 self.state.summaries.remove(&oldest);
             }
         }
+        self.maybe_checkpoint()?;
         Ok(())
     }
 
@@ -682,6 +696,24 @@ impl MoteStore {
         self.state.faucet.get(recipient).copied().unwrap_or_default()
     }
 
+    /// Prunes expired faucet cooldown entries so attackers cannot lock out the faucet,
+    /// persisting a snapshot checkpoint if any entries were removed.
+    pub fn prune_expired_faucet(
+        &mut self,
+        now_unix: u64,
+        cooldown_secs: u64,
+    ) -> Result<usize, StorageError> {
+        let before = self.state.faucet.len();
+        self.state
+            .faucet
+            .retain(|_, rec| now_unix.saturating_sub(rec.last_claim_unix) < cooldown_secs);
+        let removed = before.saturating_sub(self.state.faucet.len());
+        if removed > 0 {
+            self.checkpoint()?;
+        }
+        Ok(removed)
+    }
+
     /// Updates a persisted faucet claim record (bounded key length and table cap).
     pub fn put_faucet_record(
         &mut self,
@@ -701,6 +733,7 @@ impl MoteStore {
         enc.write_u64(record.last_claim_unix);
         self.append_wal(WAL_TAG_FAUCET, &enc.finish())?;
         self.state.faucet.insert(recipient.to_string(), record);
+        self.maybe_checkpoint()?;
         Ok(())
     }
 
@@ -727,6 +760,7 @@ impl StorageBackend for MoteStore {
         meta.encode(&mut enc);
         self.append_wal(WAL_TAG_META, &enc.finish())?;
         self.state.meta = meta;
+        self.maybe_checkpoint()?;
         Ok(())
     }
 
@@ -735,6 +769,7 @@ impl StorageBackend for MoteStore {
         enc.write_block_proof(&proof);
         self.append_wal(WAL_TAG_BLOCK, &enc.finish())?;
         self.state.latest_block_proof = Some(proof);
+        self.maybe_checkpoint()?;
         Ok(())
     }
 
@@ -752,6 +787,7 @@ impl StorageBackend for MoteStore {
         enc.write_nullifier(&nullifier);
         self.append_wal(WAL_TAG_NULLIFIER, &enc.finish())?;
         self.state.nullifiers.insert(nullifier);
+        self.maybe_checkpoint()?;
         Ok(())
     }
 
@@ -760,23 +796,36 @@ impl StorageBackend for MoteStore {
     }
 
     fn put_witness(&mut self, leaf_index: u64, obj: StateObject) -> Result<(), StorageError> {
+        if !self.state.witnesses.contains_key(&leaf_index)
+            && self.state.witnesses.len() >= MAX_CODEC_VEC_LEN * 4
+        {
+            return Err(StorageError::CorruptedSnapshot("witness table limit reached"));
+        }
         let mut enc = Encoder::new();
         enc.write_u64(leaf_index);
         enc.write_state_object(&obj);
         self.append_wal(WAL_TAG_WITNESS, &enc.finish())?;
         self.state.witnesses.insert(leaf_index, obj);
+        self.maybe_checkpoint()?;
         Ok(())
     }
 
     fn put_folder(&mut self, record: PersistedFolderRecord) -> Result<(), StorageError> {
+        if !self.state.folders.contains_key(&record.state.id)
+            && self.state.folders.len() >= MAX_CODEC_VEC_LEN * 4
+        {
+            return Err(StorageError::CorruptedSnapshot("folder table limit reached"));
+        }
         let mut enc = Encoder::new();
         record.encode(&mut enc);
         self.append_wal(WAL_TAG_FOLDER, &enc.finish())?;
         self.state.folders.insert(record.state.id, record);
+        self.maybe_checkpoint()?;
         Ok(())
     }
 
     fn checkpoint(&mut self) -> Result<(), StorageError> {
+        static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
         let snap = self.state.encode_snapshot();
         if (snap.len() as u64) > MAX_STORAGE_FILE_BYTES {
             return Err(StorageError::CorruptedSnapshot(
@@ -787,9 +836,10 @@ impl StorageBackend for MoteStore {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
+        let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp = self
             .dir
-            .join(format!("state.db.tmp.{}.{nanos}", std::process::id()));
+            .join(format!("state.db.tmp.{}.{nanos}.{seq}", std::process::id()));
         {
             let mut f = OpenOptions::new()
                 .write(true)
@@ -814,14 +864,31 @@ impl StorageBackend for MoteStore {
             .and_then(|dir_file| dir_file.sync_all())
             .map_err(|e| StorageError::Io(e.to_string()))?;
         let mut wal_opts = OpenOptions::new();
-        wal_opts.create(true).write(true).truncate(true);
+        wal_opts.create(true).read(true).append(true);
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            wal_opts.custom_flags(0x20000);
+            #[cfg(target_arch = "aarch64")]
+            const O_NOFOLLOW: i32 = 0x8000;
+            #[cfg(not(target_arch = "aarch64"))]
+            const O_NOFOLLOW: i32 = 0x20000;
+            const O_NONBLOCK: i32 = 0x800;
+            wal_opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
         }
-        let wal_file = wal_opts
+        let mut wal_file = wal_opts
             .open(&self.wal_path)
+            .map_err(|e| StorageError::Io(e.to_string()))?;
+        let wal_meta = wal_file
+            .metadata()
+            .map_err(|e| StorageError::Io(e.to_string()))?;
+        if !wal_meta.file_type().is_file() {
+            return Err(StorageError::CorruptedSnapshot(
+                "wal.log is not a regular file",
+            ));
+        }
+        wal_file
+            .set_len(0)
+            .and_then(|()| wal_file.seek(SeekFrom::Start(0)))
             .map_err(|e| StorageError::Io(e.to_string()))?;
         #[cfg(unix)]
         {
@@ -960,6 +1027,48 @@ mod tests {
                 Err(StorageError::CorruptedSnapshot(_))
             ));
         }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_checkpoint_preserves_64th_entry_and_prunes_faucet() {
+        let dir = temp_dir("wal64");
+        let meta = ChainMeta::genesis("mote-testnet-0", domain_hash(b"G", &[b"64"]));
+        {
+            let mut store = MoteStore::open(&dir, meta.clone()).unwrap();
+            for i in 0u64..70 {
+                let n = Nullifier(domain_hash(b"NULL64", &[&i.to_le_bytes()]));
+                store.insert_nullifier(n).unwrap();
+            }
+            store
+                .put_faucet_record(
+                    "expired-user",
+                    FaucetRecord {
+                        tmote_balance: 100,
+                        lp_bond_balance: 50,
+                        last_claim_unix: 1_000,
+                    },
+                )
+                .unwrap();
+            store
+                .put_faucet_record(
+                    "active-user",
+                    FaucetRecord {
+                        tmote_balance: 100,
+                        lp_bond_balance: 50,
+                        last_claim_unix: 10_000,
+                    },
+                )
+                .unwrap();
+            assert_eq!(store.prune_expired_faucet(10_500, 3_600).unwrap(), 1);
+        }
+        let reopened = MoteStore::open(&dir, meta).unwrap();
+        for i in 0u64..70 {
+            let n = Nullifier(domain_hash(b"NULL64", &[&i.to_le_bytes()]));
+            assert!(reopened.has_nullifier(&n), "nullifier {i} lost across checkpoint");
+        }
+        assert_eq!(reopened.get_faucet_record("expired-user").last_claim_unix, 0);
+        assert_eq!(reopened.get_faucet_record("active-user").last_claim_unix, 10_000);
         let _ = fs::remove_dir_all(&dir);
     }
 }

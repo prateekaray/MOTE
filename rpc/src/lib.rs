@@ -294,7 +294,12 @@ fn read_http_request(stream: &mut TcpStream) -> ReadHttpResult {
         let val = v.trim().to_string();
         if matches!(
             key.as_str(),
-            "content-length" | "host" | "upgrade" | "sec-websocket-key"
+            "content-length"
+                | "host"
+                | "connection"
+                | "upgrade"
+                | "sec-websocket-key"
+                | "sec-websocket-version"
         ) && headers.contains_key(&key)
         {
             return ReadHttpResult::BadRequest("duplicate sensitive HTTP header");
@@ -317,6 +322,9 @@ fn read_http_request(stream: &mut TcpStream) -> ReadHttpResult {
         Some(_) => return ReadHttpResult::BadRequest("invalid Content-Length"),
     };
 
+    let max_read_total = header_end
+        .saturating_add(content_len)
+        .saturating_add(tmp.len());
     while buf.len().saturating_sub(header_end) < content_len {
         let now = Instant::now();
         if now >= deadline {
@@ -330,7 +338,7 @@ fn read_http_request(stream: &mut TcpStream) -> ReadHttpResult {
             return ReadHttpResult::BadRequest("truncated request body");
         }
         buf.extend_from_slice(&tmp[..n]);
-        if buf.len() > MAX_HTTP_BYTES.saturating_add(header_end) {
+        if buf.len() > max_read_total {
             return ReadHttpResult::PayloadTooLarge;
         }
     }
@@ -447,13 +455,17 @@ fn handle_http_client(
                 "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
             );
             let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
-            if stream.write_all(upgrade.as_bytes()).and_then(|()| stream.flush()).is_ok() {
-                let status_json = format!(
-                    "{{\"event\":\"connected\",\"status\":{}}}",
-                    handler.status().to_json()
-                );
-                let _ = stream.write_all(&ws::encode_text_frame(&status_json));
-                let _ = stream.flush();
+            let status_json = format!(
+                "{{\"event\":\"connected\",\"status\":{}}}",
+                handler.status().to_json()
+            );
+            if stream
+                .write_all(upgrade.as_bytes())
+                .and_then(|()| stream.flush())
+                .and_then(|()| stream.write_all(&ws::encode_text_frame(&status_json)))
+                .and_then(|()| stream.flush())
+                .is_ok()
+            {
                 let _ = ws_hub.register(stream);
             }
             return;

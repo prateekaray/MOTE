@@ -419,7 +419,7 @@ impl<'a> Decoder<'a> {
     /// Reads a [`MerkleProof`].
     pub fn read_merkle_proof(&mut self) -> Result<MerkleProof, CodecError> {
         let leaf_index = self.read_u64()?;
-        let siblings = read_digest_vec(self, "merkle_siblings")?;
+        let siblings = read_digest_vec_capped(self, "merkle_siblings", 63)?;
         Ok(MerkleProof {
             leaf_index,
             siblings,
@@ -595,10 +595,11 @@ impl<'a> Decoder<'a> {
             let trace_neg = read_fp_array::<TRACE_COLS>(self)?;
             let quotient_pos = self.read_fp()?;
             let quotient_neg = self.read_fp()?;
-            let trace_path_pos = read_digest_vec(self, "trace_path_pos")?;
-            let trace_path_neg = read_digest_vec(self, "trace_path_neg")?;
-            let quotient_path_pos = read_digest_vec(self, "quotient_path_pos")?;
-            let quotient_path_neg = read_digest_vec(self, "quotient_path_neg")?;
+            let base_depth = DOMAIN_SIZE.trailing_zeros() as usize;
+            let trace_path_pos = read_digest_vec_capped(self, "trace_path_pos", base_depth)?;
+            let trace_path_neg = read_digest_vec_capped(self, "trace_path_neg", base_depth)?;
+            let quotient_path_pos = read_digest_vec_capped(self, "quotient_path_pos", base_depth)?;
+            let quotient_path_neg = read_digest_vec_capped(self, "quotient_path_neg", base_depth)?;
             let fl_len = self.read_u32()? as usize;
             if fl_len != FRI_ROUNDS - 1 {
                 return Err(CodecError::LengthLimitExceeded("fri_layers", fl_len));
@@ -609,11 +610,12 @@ impl<'a> Decoder<'a> {
                 return Err(CodecError::UnexpectedEof);
             }
             let mut fri_layers = Vec::with_capacity(fl_len.min(16));
-            for _ in 0..fl_len {
+            for round in 0..fl_len {
+                let fri_depth = (DOMAIN_SIZE >> (round + 1)).trailing_zeros() as usize;
                 let value = self.read_fp()?;
                 let twin_value = self.read_fp()?;
-                let path = read_digest_vec(self, "fri_path")?;
-                let twin_path = read_digest_vec(self, "fri_twin_path")?;
+                let path = read_digest_vec_capped(self, "fri_path", fri_depth)?;
+                let twin_path = read_digest_vec_capped(self, "fri_twin_path", fri_depth)?;
                 fri_layers.push(FriLayerOpening {
                     value,
                     twin_value,
@@ -735,8 +737,16 @@ impl<'a> Decoder<'a> {
 }
 
 fn read_digest_vec(dec: &mut Decoder<'_>, label: &'static str) -> Result<Vec<Digest>, CodecError> {
+    read_digest_vec_capped(dec, label, MAX_CODEC_VEC_LEN)
+}
+
+fn read_digest_vec_capped(
+    dec: &mut Decoder<'_>,
+    label: &'static str,
+    max_len: usize,
+) -> Result<Vec<Digest>, CodecError> {
     let len = dec.read_u32()? as usize;
-    if len > MAX_CODEC_VEC_LEN {
+    if len > max_len || len > MAX_CODEC_VEC_LEN {
         return Err(CodecError::LengthLimitExceeded(label, len));
     }
     let rem = dec.src.len().saturating_sub(dec.pos);

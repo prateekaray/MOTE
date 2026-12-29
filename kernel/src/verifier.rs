@@ -138,10 +138,11 @@ impl Fp {
 
     /// Returns a primitive `n`-th root of unity (`n` must be a power of two `<= 2^32`).
     pub fn root_of_unity(n: usize) -> Option<Self> {
-        if !n.is_power_of_two() || n == 0 {
+        let n_u64 = u64::try_from(n).ok()?;
+        if !n.is_power_of_two() || n == 0 || n_u64 > (1u64 << 32) {
             return None;
         }
-        let exp = (GOLDILOCKS_PRIME - 1) / (n as u64);
+        let exp = (GOLDILOCKS_PRIME - 1) / n_u64;
         Some(Self(GOLDILOCKS_GENERATOR).pow(exp))
     }
 
@@ -571,21 +572,26 @@ impl StarkProof {
             }
             q_buf.extend_from_slice(&q.quotient_pos.to_le_bytes());
             q_buf.extend_from_slice(&q.quotient_neg.to_le_bytes());
-            for d in q
-                .trace_path_pos
-                .iter()
-                .chain(&q.trace_path_neg)
-                .chain(&q.quotient_path_pos)
-                .chain(&q.quotient_path_neg)
-            {
-                q_buf.extend_from_slice(d.as_bytes());
+            for path in [
+                &q.trace_path_pos,
+                &q.trace_path_neg,
+                &q.quotient_path_pos,
+                &q.quotient_path_neg,
+            ] {
+                q_buf.extend_from_slice(&(path.len() as u64).to_le_bytes());
+                for d in path {
+                    q_buf.extend_from_slice(d.as_bytes());
+                }
             }
             q_buf.extend_from_slice(&(q.fri_layers.len() as u64).to_le_bytes());
             for fl in &q.fri_layers {
                 q_buf.extend_from_slice(&fl.value.to_le_bytes());
                 q_buf.extend_from_slice(&fl.twin_value.to_le_bytes());
-                for d in fl.path.iter().chain(&fl.twin_path) {
-                    q_buf.extend_from_slice(d.as_bytes());
+                for path in [&fl.path, &fl.twin_path] {
+                    q_buf.extend_from_slice(&(path.len() as u64).to_le_bytes());
+                    for d in path {
+                        q_buf.extend_from_slice(d.as_bytes());
+                    }
                 }
             }
         }
@@ -1413,6 +1419,7 @@ pub fn verify_block_proof<B: ProofBackend>(
         || pi.pub_col7[1] != Fp(block.height)
         || pi.pub_col7[2] != Fp(block.total_txs)
         || pi.pub_col7[3] != Fp(block.block_txs)
+        || pi.pub_col7[4..8] != [Fp::ZERO; 4]
     {
         return Err(VerifierError::PublicInputMismatch(
             "folding STARK metadata does not match block height/tx count",

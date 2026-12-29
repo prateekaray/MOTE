@@ -50,7 +50,6 @@ export class MoteMesh {
     this.peers = new Map();
     this.lastSyncSent = new Map(); // peerId -> ms timestamp
     this.pendingSyncPeers = new Map(); // peerId -> request ms timestamp
-    this.lastGlobalSyncRespAt = 0;
     this.lastSyncReqSentAt = 0;
     this.room = null;
     this.sendIntentFn = null;
@@ -174,7 +173,6 @@ export class MoteMesh {
 
   #respondSync(peerId, sendFn) {
     const now = Date.now();
-    if (now - this.lastGlobalSyncRespAt < 250) return;
     const prev = this.lastSyncSent.get(peerId) || 0;
     if (now - prev < SYNC_COOLDOWN_MS) return;
     const snap = this.getLocalSyncSnapshot ? this.getLocalSyncSnapshot() : null;
@@ -185,7 +183,6 @@ export class MoteMesh {
     }
     this.lastSyncSent.delete(peerId);
     this.lastSyncSent.set(peerId, now);
-    this.lastGlobalSyncRespAt = now;
     try {
       sendFn(snap);
     } catch {
@@ -266,6 +263,8 @@ export class MoteMesh {
       stateRoot: null,
     });
     this.status = "mesh";
+    this.relayInfo = `Mesh active (${this.peers.size} peer${this.peers.size === 1 ? "" : "s"})`;
+    this.#emitStatus();
     this.#emitPeers();
   }
 

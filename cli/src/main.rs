@@ -115,6 +115,7 @@ fn print_node_help() {
 }
 
 fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
+    let prefix = format!("{flag}=");
     let mut i = 0;
     while i < args.len() {
         if args[i] == flag {
@@ -123,6 +124,9 @@ fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
                 return None;
             }
             return Some(val);
+        }
+        if let Some(val) = args[i].strip_prefix(&prefix) {
+            return if val.is_empty() { None } else { Some(val) };
         }
         i += 1;
     }
@@ -156,18 +160,19 @@ fn has_flag(args: &[String], flag: &str) -> bool {
             return true;
         }
         if value_flags.contains(&args[i].as_str()) {
-            i += 2;
-        } else {
-            i += 1;
+            if let Some(next) = args.get(i + 1) {
+                if !next.starts_with("--") {
+                    i += 2;
+                    continue;
+                }
+            }
         }
+        i += 1;
     }
     false
 }
 
 fn http_post_json(rpc_url: &str, path: &str, body: &str) -> Result<(u16, String), String> {
-    if rpc_url.starts_with("https://") {
-        return Err("https:// RPC endpoints are not supported by the pure-Rust CLI client (refusing plaintext downgrade)".to_string());
-    }
     if rpc_url.contains('\r')
         || rpc_url.contains('\n')
         || path.contains('\r')
@@ -175,19 +180,53 @@ fn http_post_json(rpc_url: &str, path: &str, body: &str) -> Result<(u16, String)
     {
         return Err("CRLF characters are forbidden in RPC URL or path".to_string());
     }
-    let stripped = rpc_url.strip_prefix("http://").unwrap_or(rpc_url);
-    let host_port = stripped.split('/').next().unwrap_or(stripped);
-    let addr = if host_port.contains(':') {
-        host_port.to_string()
+    let trimmed = rpc_url.trim();
+    let (scheme_ok, stripped) = if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://")
+    {
+        (true, &trimmed[7..])
+    } else if trimmed.contains("://") {
+        (false, "")
     } else {
-        format!("{host_port}:80")
+        (true, trimmed)
+    };
+    if !scheme_ok {
+        return Err("only http:// RPC endpoints are supported by the pure-Rust CLI client (refusing non-http scheme or plaintext downgrade)".to_string());
+    }
+    let (authority, base_path) = match stripped.split_once('/') {
+        Some((a, p)) => (a, format!("/{}", p.trim_end_matches('/'))),
+        None => (stripped, String::new()),
+    };
+    let full_path = if base_path.is_empty() || base_path == "/" {
+        path.to_string()
+    } else if path.starts_with('/') {
+        format!("{base_path}{path}")
+    } else {
+        format!("{base_path}/{path}")
+    };
+    let addr = if authority.starts_with('[') {
+        if let Some(close) = authority.find(']') {
+            let rest = &authority[close + 1..];
+            if rest.starts_with(':') {
+                authority.to_string()
+            } else if rest.is_empty() {
+                format!("{authority}:80")
+            } else {
+                return Err(format!("invalid IPv6 RPC authority: {authority}"));
+            }
+        } else {
+            return Err(format!("unclosed IPv6 bracket in RPC URL: {authority}"));
+        }
+    } else if authority.contains(':') {
+        authority.to_string()
+    } else {
+        format!("{authority}:80")
     };
     let mut stream = TcpStream::connect(&addr)
         .map_err(|e| format!("failed connecting to RPC {addr}: {e}"))?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
     let req = format!(
-        "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "POST {full_path} HTTP/1.1\r\nHost: {authority}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     stream
@@ -199,17 +238,23 @@ fn http_post_json(rpc_url: &str, path: &str, body: &str) -> Result<(u16, String)
         .take(1024 * 1024)
         .read_to_string(&mut raw)
         .map_err(|e| format!("failed reading RPC response: {e}"))?;
-    let status = raw
+    let (head, resp_body) = raw.split_once("\r\n\r\n").unwrap_or((&raw, ""));
+    let status = head
         .lines()
         .next()
         .and_then(|l| l.split_whitespace().nth(1))
         .and_then(|c| c.parse::<u16>().ok())
         .unwrap_or(500);
-    let resp_body = raw
-        .split_once("\r\n\r\n")
-        .map(|(_, b)| b.to_string())
-        .unwrap_or_default();
-    Ok((status, resp_body))
+    let is_chunked = head.lines().skip(1).any(|line| {
+        line.split_once(':').is_some_and(|(k, v)| {
+            k.trim().eq_ignore_ascii_case("transfer-encoding")
+                && v.to_ascii_lowercase().contains("chunked")
+        })
+    });
+    if is_chunked {
+        return Err("chunked HTTP RPC responses are not supported by the CLI client".to_string());
+    }
+    Ok((status, resp_body.to_string()))
 }
 
 fn cmd_genesis_export(args: &[String]) -> Result<(), String> {
@@ -483,6 +528,105 @@ fn strip_lean_comments(source: &str) -> Vec<(usize, String)> {
     out
 }
 
+fn has_special_lean_string(source: &str) -> Option<usize> {
+    let bytes = source.as_bytes();
+    let mut i = 0;
+    let mut line_no = 1usize;
+    let mut in_line_comment = false;
+    let mut block_depth = 0usize;
+    let mut in_string = false;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        let next = bytes.get(i + 1).copied();
+
+        if in_line_comment {
+            if b == b'\n' {
+                in_line_comment = false;
+                line_no += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if block_depth > 0 {
+            if b == b'/' && next == Some(b'-') {
+                block_depth += 1;
+                i += 2;
+                continue;
+            }
+            if b == b'-' && next == Some(b'/') {
+                block_depth -= 1;
+                i += 2;
+                continue;
+            }
+            if b == b'\n' {
+                line_no += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if in_string {
+            if b == b'\\' && i + 1 < bytes.len() {
+                if bytes[i + 1] == b'\n' {
+                    line_no += 1;
+                }
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_string = false;
+            } else if b == b'\n' {
+                line_no += 1;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'-' && next == Some(b'-') {
+            in_line_comment = true;
+            i += 2;
+            continue;
+        }
+        if b == b'/' && next == Some(b'-') {
+            block_depth = 1;
+            i += 2;
+            continue;
+        }
+        if b == b'\'' {
+            if i + 2 < bytes.len() && bytes[i + 1] == b'\\' && bytes.get(i + 3) == Some(&b'\'') {
+                i += 4;
+                continue;
+            }
+            if i + 2 < bytes.len() && bytes[i + 2] == b'\'' {
+                i += 3;
+                continue;
+            }
+        }
+        let is_boundary = i == 0
+            || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_');
+        if is_boundary {
+            if b == b's' && next == Some(b'!') && bytes.get(i + 2) == Some(&b'"') {
+                return Some(line_no);
+            }
+            if b == b'r' {
+                let mut j = i + 1;
+                while bytes.get(j) == Some(&b'#') {
+                    j += 1;
+                }
+                if bytes.get(j) == Some(&b'"') {
+                    return Some(line_no);
+                }
+            }
+        }
+        if b == b'"' {
+            in_string = true;
+        } else if b == b'\n' {
+            line_no += 1;
+        }
+        i += 1;
+    }
+    None
+}
+
 fn audit_lean_source(source: &str) -> (Vec<String>, Vec<String>) {
     let forbidden = [
         "sorryAx",
@@ -504,10 +648,39 @@ fn audit_lean_source(source: &str) -> (Vec<String>, Vec<String>) {
     ];
     let mut violations = Vec::new();
     let mut theorems = Vec::new();
+    let mut ns_stack: Vec<String> = Vec::new();
 
     for (line_no, code) in strip_lean_comments(source) {
+        let trimmed = code.trim_start();
+        if let Some(ns_rest) = trimmed.strip_prefix("namespace ") {
+            let ns_name: String = ns_rest
+                .trim_start()
+                .chars()
+                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
+                .collect();
+            if !ns_name.is_empty() {
+                ns_stack.push(ns_name);
+            }
+        } else if let Some(end_rest) = trimmed.strip_prefix("end") {
+            if end_rest.is_empty() || end_rest.starts_with(char::is_whitespace) {
+                let end_name: String = end_rest
+                    .trim_start()
+                    .chars()
+                    .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
+                    .collect();
+                if end_name.is_empty() {
+                    let _ = ns_stack.pop();
+                } else if let Some(pos) = ns_stack.iter().rposition(|n| n == &end_name) {
+                    ns_stack.truncate(pos);
+                }
+            }
+        }
         if let Some(t) = extract_theorem_name(&code) {
-            theorems.push(t);
+            if ns_stack.is_empty() || t.contains('.') {
+                theorems.push(t);
+            } else {
+                theorems.push(format!("{}.{t}", ns_stack.join(".")));
+            }
         }
         for tok in &forbidden {
             if contains_word(&code, tok) {
@@ -515,10 +688,52 @@ fn audit_lean_source(source: &str) -> (Vec<String>, Vec<String>) {
             }
         }
     }
-    if source.contains("s!\"") || source.contains("r#\"") || source.contains("r\"") {
-        violations.push("interpolated or raw string literals require manual Lean kernel review".to_string());
+    if let Some(line_no) = has_special_lean_string(source) {
+        violations.push(format!(
+            "line {line_no}: interpolated or raw string literals require manual Lean kernel review"
+        ));
     }
     (theorems, violations)
+}
+
+fn check_print_axioms_output(text: &str) -> Result<(), String> {
+    let mut in_list = false;
+    let mut accum = String::new();
+    for line in text.lines() {
+        let mut cursor = line;
+        loop {
+            if !in_list {
+                if let Some((_, rest)) = cursor.split_once("depends on axioms: [") {
+                    in_list = true;
+                    accum.clear();
+                    cursor = rest;
+                } else {
+                    break;
+                }
+            }
+            if let Some((part, after)) = cursor.split_once(']') {
+                accum.push_str(part);
+                for ax in accum.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                    if !matches!(ax, "propext" | "Classical.choice" | "Quot.sound") {
+                        return Err(format!(
+                            "Lean 4 `#print axioms` reported non-standard axiom: {ax}"
+                        ));
+                    }
+                }
+                in_list = false;
+                accum.clear();
+                cursor = after;
+            } else {
+                accum.push_str(cursor);
+                accum.push(' ');
+                break;
+            }
+        }
+    }
+    if text.contains("sorryAx") {
+        return Err("Lean 4 `#print axioms` reported sorryAx!".to_string());
+    }
+    Ok(())
 }
 
 fn cmd_check(args: &[String]) -> Result<(), String> {
@@ -561,7 +776,7 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
         let mut temp_src = source.clone();
         temp_src.push('\n');
         for thm in &theorems {
-            temp_src.push_str(&format!("#print axioms Mote.{thm}\n"));
+            temp_src.push_str(&format!("#print axioms {thm}\n"));
         }
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -590,20 +805,8 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
         if !output.status.success() {
             return Err(format!("Lean 4 verification failed:\n{stdout}\n{stderr}"));
         }
-        for line in stdout.lines().chain(stderr.lines()) {
-            if let Some((_, rest)) = line.split_once("depends on axioms: [") {
-                if let Some((list_str, _)) = rest.split_once(']') {
-                    for ax in list_str.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                        if !matches!(ax, "propext" | "Classical.choice" | "Quot.sound") {
-                            return Err(format!("Lean 4 `#print axioms` reported non-standard axiom: {ax}"));
-                        }
-                    }
-                }
-            }
-        }
-        if stdout.contains("sorryAx") || stderr.contains("sorryAx") {
-            return Err("Lean 4 `#print axioms` reported sorryAx!".to_string());
-        }
+        check_print_axioms_output(&stdout)?;
+        check_print_axioms_output(&stderr)?;
         println!("  Lean 4 kernel check : PASSED (only standard axioms in #print axioms)");
     } else {
         println!("  Lean 4 kernel check : SKIPPED (`lean` binary not installed in this environment)");
@@ -635,9 +838,19 @@ fn contains_word(haystack: &str, needle: &str) -> bool {
 }
 
 fn extract_theorem_name(line: &str) -> Option<String> {
-    let trimmed = line.trim_start();
-    let rest = trimmed.strip_prefix("theorem ")?;
+    let mut rest = line.trim_start();
+    while let Some(next) = rest
+        .strip_prefix("private ")
+        .or_else(|| rest.strip_prefix("protected "))
+        .or_else(|| rest.strip_prefix("noncomputable "))
+    {
+        rest = next.trim_start();
+    }
+    let rest = rest
+        .strip_prefix("theorem ")
+        .or_else(|| rest.strip_prefix("lemma "))?;
     let name: String = rest
+        .trim_start()
         .chars()
         .take_while(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '.')
         .collect();
@@ -1375,5 +1588,52 @@ mod tests {
 
         // CLI RPC client must refuse silently downgrading https:// to plaintext HTTP.
         assert!(http_post_json("https://example.com", "/faucet", "{}").is_err());
+    }
+
+    #[test]
+    fn cli_audit_and_flag_parser_regressions() {
+        // Normal string literals ending in `r` must not trigger raw-string false positives.
+        let normal = "namespace Mote.Sub\ndef msg : String := \"error folder transfer user\"\nprivate lemma ok_lem : True := trivial\nend Mote.Sub\n";
+        let (thms, viols) = audit_lean_source(normal);
+        assert!(viols.is_empty(), "unexpected violations: {viols:?}");
+        assert_eq!(thms, vec!["Mote.Sub.ok_lem".to_string()]);
+
+        // Real raw/interpolated string literals must still be flagged.
+        let raw_lit = "def x : String := r#\"hello\"#\n";
+        let (_, raw_viols) = audit_lean_source(raw_lit);
+        assert_eq!(raw_viols.len(), 1);
+
+        let interp_lit = "def y : String := s!\"hi {x}\"\n";
+        let (_, interp_viols) = audit_lean_source(interp_lit);
+        assert_eq!(interp_viols.len(), 1);
+
+        // Multi-line `#print axioms` output must reject non-standard axioms.
+        assert!(check_print_axioms_output(
+            "'T' depends on axioms: [propext,\n  Quot.sound]"
+        )
+        .is_ok());
+        assert!(check_print_axioms_output(
+            "'T' depends on axioms: [propext,\n  Lean.ofReduceBool]"
+        )
+        .is_err());
+
+        // Flag parsing supports `--flag=value` and never swallows following boolean flags.
+        let args: Vec<String> = [
+            "--rpc-port",
+            "--no-produce",
+            "--slots=5",
+            "--data-dir=/tmp/mote",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(flag_value(&args, "--rpc-port"), None);
+        assert!(has_flag(&args, "--no-produce"));
+        assert_eq!(flag_value(&args, "--slots"), Some("5"));
+        assert_eq!(flag_value(&args, "--data-dir"), Some("/tmp/mote"));
+
+        // Case-insensitive scheme rejection in HTTP client.
+        assert!(http_post_json("HTTPS://example.com", "/faucet", "{}").is_err());
+        assert!(http_post_json("ftp://example.com", "/faucet", "{}").is_err());
     }
 }

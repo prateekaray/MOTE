@@ -574,9 +574,11 @@ impl RpcHandler for RuntimeShared {
             .lp_bond_balance
             .saturating_add(self.genesis.faucet_lp_amount);
         rec.last_claim_unix = now;
+        let _ = store.prune_expired_faucet(now, self.genesis.faucet_cooldown_secs);
         if let Err(e) = store.put_faucet_record(&canonical, rec) {
             return (500, format!("{{\"error\":\"{}\"}}", escape_json(&e.to_string())));
         }
+        drop(store);
         let next_allowed = now.saturating_add(self.genesis.faucet_cooldown_secs);
         let resp = format!(
             "{{\"status\":\"ok\",\"recipient\":\"{}\",\"tmote_granted\":{},\"lp_bond_granted\":{},\"tmote_balance\":{},\"lp_bond_balance\":{},\"next_allowed_at_unix\":{}}}",
@@ -623,18 +625,20 @@ impl RpcHandler for RuntimeShared {
                 Ok(g) => g,
                 Err(_) => return (500, "{\"error\":\"folder lock failed\"}".to_string()),
             };
-            let entry = map
-                .entry(fid)
-                .or_insert_with(|| FolderState::new(fid, 0, 50_000));
-            if entry.slashed {
+            let current = map
+                .get(&fid)
+                .copied()
+                .unwrap_or_else(|| FolderState::new(fid, 0, 50_000));
+            if current.slashed {
                 return (
                     409,
                     "{\"error\":\"cannot bond into a slashed validator seat\"}".to_string(),
                 );
             }
-            entry.lp_bond_b = entry.lp_bond_b.saturating_add(amount);
-            let ub = entry.lp_bond_b;
-            let uw = entry.weight(self.genesis.kappa);
+            let mut next_state = current;
+            next_state.lp_bond_b = next_state.lp_bond_b.saturating_add(amount);
+            let ub = next_state.lp_bond_b;
+            let uw = next_state.weight(self.genesis.kappa);
             let mut s = match self.store.lock() {
                 Ok(g) => g,
                 Err(_) => return (500, "{\"error\":\"storage lock failed\"}".to_string()),
@@ -644,12 +648,13 @@ impl RpcHandler for RuntimeShared {
                 .map(|r| (r.unbonding_amount, r.unlock_epoch))
                 .unwrap_or((0, s.meta().epoch.saturating_add(self.genesis.lp_cooldown_epochs)));
             if let Err(e) = s.put_folder(PersistedFolderRecord {
-                state: *entry,
+                state: next_state,
                 unbonding_amount: prev_unbonding,
                 unlock_epoch: prev_unlock,
             }) {
                 return (500, format!("{{\"error\":\"{}\"}}", escape_json(&e.to_string())));
             }
+            map.insert(fid, next_state);
             (ub, uw)
         };
 
@@ -717,6 +722,9 @@ impl RunningNode {
 impl Drop for RunningNode {
     fn drop(&mut self) {
         self.shutdown();
+        if let Some(h) = self.loop_handle.take() {
+            let _ = h.join();
+        }
     }
 }
 
@@ -874,6 +882,8 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
             std::collections::BTreeSet::new();
         let mut seen_omissions: std::collections::BTreeSet<Digest> =
             std::collections::BTreeSet::new();
+        let mut seen_omissions_order: std::collections::VecDeque<Digest> =
+            std::collections::VecDeque::new();
 
         while !loop_stop.load(Ordering::Relaxed) {
             // 1. Drain live P2P gossip events.
@@ -941,6 +951,7 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
                                 let min_height =
                                     current_height.saturating_sub(SEEN_VOTE_RETENTION_HEIGHTS);
                                 seen_votes.retain(|(h, _), _| *h >= min_height);
+                                seen_equivocations.retain(|(h, _)| *h >= min_height);
                                 match vm {
                                     VoteMessage::Vote(v) => {
                                         let v = *v;
@@ -951,8 +962,9 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
                                         }
                                         let key = (v.block_height, v.folder_id);
                                         if let Some(prev_v) = seen_votes.get(&key) {
-                                            if prev_v.block_hash != v.block_hash
-                                                || prev_v.state_root != v.state_root
+                                            if !seen_equivocations.contains(&key)
+                                                && (prev_v.block_hash != v.block_hash
+                                                    || prev_v.state_root != v.state_root)
                                             {
                                                 let ev = EquivocationEvidence {
                                                     folder_id: v.folder_id,
@@ -981,6 +993,14 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
                                                             continue;
                                                         }
                                                     };
+                                                    if seen_equivocations.len() >= MAX_SEEN_VOTES {
+                                                        if let Some(oldest) =
+                                                            seen_equivocations.iter().next().copied()
+                                                        {
+                                                            seen_equivocations.remove(&oldest);
+                                                        }
+                                                    }
+                                                    seen_equivocations.insert(key);
                                                     loop_shared.record_slash_event("equivocation", ev.folder_id, slashed_b, burned_f, rem_b, rem_f);
                                                     let _ = loop_p2p.publish(
                                                         GossipTopic::Votes,
@@ -1058,13 +1078,12 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
                                         });
                                         if let Some(rep) = maybe_rep {
                                             if seen_omissions.len() >= MAX_SEEN_VOTES {
-                                                if let Some(oldest) =
-                                                    seen_omissions.iter().next().copied()
-                                                {
+                                                if let Some(oldest) = seen_omissions_order.pop_front() {
                                                     seen_omissions.remove(&oldest);
                                                 }
                                             }
                                             seen_omissions.insert(op.intent_id);
+                                            seen_omissions_order.push_back(op.intent_id);
                                             loop_shared.record_slash_event(
                                                 "omission_censorship",
                                                 cid,
@@ -1265,6 +1284,11 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
                     }
                 }
 
+                if val_entries.is_empty() {
+                    eprintln!("[mote] skipping slot production: no active validators with non-zero weight");
+                    continue;
+                }
+
                 if let Ok(block) = fold_block(
                     genesis_root,
                     prev_block.as_ref(),
@@ -1298,12 +1322,13 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
                     let epoch = slot / loop_shared.genesis.epoch_length_slots.max(1);
                     let fee_burned = compute_fee_split(u128::from(block.block_txs) * 100).burned;
 
-                    // Credit fee burn F_i to non-slashed producer and persist.
+                    // Credit fee burn F_i to non-slashed producer, persisting before mutating memory.
                     let my_id = folder_id_for_name(&loop_opts.folder_name);
                     if let Ok(mut fmap) = loop_shared.folders.lock() {
-                        if let Some(me) = fmap.get_mut(&my_id) {
+                        if let Some(me) = fmap.get(&my_id).copied() {
                             if !me.slashed {
-                                me.burned_fee_f = me.burned_fee_f.saturating_add(fee_burned);
+                                let mut next_me = me;
+                                next_me.burned_fee_f = next_me.burned_fee_f.saturating_add(fee_burned);
                                 if let Ok(mut s) = loop_shared.store.lock() {
                                     let (unb, unl) = s
                                         .get_folder(&my_id)
@@ -1314,11 +1339,15 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
                                                 loop_shared.genesis.lp_cooldown_epochs,
                                             ),
                                         ));
-                                    let _ = s.put_folder(PersistedFolderRecord {
-                                        state: *me,
+                                    if s.put_folder(PersistedFolderRecord {
+                                        state: next_me,
                                         unbonding_amount: unb,
                                         unlock_epoch: unl,
-                                    });
+                                    })
+                                    .is_ok()
+                                    {
+                                        fmap.insert(my_id, next_me);
+                                    }
                                 }
                             }
                         }
@@ -1337,30 +1366,37 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
                         tip_proof_bytes: block.tip_size_bytes() as u64,
                         finality_ms,
                     };
+                    let mut advanced = false;
                     if let Ok(mut s) = loop_shared.store.lock() {
-                        let mut m = s.meta().clone();
-                        m.slot = slot;
-                        m.epoch = epoch;
-                        m.state_root = block.state_root;
-                        m.total_txs = block.total_txs;
-                        m.finality_ms = finality_ms;
-                        let _ = s.put_meta(m);
-                        let _ = s.put_slot_summary(summary);
-                        let _ = s.put_latest_block_proof(block.clone());
+                        if slot > s.meta().slot {
+                            let mut m = s.meta().clone();
+                            m.slot = slot;
+                            m.epoch = epoch;
+                            m.state_root = block.state_root;
+                            m.total_txs = block.total_txs;
+                            m.finality_ms = finality_ms;
+                            if s.put_meta(m).is_ok() {
+                                advanced = true;
+                                let _ = s.put_slot_summary(summary);
+                                let _ = s.put_latest_block_proof(block.clone());
+                            }
+                        }
                     }
 
-                    let bmsg = BlockMessage {
-                        slot,
-                        epoch,
-                        finality_ms,
-                        block_proof: block.clone(),
-                    };
-                    let _ = loop_p2p.publish(GossipTopic::Blocks, bmsg.encode());
-                    loop_shared.emit_ws(&format!(
-                        "{{\"event\":\"slot_finalized\",\"slot\":{slot},\"epoch\":{epoch},\"state_root\":\"{}\",\"finality_ms\":{finality_ms},\"tip_proof_kb\":{:.2}}}",
-                        block.state_root.short_hex(),
-                        block.tip_size_bytes() as f64 / 1024.0
-                    ));
+                    if advanced {
+                        let bmsg = BlockMessage {
+                            slot,
+                            epoch,
+                            finality_ms,
+                            block_proof: block.clone(),
+                        };
+                        let _ = loop_p2p.publish(GossipTopic::Blocks, bmsg.encode());
+                        loop_shared.emit_ws(&format!(
+                            "{{\"event\":\"slot_finalized\",\"slot\":{slot},\"epoch\":{epoch},\"state_root\":\"{}\",\"finality_ms\":{finality_ms},\"tip_proof_kb\":{:.2}}}",
+                            block.state_root.short_hex(),
+                            block.tip_size_bytes() as f64 / 1024.0
+                        ));
+                    }
 
                     prev_block = Some(block);
                     produced_slots += 1;

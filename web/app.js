@@ -594,6 +594,17 @@ function handleFoldBlock() {
 
 const seenRemoteProofs = new Set();
 const MAX_SEEN_REMOTE = 256;
+function normalizeJsonPayload(v) {
+  if (typeof v === "string") return v;
+  if (v && typeof v === "object" && !Array.isArray(v)) {
+    try {
+      return JSON.stringify(v);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
 function hashProofKey(prefix, s) {
   let h1 = 0x811c9dc5;
   let h2 = 0x01000193;
@@ -616,18 +627,20 @@ function rememberRemoteProof(prefix, s) {
 }
 
 function handleRemoteIntent(data, peerId, transport) {
-  if (!data || typeof data !== "object" || typeof data.transition_json !== "string") return;
+  if (!data || typeof data !== "object") return;
+  const rawTx = normalizeJsonPayload(data.transition_json);
+  if (!rawTx) return;
   if (typeof data.invariant !== "undefined" && !ALLOWED_INVARIANTS.has(data.invariant)) return;
-  if (!rememberRemoteProof("tx", data.transition_json)) {
-    return;
-  }
+  const key = hashProofKey("tx", rawTx);
+  if (seenRemoteProofs.has(key)) return;
   let verified;
   try {
-    verified = verify_transition(data.transition_json);
+    verified = verify_transition(rawTx);
   } catch {
     return;
   }
   if (!verified || verified.valid !== true) return;
+  rememberRemoteProof("tx", rawTx);
   pushLatency(verified.verify_ms);
   recordProof({
     kind: "PEER-TX",
@@ -653,18 +666,20 @@ function handleRemoteIntent(data, peerId, transport) {
 }
 
 function handleRemoteBlock(data, peerId, transport) {
-  if (!data || typeof data !== "object" || typeof data.block_proof_json !== "string") return;
-  if (!rememberRemoteProof("blk", data.block_proof_json)) {
-    return;
-  }
+  if (!data || typeof data !== "object") return;
+  const rawBlk = normalizeJsonPayload(data.block_proof_json);
+  if (!rawBlk) return;
+  const key = hashProofKey("blk", rawBlk);
+  if (seenRemoteProofs.has(key)) return;
   let verified;
   try {
-    verified = verify_genesis_to_tip(data.block_proof_json);
+    verified = verify_genesis_to_tip(rawBlk);
   } catch {
     return;
   }
   if (!verified || verified.valid !== true) return;
   if (!isSafeNonNegInt(verified.slot) || !isSafeHex64(verified.state_root)) return;
+  rememberRemoteProof("blk", rawBlk);
 
   if (mesh && typeof mesh.recordVerifiedPeerState === "function") {
     mesh.recordVerifiedPeerState(peerId, verified.slot, verified.state_root);

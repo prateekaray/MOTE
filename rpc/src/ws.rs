@@ -127,7 +127,7 @@ pub const MAX_WS_CLIENTS: usize = 256;
 /// Thread-safe WebSocket subscriber hub pushing real-time JSON events to connected clients.
 #[derive(Clone, Default)]
 pub struct WsHub {
-    clients: Arc<Mutex<Vec<TcpStream>>>,
+    state: Arc<Mutex<(Vec<TcpStream>, usize)>>,
     broadcast_lock: Arc<Mutex<()>>,
 }
 
@@ -138,22 +138,25 @@ impl WsHub {
     }
 
     /// Registers an upgraded WebSocket client socket with a short write timeout.
-    /// Returns `false` if [`MAX_WS_CLIENTS`] is reached.
+    /// Returns `false` if [`MAX_WS_CLIENTS`] (including in-flight broadcast clients) is reached.
     pub fn register(&self, stream: TcpStream) -> bool {
         let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(100)));
-        if let Ok(mut guard) = self.clients.lock() {
-            if guard.len() >= MAX_WS_CLIENTS {
+        if let Ok(mut guard) = self.state.lock() {
+            if guard.0.len().saturating_add(guard.1) >= MAX_WS_CLIENTS {
                 return false;
             }
-            guard.push(stream);
+            guard.0.push(stream);
             return true;
         }
         false
     }
 
-    /// Returns the number of active WebSocket clients.
+    /// Returns the number of active WebSocket clients (including in-flight broadcast clients).
     pub fn client_count(&self) -> usize {
-        self.clients.lock().map(|g| g.len()).unwrap_or(0)
+        self.state
+            .lock()
+            .map(|g| g.0.len().saturating_add(g.1))
+            .unwrap_or(0)
     }
 
     /// Broadcasts a JSON event string to all connected WebSocket clients without holding
@@ -163,17 +166,21 @@ impl WsHub {
             return;
         };
         let frame = encode_text_frame(json_event);
-        let mut snapshot = match self.clients.lock() {
-            Ok(mut guard) => std::mem::take(&mut *guard),
+        let mut snapshot = match self.state.lock() {
+            Ok(mut guard) => {
+                let s = std::mem::take(&mut guard.0);
+                guard.1 = s.len();
+                s
+            }
             Err(_) => return,
         };
         snapshot.retain_mut(|stream| stream.write_all(&frame).and_then(|()| stream.flush()).is_ok());
-        if let Ok(mut guard) = self.clients.lock() {
-            // Preserve all newly registered clients and re-append healthy surviving ones.
-            let mut merged = std::mem::take(&mut *guard);
+        if let Ok(mut guard) = self.state.lock() {
+            guard.1 = 0;
+            let mut merged = std::mem::take(&mut guard.0);
             let room = MAX_WS_CLIENTS.saturating_sub(merged.len());
             merged.extend(snapshot.into_iter().take(room));
-            *guard = merged;
+            guard.0 = merged;
         }
     }
 }
@@ -201,5 +208,42 @@ mod tests {
         assert_eq!(frame[1], 126);
         assert_eq!(u16::from_be_bytes([frame[2], frame[3]]), 200);
         assert_eq!(frame.len(), 4 + 200);
+    }
+
+    #[test]
+    fn hub_caps_clients_at_max_and_tracks_in_flight() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let hub = WsHub::new();
+        let mut peers = Vec::new();
+        for _ in 0..MAX_WS_CLIENTS {
+            let client = TcpStream::connect(addr).unwrap();
+            let (server, _) = listener.accept().unwrap();
+            peers.push(client);
+            assert!(hub.register(server));
+        }
+        assert_eq!(hub.client_count(), MAX_WS_CLIENTS);
+        let extra_client = TcpStream::connect(addr).unwrap();
+        let (extra_server, _) = listener.accept().unwrap();
+        peers.push(extra_client);
+        assert!(!hub.register(extra_server));
+
+        // Simulate in-flight broadcast state: client_count and register must still reflect total capacity.
+        {
+            let mut guard = hub.state.lock().unwrap();
+            let half = guard.0.split_off(MAX_WS_CLIENTS / 2);
+            guard.1 = half.len();
+            assert_eq!(guard.0.len() + guard.1, MAX_WS_CLIENTS);
+            drop(guard);
+            assert_eq!(hub.client_count(), MAX_WS_CLIENTS);
+            let extra2_client = TcpStream::connect(addr).unwrap();
+            let (extra2_server, _) = listener.accept().unwrap();
+            peers.push(extra2_client);
+            assert!(!hub.register(extra2_server));
+            let mut guard = hub.state.lock().unwrap();
+            guard.0.extend(half);
+            guard.1 = 0;
+        }
+        assert_eq!(hub.client_count(), MAX_WS_CLIENTS);
     }
 }

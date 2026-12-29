@@ -219,12 +219,19 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_hex4(&mut self) -> Result<u16, String> {
+        let end = self
+            .pos
+            .checked_add(4)
+            .ok_or_else(|| "truncated \\u escape".to_string())?;
         let slice = self
             .src
-            .get(self.pos..self.pos + 4)
+            .get(self.pos..end)
             .ok_or_else(|| "truncated \\u escape".to_string())?;
+        if !slice.iter().all(u8::is_ascii_hexdigit) {
+            return Err("invalid hex in \\u escape".to_string());
+        }
         let s = std::str::from_utf8(slice).map_err(|_| "invalid \\u escape".to_string())?;
-        self.pos += 4;
+        self.pos = end;
         u16::from_str_radix(s, 16).map_err(|_| "invalid hex in \\u escape".to_string())
     }
 
@@ -350,4 +357,16 @@ pub fn parse_json(input: &str) -> Result<JsonValue, String> {
         return Err(format!("trailing bytes at position {}", parser.pos));
     }
     Ok(val)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_signed_unicode_escape() {
+        assert!(parse_json("{\"a\":\"\\u+041\"}").is_err());
+        assert!(parse_json("{\"a\":\"\\uD83D\\u+E00\"}").is_err());
+        assert!(parse_json("{\"a\":\"\\u0041\"}").is_ok());
+    }
 }

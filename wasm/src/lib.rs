@@ -230,20 +230,30 @@ pub fn prove_and_submit_transition_impl(
     entropy: &[u8],
 ) -> Result<String, String> {
     let val = parse_json(payload_json).map_err(|e| format!("invalid payload JSON: {e}"))?;
-    let seed = if let Ok(hex) = val.get_str("seed_hex") {
-        let raw = from_hex(hex)?;
-        if raw.len() != 32 {
-            return Err("seed_hex must decode to 32 bytes".to_string());
+    let seed = match val.as_object()?.get("seed_hex") {
+        Some(JsonValue::Str(hex)) => {
+            let mut raw = from_hex(hex)?;
+            if raw.len() != 32 {
+                raw.fill(0);
+                return Err("seed_hex must decode to 32 bytes".to_string());
+            }
+            let mut s = [0u8; 32];
+            s.copy_from_slice(&raw);
+            raw.fill(0);
+            core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+            let _ = core::hint::black_box(raw.as_slice());
+            s
         }
-        let mut s = [0u8; 32];
-        s.copy_from_slice(&raw);
-        s
-    } else if entropy.len() == 32 {
-        let mut s = [0u8; 32];
-        s.copy_from_slice(entropy);
-        s
-    } else {
-        return Err("missing 32-byte CSPRNG entropy or seed_hex".to_string());
+        Some(JsonValue::Null) | None => {
+            if entropy.len() == 32 {
+                let mut s = [0u8; 32];
+                s.copy_from_slice(entropy);
+                s
+            } else {
+                return Err("missing 32-byte CSPRNG entropy or seed_hex".to_string());
+            }
+        }
+        Some(_) => return Err("field 'seed_hex' must be a hex string".to_string()),
     };
 
     let fee = val.get_u64_or("fee", 100)?;
@@ -674,12 +684,16 @@ pub fn verify_genesis_to_tip_impl(block_proof_json: &str) -> Result<String, Stri
         return Err("block_hex exceeds max allowed size".to_string());
     }
     let canonical_genesis = build_canonical_genesis()?.1;
-    if let Ok(g_hex) = val.get_str("genesis_root") {
-        let supplied =
-            Digest::from_hex(g_hex).map_err(|e| format!("invalid genesis_root: {e}"))?;
-        if supplied != canonical_genesis {
-            return Err("genesis_root does not match canonical mote-testnet-0 genesis".to_string());
+    match val.as_object()?.get("genesis_root") {
+        Some(JsonValue::Str(g_hex)) => {
+            let supplied =
+                Digest::from_hex(g_hex).map_err(|e| format!("invalid genesis_root: {e}"))?;
+            if supplied != canonical_genesis {
+                return Err("genesis_root does not match canonical mote-testnet-0 genesis".to_string());
+            }
         }
+        Some(JsonValue::Null) | None => {}
+        Some(_) => return Err("field 'genesis_root' must be a hex string".to_string()),
     }
     let raw = from_hex(blk_hex)?;
     let mut dec = Decoder::new(&raw);
@@ -775,12 +789,20 @@ mod wasm_abi {
         let Ok(len) = i32::try_from(json.len()) else {
             let fallback = "{\"__error\":\"result exceeds i32::MAX\"}".to_string();
             RESULT_BUF.with(|buf| {
-                *buf.borrow_mut() = fallback.into_bytes();
+                let mut guard = buf.borrow_mut();
+                guard.fill(0);
+                std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+                std::hint::black_box(&guard);
+                *guard = fallback.into_bytes();
             });
             return -1;
         };
         RESULT_BUF.with(|buf| {
-            *buf.borrow_mut() = json.into_bytes();
+            let mut guard = buf.borrow_mut();
+            guard.fill(0);
+            std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+            std::hint::black_box(&guard);
+            *guard = json.into_bytes();
         });
         len
     }

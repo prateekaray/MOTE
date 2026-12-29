@@ -201,7 +201,15 @@ fn read_exact_with_deadline(
     Ok(())
 }
 
+fn gossip_content_id(topic: GossipTopic, payload: &[u8]) -> Digest {
+    domain_hash(
+        b"MOTE:GOSSIP_DEDUP:V1",
+        &[topic.as_str().as_bytes(), payload],
+    )
+}
+
 fn read_raw_frame_capped(stream: &mut TcpStream, max_payload: usize) -> Result<(u8, Vec<u8>), NetworkError> {
+    let saved_timeout = stream.read_timeout().ok().flatten();
     let mut len_buf = [0u8; 4];
     let mut len_read = 0usize;
     while len_read < 4 {
@@ -233,7 +241,7 @@ fn read_raw_frame_capped(stream: &mut TcpStream, max_payload: usize) -> Result<(
         read_exact_with_deadline(stream, &mut chunk[..need], deadline)?;
         payload.extend_from_slice(&chunk[..need]);
     }
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let _ = stream.set_read_timeout(saved_timeout);
     Ok((ch_buf[0], payload))
 }
 
@@ -460,10 +468,7 @@ fn handle_connection(
                 }
                 if let Ok(frame) = verify_authed_gossip(&session_key, &wrapped) {
                     // Dedup on topic + payload content so rotating unauthenticated sender_id cannot bypass SeenCache.
-                    let content_id = domain_hash(
-                        b"MOTE:GOSSIP_DEDUP:V1",
-                        &[frame.topic.as_str().as_bytes(), &frame.payload],
-                    );
+                    let content_id = gossip_content_id(frame.topic, &frame.payload);
                     let is_new = shared
                         .seen
                         .lock()
@@ -706,11 +711,23 @@ impl P2pNode {
         };
         write_raw_frame(&mut stream, CH_SYNC_REQ, &req.encode())?;
 
-        // Read /mote/sync/v1 response.
-        let (resp_ch, resp_payload) = read_raw_frame(&mut stream)?;
-        if resp_ch != CH_SYNC_RESP {
+        // Read /mote/sync/v1 response (skipping any interleaved CH_GOSSIP broadcasts).
+        let sync_deadline = Instant::now() + Duration::from_secs(5);
+        let resp_payload = loop {
+            let now = Instant::now();
+            if now >= sync_deadline {
+                return Err(NetworkError::Timeout);
+            }
+            let _ = stream.set_read_timeout(Some(sync_deadline.duration_since(now)));
+            let (resp_ch, payload) = read_raw_frame(&mut stream)?;
+            if resp_ch == CH_SYNC_RESP {
+                break payload;
+            }
+            if resp_ch == CH_GOSSIP {
+                continue;
+            }
             return Err(NetworkError::InvalidFrame("expected CH_SYNC_RESP"));
-        }
+        };
         let resp = SyncResponse::decode(&resp_payload)?;
         if resp.chain_id != self.shared.chain_id {
             return Err(NetworkError::SyncVerificationFailed(
@@ -720,6 +737,11 @@ impl P2pNode {
         if resp.genesis_root != genesis_hash {
             return Err(NetworkError::SyncVerificationFailed(
                 "peer returned mismatched genesis_root".to_string(),
+            ));
+        }
+        if resp.epoch > resp.slot {
+            return Err(NetworkError::SyncVerificationFailed(
+                "peer returned epoch > slot".to_string(),
             ));
         }
 
@@ -771,8 +793,9 @@ impl TransportBackend for P2pNode {
 
     fn publish(&self, topic: GossipTopic, payload: Vec<u8>) -> Result<Digest, NetworkError> {
         let frame = GossipFrame::new(topic, self.shared.peer_id, payload);
+        let content_id = gossip_content_id(frame.topic, &frame.payload);
         if let Ok(mut seen) = self.shared.seen.lock() {
-            seen.insert(frame.msg_id);
+            seen.insert(content_id);
         }
         let encoded = frame.encode();
         broadcast_raw(&self.shared, &encoded, None);
@@ -1025,5 +1048,14 @@ mod tests {
 
         folder.shutdown();
         light.shutdown();
+    }
+
+    #[test]
+    fn gossip_content_id_is_deterministic_and_independent_of_msg_id() {
+        let a = gossip_content_id(GossipTopic::Blocks, b"payload-1");
+        let b = gossip_content_id(GossipTopic::Blocks, b"payload-1");
+        let c = gossip_content_id(GossipTopic::Votes, b"payload-1");
+        assert_eq!(a, b);
+        assert_ne!(a, c);
     }
 }

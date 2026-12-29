@@ -243,6 +243,9 @@ impl<'a> Parser<'a> {
                             .src
                             .get(self.pos..end)
                             .ok_or_else(|| "unterminated \\u escape".to_string())?;
+                        if !hex.iter().all(u8::is_ascii_hexdigit) {
+                            return Err("invalid \\u hex digits".to_string());
+                        }
                         let hex_str = std::str::from_utf8(hex)
                             .map_err(|_| "invalid \\u escape".to_string())?;
                         let code = u16::from_str_radix(hex_str, 16)
@@ -266,6 +269,9 @@ impl<'a> Parser<'a> {
                                 .src
                                 .get(self.pos..low_end)
                                 .ok_or_else(|| "unterminated low surrogate".to_string())?;
+                            if !low_hex.iter().all(u8::is_ascii_hexdigit) {
+                                return Err("invalid low surrogate hex".to_string());
+                            }
                             let low_str = std::str::from_utf8(low_hex)
                                 .map_err(|_| "invalid low surrogate".to_string())?;
                             let low = u16::from_str_radix(low_str, 16)
@@ -434,8 +440,10 @@ mod tests {
         assert_eq!(val.get_str("esc").unwrap(), "café");
         assert_eq!(val.get_str("pair").unwrap(), "😀");
 
-        // Duplicate object keys and raw control characters must be rejected.
+        // Duplicate object keys, raw control characters, and signed \u escapes must be rejected.
         assert!(parse_json("{\"a\":1,\"a\":2}").is_err());
         assert!(parse_json("{\"a\":\"bad\nline\"}").is_err());
+        assert!(parse_json("{\"a\":\"\\u+041\"}").is_err());
+        assert!(parse_json("{\"a\":\"\\uD83D\\u+E00\"}").is_err());
     }
 }

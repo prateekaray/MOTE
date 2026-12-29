@@ -460,15 +460,29 @@ pub fn prove_transition(
     signer_pk.verify(&sign_msg, signature)?;
     let sig_commitment = signature.commitment(&signer_pk.key_hash(), &sign_msg);
 
-    // 3. Enforce exact invariant predicate.
+    // 3. Enforce exact invariant predicate and verify prior payload matches witness object.
+    let prior_encoded = match &payload {
+        TransitionPayload::Token { prior, .. } => prior.encode(),
+        TransitionPayload::AmmSwap { prior, .. } => prior.encode(),
+        TransitionPayload::LpBond { prior, .. } => prior.encode(),
+    };
+    if witness.object.payload != prior_encoded {
+        return Err(ProverError::InvalidWitness);
+    }
     payload.check()?;
 
     // 4. Construct public columns and witness limb-subtraction trace.
     let (pub_col0, pub_col1, pub_col7) = expected_public_columns(&payload);
     let (larger, smaller) = match payload {
         TransitionPayload::Token { prior, next, .. } => {
-            let p_tot = prior.balance_a.saturating_add(prior.balance_b);
-            let n_tot = next.balance_a.saturating_add(next.balance_b);
+            let p_tot = prior
+                .balance_a
+                .checked_add(prior.balance_b)
+                .ok_or(ProverError::InvalidWitness)?;
+            let n_tot = next
+                .balance_a
+                .checked_add(next.balance_b)
+                .ok_or(ProverError::InvalidWitness)?;
             (U256 { lo: p_tot, hi: 0 }, U256 { lo: n_tot, hi: 0 })
         }
         TransitionPayload::AmmSwap { prior, next, .. } => (next.k(), prior.k()),
@@ -477,8 +491,8 @@ pub fn prove_transition(
             next,
             action,
         } => {
-            let p_tot = prior.active_bond.saturating_add(prior.unbonding_amount);
-            let n_tot = next.active_bond.saturating_add(next.unbonding_amount);
+            let p_tot = prior.total_slashable()?;
+            let n_tot = next.total_slashable()?;
             match action {
                 LpBondAction::Deposit(_) => (U256 { lo: n_tot, hi: 0 }, U256 { lo: p_tot, hi: 0 }),
                 LpBondAction::RequestUnbond(_)
