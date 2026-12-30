@@ -9,3 +9,7 @@ package «mote-invariants» where
 @[default_target]
 lean_lib Mote where
   roots := #[`Mote]
+
+@[default_target]
+lean_lib OutflowCircuitBreaker where
+  roots := #[`OutflowCircuitBreaker]

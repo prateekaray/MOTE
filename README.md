@@ -17,6 +17,14 @@ Mote is a post-quantum, stateless blockchain protocol that deletes the on-chain 
   - Shared objects are ordered by Folders weighted by `W_i = min(B_i, κ · F_i)` (`κ = 70`), with **0% dead capital** and **0% net inflation** (`70%` burned to `F_i`, `20%` LP security tip, `10%` Folder tip).
   - Automated slashing covers **equivocation** (`min(1, 3p) · B_i`, `F_i = 0`), **censorship omission fraud proofs** (`5% B_i`, `F_i / 2`), and **liveness faults** (`4x` `F_i` decay, `0.1% B_i`/epoch leak).
 
+## Kernel-Level Outflow Circuit Breaker ("Blast Door")
+
+[`invariants/OutflowCircuitBreaker.lean`](invariants/OutflowCircuitBreaker.lean) is a standalone pure Lean 4 invariant (`Mote.CircuitBreaker`) designed to cap atomic flash-loan drains without any on-chain VM bytecode or floating-point math:
+
+- **Epoch Blast Door (`OutflowCircuitBreaker`):** Enforces via integer cross-multiplication (`nextReserve * 10000 ≥ epochStartReserve * (10000 - maxDrainBps)`) that `maxDrainBps ≤ 10000`, `nextReserve > 0`, and net drain never exceeds the epoch cap (e.g., `500` bps = 5%).
+- **Exit Escrow Trigger (`RequiresExitEscrow`):** Flags single-slot withdrawals strictly exceeding a slot anomaly threshold (default `200` bps = 2% of `epochStartReserve`).
+- **Machine-Checked Proofs (zero `sorry`):** Proves `no_full_drain` (`nextReserve * 100 ≥ epochStartReserve * 95` at `maxDrainBps = 500`), `safe_inflow_always_allowed` (deposits never trip the breaker), and kernel-checked `decide` unit tests rejecting a 10% drain while passing a 3% swap.
+
 ## Live Browser Testnet (Testnet-0)
 
 Run Mote directly in any phone or desktop browser with **zero VPS and zero backend servers**:
@@ -114,6 +122,7 @@ mote/
 ├── scripts/
 │   └── join-testnet.sh         # 1-command external node onboarding script
 ├── invariants/                 # Pure Lean 4 core invariants & proofs (zero sorryAx)
+│   ├── OutflowCircuitBreaker.lean # Standalone Blast Door outflow circuit breaker & theorems
 │   └── Mote/                   # Basic, TokenConservation, AmmConstantProduct, LpCooldownBond
 ├── kernel/                     # Minimal PQ verifier kernel (BLAKE3, WOTS+/MSS, predicates, STARK/FRI verifier, codec)
 ├── prover/                     # Client-side witness store, Goldilocks STARK/FRI prover, batch folder
