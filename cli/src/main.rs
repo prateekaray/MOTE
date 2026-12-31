@@ -332,18 +332,8 @@ fn sign_transition_digest(
     nullifier: &Nullifier,
     fee: u64,
 ) -> Result<PqSignature, String> {
-    let msg = domain_hash(
-        b"MOTE:SIGN_TX:V1",
-        &[
-            &inv.as_u32().to_le_bytes(),
-            &[ownership.to_u8()],
-            obj_id.as_bytes(),
-            prior_comm.as_bytes(),
-            next_comm.as_bytes(),
-            nullifier.digest().as_bytes(),
-            &fee.to_le_bytes(),
-        ],
-    );
+    use mote_kernel::verifier::TransitionProof;
+    let msg = TransitionProof::sign_message(inv, ownership, obj_id, prior_comm, next_comm, nullifier, fee);
     kp.sign(&msg).map_err(|e| e.to_string())
 }
 
@@ -984,7 +974,7 @@ fn cmd_prove(args: &[String]) -> Result<(), String> {
     let mut store = LocalStateStore::new_default().map_err(|e| e.to_string())?;
     let state_root = store.put_object(0, prior_obj.clone()).map_err(|e| e.to_string())?;
     let witness = store.build_witness(0).map_err(|e| e.to_string())?;
-    let nullifier = Nullifier::derive(&pk.key_hash(), &obj_id, 0);
+    let nullifier = Nullifier::derive_for_object(&prior_obj);
     let sig = sign_transition_digest(
         &mut kp,
         inv_id,
@@ -999,7 +989,7 @@ fn cmd_prove(args: &[String]) -> Result<(), String> {
     let prove_start = Instant::now();
     let tx = prove_transition(
         &witness,
-        next_obj.commitment(),
+        next_obj.clone(),
         payload,
         ownership,
         fee,
@@ -1102,7 +1092,7 @@ fn run_devnet_folding(blocks: usize, txs_per_block: usize) -> Result<(BlockProof
                 ..obj.clone()
             };
             let witness = client_store.build_witness(*leaf_idx).map_err(|e| e.to_string())?;
-            let nullifier = Nullifier::derive(&kp.key_hash(), &obj.id, obj.version);
+            let nullifier = Nullifier::derive_for_object(obj);
             let sig = sign_transition_digest(
                 kp,
                 InvariantId::AmmConstantProduct,
@@ -1115,7 +1105,7 @@ fn run_devnet_folding(blocks: usize, txs_per_block: usize) -> Result<(BlockProof
             )?;
             let tx = prove_transition(
                 &witness,
-                next_obj.commitment(),
+                next_obj.clone(),
                 TransitionPayload::AmmSwap {
                     prior: *cur_state,
                     next: next_state,
@@ -1170,7 +1160,8 @@ fn run_devnet_folding(blocks: usize, txs_per_block: usize) -> Result<(BlockProof
     let mut prev_link: Option<(u64, Digest, Digest)> = None;
     for blk in &chain {
         let p_ref = prev_link.as_ref().map(|(h, r, ph)| (*h, r, ph));
-        verify_block_proof(blk, &genesis_root, p_ref, &backend).map_err(|e| e.to_string())?;
+        verify_block_proof(blk, &genesis_root, p_ref, &validators, &backend)
+            .map_err(|e| e.to_string())?;
         prev_link = Some((blk.height, blk.state_root, blk.proof_hash()));
     }
     let sync_ms = verify_start.elapsed().as_secs_f64() * 1000.0;
@@ -1339,7 +1330,7 @@ fn run_verify_from_genesis(slots: usize) -> Result<(), String> {
             payload: next_state.encode(),
             ..tok_obj.clone()
         };
-        let nullifier = Nullifier::derive(&user_pk.key_hash(), &tok_obj.id, tok_obj.version);
+        let nullifier = Nullifier::derive_for_object(&tok_obj);
         let sig = user_kp
             .sign(&CausalTransfer::sign_message(&tok_obj, &next_obj, &nullifier))
             .map_err(|e| e.to_string())?;
@@ -1510,7 +1501,7 @@ fn simulate_censorship() -> Result<(), String> {
             payload: next_state.encode(),
             ..obj.clone()
         };
-        let nullifier = Nullifier::derive(&user_pk.key_hash(), &obj.id, obj.version);
+        let nullifier = Nullifier::derive_for_object(&obj);
         let sig = user_kp
             .sign(&CausalTransfer::sign_message(&obj, &next_obj, &nullifier))
             .map_err(|e| e.to_string())?;

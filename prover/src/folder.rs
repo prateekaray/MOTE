@@ -7,40 +7,19 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use mote_kernel::hash::{domain_hash, merkle_root_of_digests, Digest};
-use mote_kernel::pq_sig::{PqError, PqPublicKey, PqSignature};
+use mote_kernel::hash::{domain_hash, merkle_root_of_digests, Digest, Nullifier};
+use mote_kernel::pq_sig::{PqError, PqSignature};
 use mote_kernel::verifier::{
-    verify_block_proof, verify_transition, BlockProof, FoldedQuorumCert, ProofBackend,
-    TransitionProof, VerifierError,
+    committee_root, verify_block_proof, verify_quorum_cert, verify_transition_with_context,
+    vote_sign_message, BlockProof, CommitteeMember, FoldedQuorumCert, ProofBackend,
+    TransitionProof, VerifierError, VerifyContext,
 };
 
 use crate::stark::{prove_folding_step, ProverError};
 use crate::witness::LocalStateStore;
 
 /// Active validator metadata used during post-quantum quorum aggregation.
-#[derive(Clone, Debug)]
-pub struct ValidatorEntry {
-    /// Stable Folder identifier.
-    pub id: Digest,
-    /// Post-quantum Merkle Signature Scheme public key.
-    pub public_key: PqPublicKey,
-    /// Sybil-neutral consensus weight `W_i = min(B_i, kappa * F_i)`.
-    pub weight: u128,
-}
-
-impl ValidatorEntry {
-    /// Canonical digest commitment for the validator set Merkle tree.
-    pub fn commitment(&self) -> Digest {
-        domain_hash(
-            b"MOTE:VAL:V1",
-            &[
-                self.id.as_bytes(),
-                self.public_key.key_hash().as_bytes(),
-                &self.weight.to_le_bytes(),
-            ],
-        )
-    }
-}
+pub use mote_kernel::verifier::CommitteeMember as ValidatorEntry;
 
 /// A single Folder's post-quantum vote over a proposed block header.
 #[derive(Clone, Debug)]
@@ -60,14 +39,7 @@ pub struct FolderVote {
 impl FolderVote {
     /// Canonical message signed by the Folder.
     pub fn sign_message(block_height: u64, block_hash: &Digest, state_root: &Digest) -> Digest {
-        domain_hash(
-            b"MOTE:VOTE:V1",
-            &[
-                &block_height.to_le_bytes(),
-                block_hash.as_bytes(),
-                state_root.as_bytes(),
-            ],
-        )
+        vote_sign_message(block_height, block_hash, state_root)
     }
 
     /// Returns the vote's canonical message digest.
@@ -135,12 +107,11 @@ impl From<ProverError> for FolderError {
 
 /// Computes the Merkle root over the active validator set.
 pub fn validator_set_root(validators: &[ValidatorEntry]) -> Digest {
-    let leaves: Vec<Digest> = validators.iter().map(ValidatorEntry::commitment).collect();
-    merkle_root_of_digests(&leaves)
+    committee_root(validators)
 }
 
-/// Verifies every individual Folder WOTS+/MSS signature and compresses them into a compact
-/// constant-size [`FoldedQuorumCert`].
+/// Verifies every individual Folder WOTS+/MSS signature and builds a v2 [`FoldedQuorumCert`]
+/// carrying verifiable `vote_sigs`.
 pub fn fold_quorum_cert(
     validators: &[ValidatorEntry],
     votes: &[FolderVote],
@@ -148,7 +119,7 @@ pub fn fold_quorum_cert(
     block_hash: Digest,
     state_root: Digest,
 ) -> Result<FoldedQuorumCert, FolderError> {
-    let mut val_map: BTreeMap<Digest, &ValidatorEntry> = BTreeMap::new();
+    let mut val_map: BTreeMap<Digest, &CommitteeMember> = BTreeMap::new();
     let mut total_weight: u128 = 0;
     for v in validators {
         if val_map.insert(v.id, v).is_some() {
@@ -161,6 +132,7 @@ pub fn fold_quorum_cert(
 
     let mut seen_signers: BTreeMap<Digest, (u64, Digest, Digest)> = BTreeMap::new();
     let mut signer_ids: Vec<Digest> = Vec::new();
+    let mut vote_sigs: Vec<(Digest, PqSignature)> = Vec::new();
     let mut sig_commitments: Vec<Digest> = Vec::new();
     let mut signed_weight: u128 = 0;
 
@@ -195,6 +167,7 @@ pub fn fold_quorum_cert(
 
         seen_signers.insert(vote.folder_id, (vote.block_height, vote.block_hash, vote.state_root));
         signer_ids.push(vote.folder_id);
+        vote_sigs.push((vote.folder_id, vote.signature.clone()));
         sig_commitments.push(vote.signature.commitment(&entry.public_key.key_hash(), &msg));
         signed_weight = signed_weight
             .checked_add(entry.weight)
@@ -215,7 +188,7 @@ pub fn fold_quorum_cert(
     let signers_root = merkle_root_of_digests(&signer_ids);
     let sigs_root = merkle_root_of_digests(&sig_commitments);
     let fold_commitment = domain_hash(
-        b"MOTE:QC_FOLD:V1",
+        b"MOTE:QC_FOLD:V2",
         &[
             &block_height.to_le_bytes(),
             block_hash.as_bytes(),
@@ -234,6 +207,7 @@ pub fn fold_quorum_cert(
         state_root,
         validator_set_root: val_root,
         signer_ids,
+        vote_sigs,
         total_weight,
         signed_weight,
         sigs_merkle_root: sigs_root,
@@ -241,8 +215,7 @@ pub fn fold_quorum_cert(
     })
 }
 
-/// Folds `prev_block` and a batch of verified [`TransitionProof`]s into a new constant-size
-/// [`BlockProof`], updating `state_store` as transitions are applied.
+/// Folds `prev_block` and a batch of verified [`TransitionProof`]s into a new v2 [`BlockProof`].
 #[allow(clippy::too_many_arguments)]
 pub fn fold_block<B: ProofBackend, F>(
     genesis_root: Digest,
@@ -251,14 +224,56 @@ pub fn fold_block<B: ProofBackend, F>(
     transitions: &[TransitionProof],
     validators: &[ValidatorEntry],
     backend: &B,
+    sign_votes: F,
+) -> Result<BlockProof, FolderError>
+where
+    F: FnMut(u64, Digest, Digest) -> Vec<FolderVote>,
+{
+    let empty_nullifiers = BTreeSet::new();
+    fold_block_with_context(
+        genesis_root,
+        prev_block,
+        state_store,
+        transitions,
+        &empty_nullifiers,
+        VerifyContext::default(),
+        validators,
+        backend,
+        sign_votes,
+    )
+}
+
+/// Folds `prev_block` and a batch of [`TransitionProof`]s enforcing historical spent nullifiers
+/// and trusted [`VerifyContext`].
+#[allow(clippy::too_many_arguments)]
+pub fn fold_block_with_context<B: ProofBackend, F>(
+    genesis_root: Digest,
+    prev_block: Option<&BlockProof>,
+    state_store: &mut LocalStateStore,
+    transitions: &[TransitionProof],
+    spent_nullifiers: &BTreeSet<Nullifier>,
+    ctx: VerifyContext,
+    validators: &[ValidatorEntry],
+    backend: &B,
     mut sign_votes: F,
 ) -> Result<BlockProof, FolderError>
 where
     F: FnMut(u64, Digest, Digest) -> Vec<FolderVote>,
 {
     if let Some(prev) = prev_block {
-        verify_block_proof(prev, &genesis_root, None, backend)
-            .map_err(FolderError::InvalidPrevBlock)?;
+        if prev.genesis_root != genesis_root {
+            return Err(FolderError::InvalidPrevBlock(
+                VerifierError::BlockLinkageInvalid("prev_block genesis mismatch"),
+            ));
+        }
+        verify_quorum_cert(
+            &prev.quorum_cert,
+            prev.height,
+            &prev.header_hash(),
+            &prev.state_root,
+            validators,
+        )
+        .map_err(FolderError::InvalidPrevBlock)?;
         if prev.state_root != state_store.state_root() {
             return Err(FolderError::InvalidPrevBlock(
                 VerifierError::BlockLinkageInvalid("prev_block state_root != state_store root"),
@@ -283,19 +298,25 @@ where
     );
 
     let mut working_store = state_store.clone();
-    let mut seen_nullifiers = BTreeSet::new();
+    let mut seen_nullifiers = spent_nullifiers.clone();
     let mut tx_hashes = Vec::with_capacity(transitions.len());
     let mut null_hashes = Vec::with_capacity(transitions.len());
 
     // Verify every transition sequentially against the evolving working StateRoot.
     for tx in transitions {
-        if !seen_nullifiers.insert(tx.nullifier) {
-            return Err(FolderError::DuplicateNullifier);
-        }
         let cur_root = working_store.state_root();
-        verify_transition(tx, &cur_root, backend).map_err(FolderError::InvalidTransition)?;
+        verify_transition_with_context(tx, &cur_root, &seen_nullifiers, ctx, backend).map_err(
+            |e| {
+                if e == VerifierError::DuplicateNullifier {
+                    FolderError::DuplicateNullifier
+                } else {
+                    FolderError::InvalidTransition(e)
+                }
+            },
+        )?;
+        seen_nullifiers.insert(tx.nullifier);
         working_store
-            .apply_commitment(tx.leaf_index, tx.next_commitment)
+            .put_object(tx.leaf_index, tx.next_object.clone())
             .map_err(|_| FolderError::StateUpdateFailed)?;
         tx_hashes.push(tx.tx_hash());
         null_hashes.push(tx.nullifier.digest());
@@ -314,7 +335,7 @@ where
         .ok_or(FolderError::StateUpdateFailed)?;
 
     let header_hash = domain_hash(
-        b"MOTE:BLK:V1",
+        b"MOTE:BLK:V2",
         &[
             &height.to_le_bytes(),
             genesis_root.as_bytes(),
@@ -357,7 +378,7 @@ where
     };
 
     let expected_prev = prev_block.map(|p| (p.height, &p.state_root, &prev_block_proof_hash));
-    verify_block_proof(&block, &genesis_root, expected_prev, backend)
+    verify_block_proof(&block, &genesis_root, expected_prev, validators, backend)
         .map_err(FolderError::InvalidPrevBlock)?;
 
     *state_store = working_store;
@@ -445,23 +466,20 @@ mod tests {
             ..obj.clone()
         };
         let witness = store.build_witness(0).unwrap();
-        let null = mote_kernel::hash::Nullifier::derive(&user_kp.key_hash(), &obj.id, 0);
-        let msg = domain_hash(
-            b"MOTE:SIGN_TX:V1",
-            &[
-                &InvariantId::TokenConservation.as_u32().to_le_bytes(),
-                &[OwnershipMode::Owned.to_u8()],
-                obj.id.as_bytes(),
-                obj.commitment().as_bytes(),
-                next_obj.commitment().as_bytes(),
-                null.digest().as_bytes(),
-                &10u64.to_le_bytes(),
-            ],
+        let null = mote_kernel::hash::Nullifier::derive_for_object(&obj);
+        let msg = TransitionProof::sign_message(
+            InvariantId::TokenConservation,
+            OwnershipMode::Owned,
+            &obj.id,
+            &obj.commitment(),
+            &next_obj.commitment(),
+            &null,
+            10,
         );
         let sig = user_kp.sign(&msg).unwrap();
         let tx = crate::stark::prove_transition(
             &witness,
-            next_obj.commitment(),
+            next_obj,
             TransitionPayload::Token {
                 prior: state,
                 next: next_state,

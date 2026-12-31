@@ -10,7 +10,9 @@
 
 use std::fmt;
 
-use mote_kernel::hash::{flat_merkle_tree, merkle_root_of_digests, Digest, Nullifier, OwnershipMode};
+use mote_kernel::hash::{
+    flat_merkle_tree, merkle_root_of_digests, Digest, Nullifier, OwnershipMode, StateObject,
+};
 use mote_kernel::pq_sig::{PqError, PqPublicKey, PqSignature};
 use mote_kernel::predicate::{
     u256_checked_sub, u256_to_u32_limbs, InvariantId, LpBondAction, PredicateError,
@@ -417,56 +419,91 @@ pub fn prove_stark_trace(
     Ok(proof)
 }
 
-/// Generates a full Proof-Carrying State Transition off-chain.
-///
-/// Verifies the prior Merkle witness, verifies the caller's post-quantum WOTS+/MSS signature
-/// *off-chain* (storing only its 32-byte commitment inside the proof), checks the exact invariant
-/// predicate, and builds the Goldilocks STARK/FRI proof.
+/// Generates a v2 [`TransitionProof`] binding full `prior_object`/`next_object`, PQ signature,
+/// canonical `Nullifier::derive_for_object`, exact predicate checks, and toy STARK/FRI trace.
 #[allow(clippy::too_many_arguments)]
 pub fn prove_transition(
     witness: &WitnessBundle,
-    next_commitment: Digest,
+    next_object: StateObject,
     payload: TransitionPayload,
     ownership: OwnershipMode,
     fee: u64,
     signer_pk: &PqPublicKey,
     signature: &PqSignature,
 ) -> Result<TransitionProof, ProverError> {
+    prove_transition_with_counterparty(
+        witness,
+        next_object,
+        payload,
+        ownership,
+        fee,
+        signer_pk,
+        signature,
+        None,
+    )
+}
+
+/// Generates a v2 [`TransitionProof`] with optional bilateral counterparty signature.
+#[allow(clippy::too_many_arguments)]
+pub fn prove_transition_with_counterparty(
+    witness: &WitnessBundle,
+    next_object: StateObject,
+    payload: TransitionPayload,
+    ownership: OwnershipMode,
+    fee: u64,
+    signer_pk: &PqPublicKey,
+    signature: &PqSignature,
+    counterparty: Option<(PqPublicKey, PqSignature)>,
+) -> Result<TransitionProof, ProverError> {
     // 1. Validate prior object Merkle witness and metadata consistency.
     witness.verify().map_err(|_| ProverError::InvalidWitness)?;
     let invariant_id = payload.invariant_id();
     if witness.object.invariant_id != invariant_id.as_u32()
+        || next_object.invariant_id != invariant_id.as_u32()
         || witness.object.ownership != ownership
-        || (ownership == OwnershipMode::Owned && witness.object.owner != signer_pk.key_hash())
+        || next_object.ownership != ownership
+        || witness.object.id != next_object.id
+        || witness.object.owner != next_object.owner
+        || witness.object.version.checked_add(1) != Some(next_object.version)
+        || (ownership != OwnershipMode::Shared && witness.object.owner != signer_pk.key_hash())
     {
         return Err(ProverError::InvalidWitness);
     }
     let prior_commitment = witness.object.commitment();
-    let nullifier = Nullifier::derive(&signer_pk.key_hash(), &witness.object.id, witness.object.version);
+    let next_commitment = next_object.commitment();
+    let nullifier = Nullifier::derive_for_object(&witness.object);
 
-    // 2. Verify post-quantum signature off-chain over the canonical transition digest.
-    let sign_msg = mote_kernel::hash::domain_hash(
-        b"MOTE:SIGN_TX:V1",
-        &[
-            &invariant_id.as_u32().to_le_bytes(),
-            &[ownership.to_u8()],
-            witness.object.id.as_bytes(),
-            prior_commitment.as_bytes(),
-            next_commitment.as_bytes(),
-            nullifier.digest().as_bytes(),
-            &fee.to_le_bytes(),
-        ],
+    // 2. Verify post-quantum signature(s) over the canonical v2 transition digest.
+    let sign_msg = TransitionProof::sign_message(
+        invariant_id,
+        ownership,
+        &witness.object.id,
+        &prior_commitment,
+        &next_commitment,
+        &nullifier,
+        fee,
     );
     signer_pk.verify(&sign_msg, signature)?;
+    if ownership == OwnershipMode::Bilateral {
+        let Some((cp_pk, cp_sig)) = &counterparty else {
+            return Err(ProverError::InvalidWitness);
+        };
+        if cp_pk.key_hash() == signer_pk.key_hash() {
+            return Err(ProverError::InvalidWitness);
+        }
+        cp_pk.verify(&sign_msg, cp_sig)?;
+    } else if counterparty.is_some() {
+        return Err(ProverError::InvalidWitness);
+    }
     let sig_commitment = signature.commitment(&signer_pk.key_hash(), &sign_msg);
 
-    // 3. Enforce exact invariant predicate and verify prior payload matches witness object.
-    let prior_encoded = match &payload {
-        TransitionPayload::Token { prior, .. } => prior.encode(),
-        TransitionPayload::AmmSwap { prior, .. } => prior.encode(),
-        TransitionPayload::LpBond { prior, .. } => prior.encode(),
+    // 3. Enforce exact invariant predicate and verify prior/next payloads match StateObjects.
+    let (prior_encoded, next_encoded) = match &payload {
+        TransitionPayload::Token { prior, next, .. } => (prior.encode(), next.encode()),
+        TransitionPayload::AmmSwap { prior, next, .. } => (prior.encode(), next.encode()),
+        TransitionPayload::LpBond { prior, next, .. } => (prior.encode(), next.encode()),
     };
-    if witness.object.payload != prior_encoded {
+    if witness.object.payload != prior_encoded || next_object.payload != next_encoded {
         return Err(ProverError::InvalidWitness);
     }
     payload.check()?;
@@ -530,9 +567,14 @@ pub fn prove_transition(
         ownership,
         object_id: witness.object.id,
         leaf_index: witness.leaf_index,
+        prior_object: witness.object.clone(),
+        next_object,
         prior_commitment,
         next_commitment,
         nullifier,
+        signer_pk: *signer_pk,
+        signature: signature.clone(),
+        counterparty,
         sig_commitment,
         fee,
         merkle_proof: witness.merkle_proof.clone(),
@@ -640,17 +682,14 @@ mod tests {
         nullifier: &Nullifier,
         fee: u64,
     ) -> PqSignature {
-        let msg = domain_hash(
-            b"MOTE:SIGN_TX:V1",
-            &[
-                &inv.as_u32().to_le_bytes(),
-                &[ownership.to_u8()],
-                obj_id.as_bytes(),
-                prior_comm.as_bytes(),
-                next_comm.as_bytes(),
-                nullifier.digest().as_bytes(),
-                &fee.to_le_bytes(),
-            ],
+        let msg = TransitionProof::sign_message(
+            inv,
+            ownership,
+            obj_id,
+            prior_comm,
+            next_comm,
+            nullifier,
+            fee,
         );
         kp.sign(&msg).unwrap()
     }
@@ -686,7 +725,7 @@ mod tests {
         let mut store = LocalStateStore::new(8).unwrap();
         let root = store.put_object(0, obj.clone()).unwrap();
         let witness = store.build_witness(0).unwrap();
-        let nullifier = Nullifier::derive(&pk.key_hash(), &obj.id, 0);
+        let nullifier = Nullifier::derive_for_object(&obj);
         let sig = sign_tx_for_test(
             &mut kp,
             InvariantId::AmmConstantProduct,
@@ -705,7 +744,7 @@ mod tests {
 
         let tx = prove_transition(
             &witness,
-            next_obj.commitment(),
+            next_obj.clone(),
             payload,
             OwnershipMode::Shared,
             100,
@@ -756,7 +795,7 @@ mod tests {
         );
         assert!(prove_transition(
             &witness,
-            bad_next_obj.commitment(),
+            bad_next_obj,
             TransitionPayload::AmmSwap {
                 prior,
                 next: bad_next,
@@ -769,17 +808,38 @@ mod tests {
         )
         .is_err());
 
-        // Negative 5: forged PQ signature must be rejected by prover.
+        // Negative 5: forged PQ signature must be rejected by prover AND verifier.
         let mut forged_sig = sig;
         forged_sig.wots_sig[0][0] ^= 0xFF;
         assert!(prove_transition(
             &witness,
-            next_obj.commitment(),
+            next_obj,
             payload,
             OwnershipMode::Shared,
             100,
             &pk,
             &forged_sig,
+        )
+        .is_err());
+
+        let mut bad_tx_sig = tx.clone();
+        bad_tx_sig.signature.wots_sig[0][0] ^= 0xFF;
+        assert!(verify_transition(&bad_tx_sig, &root, &backend).is_err());
+
+        // Negative 6: mutating prior_object / next_object payload breaks verifier binding.
+        let mut bad_obj = tx.clone();
+        bad_obj.next_object.version += 1;
+        assert!(verify_transition(&bad_obj, &root, &backend).is_err());
+
+        // Negative 7: spent nullifier replay is rejected.
+        let mut spent = std::collections::BTreeSet::new();
+        spent.insert(tx.nullifier);
+        assert!(mote_kernel::verifier::verify_transition_with_context(
+            &tx,
+            &root,
+            &spent,
+            mote_kernel::verifier::VerifyContext::default(),
+            &backend,
         )
         .is_err());
     }
@@ -813,7 +873,7 @@ mod tests {
         let mut store = LocalStateStore::new(8).unwrap();
         let root = store.put_object(2, obj.clone()).unwrap();
         let witness = store.build_witness(2).unwrap();
-        let nullifier = Nullifier::derive(&pk.key_hash(), &obj.id, 0);
+        let nullifier = Nullifier::derive_for_object(&obj);
         let sig = sign_tx_for_test(
             &mut kp,
             InvariantId::TokenConservation,
@@ -826,7 +886,7 @@ mod tests {
         );
         let tx = prove_transition(
             &witness,
-            next_obj.commitment(),
+            next_obj,
             TransitionPayload::Token {
                 prior,
                 next,
@@ -839,6 +899,112 @@ mod tests {
         )
         .unwrap();
         assert!(verify_transition(&tx, &root, &HashStarkBackend).is_ok());
+
+        // Adversarial: non-owner cannot mutate Owned object even with valid signature.
+        let mut other_kp = PqKeypair::from_seed([0x99u8; 32], 3).unwrap();
+        let mut bad_owner_tx = tx;
+        let msg = TransitionProof::sign_message(
+            bad_owner_tx.invariant_id,
+            bad_owner_tx.ownership,
+            &bad_owner_tx.object_id,
+            &bad_owner_tx.prior_commitment,
+            &bad_owner_tx.next_commitment,
+            &bad_owner_tx.nullifier,
+            bad_owner_tx.fee,
+        );
+        bad_owner_tx.signer_pk = other_kp.public_key();
+        bad_owner_tx.signature = other_kp.sign(&msg).unwrap();
+        bad_owner_tx.sig_commitment = bad_owner_tx
+            .signature
+            .commitment(&bad_owner_tx.signer_pk.key_hash(), &msg);
+        assert!(verify_transition(&bad_owner_tx, &root, &HashStarkBackend).is_err());
+    }
+
+    #[test]
+    fn stark_lp_bond_blocks_unauthorized_slash_and_spoofed_epoch() {
+        let mut owner_kp = PqKeypair::from_seed([0x41u8; 32], 3).unwrap();
+        let owner_pk = owner_kp.public_key();
+        let prior = mote_kernel::predicate::LpBondState {
+            active_bond: 1_000,
+            unbonding_amount: 0,
+            unlock_epoch: 0,
+            current_epoch: 2,
+            is_slashed: false,
+        };
+        let next_slash = mote_kernel::predicate::LpBondState {
+            active_bond: 500,
+            unbonding_amount: 0,
+            unlock_epoch: 0,
+            current_epoch: 2,
+            is_slashed: true,
+        };
+        let obj = StateObject {
+            id: domain_hash(b"LP", &[b"1"]),
+            owner: owner_pk.key_hash(),
+            invariant_id: InvariantId::LpCooldownBond.as_u32(),
+            ownership: OwnershipMode::Shared,
+            version: 0,
+            payload: prior.encode(),
+        };
+        let mut next_obj = obj.clone();
+        next_obj.version = 1;
+        next_obj.payload = next_slash.encode();
+        let mut store = LocalStateStore::new(8).unwrap();
+        let root = store.put_object(0, obj.clone()).unwrap();
+        let witness = store.build_witness(0).unwrap();
+        let nullifier = Nullifier::derive_for_object(&obj);
+        let sig = sign_tx_for_test(
+            &mut owner_kp,
+            InvariantId::LpCooldownBond,
+            OwnershipMode::Shared,
+            &obj.id,
+            &obj.commitment(),
+            &next_obj.commitment(),
+            &nullifier,
+            10,
+        );
+        let tx = prove_transition(
+            &witness,
+            next_obj,
+            TransitionPayload::LpBond {
+                prior,
+                next: next_slash,
+                action: LpBondAction::Slash(500),
+            },
+            OwnershipMode::Shared,
+            10,
+            &owner_pk,
+            &sig,
+        )
+        .unwrap();
+
+        // User-level verification (allow_lp_slash = false) MUST reject Slash.
+        assert!(verify_transition(&tx, &root, &HashStarkBackend).is_err());
+
+        // Even with allow_lp_slash = true, spoofed epoch must be rejected.
+        let spent = std::collections::BTreeSet::new();
+        assert!(mote_kernel::verifier::verify_transition_with_context(
+            &tx,
+            &root,
+            &spent,
+            mote_kernel::verifier::VerifyContext {
+                expected_epoch: Some(9),
+                allow_lp_slash: true,
+            },
+            &HashStarkBackend,
+        )
+        .is_err());
+        assert!(mote_kernel::verifier::verify_transition_with_context(
+            &tx,
+            &root,
+            &spent,
+            mote_kernel::verifier::VerifyContext {
+                expected_epoch: Some(2),
+                allow_lp_slash: true,
+            },
+            &HashStarkBackend,
+        )
+        .is_ok());
     }
 
     #[test]
@@ -893,7 +1059,7 @@ mod tests {
         let mut store = LocalStateStore::new(8).unwrap();
         let root = store.put_object(0, obj.clone()).unwrap();
         let witness = store.build_witness(0).unwrap();
-        let nullifier = Nullifier::derive(&pk.key_hash(), &obj.id, 0);
+        let nullifier = Nullifier::derive_for_object(&obj);
         let sig = sign_tx_for_test(
             &mut kp,
             InvariantId::AmmConstantProduct,
@@ -906,7 +1072,7 @@ mod tests {
         );
         let tx = prove_transition(
             &witness,
-            next_obj.commitment(),
+            next_obj.clone(),
             TransitionPayload::AmmSwap {
                 prior,
                 next,

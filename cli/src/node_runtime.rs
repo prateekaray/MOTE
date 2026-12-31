@@ -644,7 +644,26 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
         let mut synced = false;
         for boot in &opts.bootnodes {
             for attempt in 0..10 {
-                match p2p.sync_from_peer(boot, opts.genesis.genesis_state_root, &backend) {
+                let sync_committee: Vec<mote_kernel::verifier::CommitteeMember> =
+                    ["folder-1", "folder-2", "folder-3"]
+                        .iter()
+                        .filter_map(|name| {
+                            let id = folder_id_for_name(name);
+                            let kp = folder_keypair_for_name(name, 0).ok()?;
+                            let w = compute_weight(34_000_000, 600_000, opts.genesis.kappa);
+                            Some(mote_kernel::verifier::CommitteeMember {
+                                id,
+                                public_key: kp.public_key(),
+                                weight: w,
+                            })
+                        })
+                        .collect();
+                match p2p.sync_from_peer(
+                    boot,
+                    opts.genesis.genesis_state_root,
+                    &sync_committee,
+                    &backend,
+                ) {
                     Ok((resp, verify_ms)) => {
                         let proof_kb = resp
                             .latest_block_proof
@@ -735,9 +754,36 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
                                 let epoch_len = loop_shared.genesis.epoch_length_slots.max(1);
                                 let slot_ok = bm.block_proof.height.checked_add(1) == Some(bm.slot)
                                     && bm.epoch == bm.slot / epoch_len;
+                                let recv_committee: Vec<mote_kernel::verifier::CommitteeMember> = {
+                                    let win = bm.block_proof.height / 6;
+                                    ["folder-1", "folder-2", "folder-3"]
+                                        .iter()
+                                        .filter_map(|name| {
+                                            let id = folder_id_for_name(name);
+                                            let kp = folder_keypair_for_name(name, win).ok()?;
+                                            let w = loop_shared
+                                                .folders
+                                                .lock()
+                                                .ok()
+                                                .and_then(|m| m.get(&id).map(|f| f.weight(loop_shared.genesis.kappa)))
+                                                .unwrap_or_else(|| compute_weight(34_000_000, 600_000, loop_shared.genesis.kappa));
+                                            Some(mote_kernel::verifier::CommitteeMember {
+                                                id,
+                                                public_key: kp.public_key(),
+                                                weight: w,
+                                            })
+                                        })
+                                        .collect()
+                                };
                                 if slot_ok
-                                    && verify_block_proof(&bm.block_proof, &genesis_root, None, &backend)
-                                        .is_ok()
+                                    && verify_block_proof(
+                                        &bm.block_proof,
+                                        &genesis_root,
+                                        None,
+                                        &recv_committee,
+                                        &backend,
+                                    )
+                                    .is_ok()
                                 {
                                     let mut accepted = false;
                                     if let Ok(mut s) = loop_shared.store.lock() {
@@ -1067,25 +1113,22 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
                 let Ok(witness) = client_store.build_witness(0) else {
                     continue;
                 };
-                let nullifier = Nullifier::derive(&user_kp.key_hash(), &amm_obj.id, amm_obj.version);
-                let sign_msg = domain_hash(
-                    b"MOTE:SIGN_TX:V1",
-                    &[
-                        &InvariantId::AmmConstantProduct.as_u32().to_le_bytes(),
-                        &[OwnershipMode::Shared.to_u8()],
-                        amm_obj.id.as_bytes(),
-                        amm_obj.commitment().as_bytes(),
-                        next_obj.commitment().as_bytes(),
-                        nullifier.digest().as_bytes(),
-                        &100u64.to_le_bytes(),
-                    ],
+                let nullifier = Nullifier::derive_for_object(&amm_obj);
+                let sign_msg = mote_kernel::verifier::TransitionProof::sign_message(
+                    InvariantId::AmmConstantProduct,
+                    OwnershipMode::Shared,
+                    &amm_obj.id,
+                    &amm_obj.commitment(),
+                    &next_obj.commitment(),
+                    &nullifier,
+                    100,
                 );
                 let Ok(sig) = user_kp.sign(&sign_msg) else {
                     continue;
                 };
                 let Ok(tx) = prove_transition(
                     &witness,
-                    next_obj.commitment(),
+                    next_obj.clone(),
                     TransitionPayload::AmmSwap {
                         prior: amm_state,
                         next: next_state,

@@ -116,18 +116,7 @@ fn sign_tx_msg(
     nullifier: &Nullifier,
     fee: u64,
 ) -> Result<mote_kernel::pq_sig::PqSignature, String> {
-    let msg = domain_hash(
-        b"MOTE:SIGN_TX:V1",
-        &[
-            &inv.as_u32().to_le_bytes(),
-            &[ownership.to_u8()],
-            obj_id.as_bytes(),
-            prior_comm.as_bytes(),
-            next_comm.as_bytes(),
-            nullifier.digest().as_bytes(),
-            &fee.to_le_bytes(),
-        ],
-    );
+    let msg = TransitionProof::sign_message(inv, ownership, obj_id, prior_comm, next_comm, nullifier, fee);
     kp.sign(&msg).map_err(|e| e.to_string())
 }
 
@@ -320,7 +309,7 @@ pub fn prove_and_submit_transition_impl(
             let mut store = LocalStateStore::new_default().map_err(|e| e.to_string())?;
             let prior_root = store.put_object(0, prior_obj.clone()).map_err(|e| e.to_string())?;
             let witness = store.build_witness(0).map_err(|e| e.to_string())?;
-            let nullifier = Nullifier::derive(&pk.key_hash(), &obj_id, version);
+            let nullifier = Nullifier::derive_for_object(&prior_obj);
             let sig = sign_tx_msg(
                 &mut user_kp,
                 InvariantId::TokenConservation,
@@ -333,7 +322,7 @@ pub fn prove_and_submit_transition_impl(
             )?;
             let tx = prove_transition(
                 &witness,
-                next_obj.commitment(),
+                next_obj.clone(),
                 TransitionPayload::Token {
                     prior,
                     next,
@@ -414,7 +403,7 @@ pub fn prove_and_submit_transition_impl(
                 ..amm_obj.clone()
             };
             let witness = client_store.build_witness(0).map_err(|e| e.to_string())?;
-            let nullifier = Nullifier::derive(&pk.key_hash(), &amm_obj.id, amm_obj.version);
+            let nullifier = Nullifier::derive_for_object(&amm_obj);
             let sig = sign_tx_msg(
                 &mut user_kp,
                 InvariantId::AmmConstantProduct,
@@ -427,7 +416,7 @@ pub fn prove_and_submit_transition_impl(
             )?;
             let tx = prove_transition(
                 &witness,
-                next_obj.commitment(),
+                next_obj.clone(),
                 TransitionPayload::AmmSwap {
                     prior: amm_state,
                     next: next_state,
@@ -441,8 +430,8 @@ pub fn prove_and_submit_transition_impl(
             .map_err(|e| e.to_string())?;
             kernel_verify_transition(&tx, &genesis_root, &backend).map_err(|e| e.to_string())?;
 
-            // Fold into a real BlockProof with a 3-Folder PQ quorum certificate.
-            let win = slot / 6;
+            // Fold into a real BlockProof with a 3-Folder PQ quorum certificate (demo sandbox committee).
+            let win = 0u64;
             let mut val_entries = Vec::new();
             let mut val_kps = Vec::new();
             for name in ["folder-1", "folder-2", "folder-3"] {
@@ -567,7 +556,7 @@ pub fn prove_and_submit_transition_impl(
             let mut store = LocalStateStore::new_default().map_err(|e| e.to_string())?;
             let prior_root = store.put_object(0, prior_obj.clone()).map_err(|e| e.to_string())?;
             let witness = store.build_witness(0).map_err(|e| e.to_string())?;
-            let nullifier = Nullifier::derive(&pk.key_hash(), &obj_id, 0);
+            let nullifier = Nullifier::derive_for_object(&prior_obj);
             let sig = sign_tx_msg(
                 &mut user_kp,
                 InvariantId::LpCooldownBond,
@@ -580,7 +569,7 @@ pub fn prove_and_submit_transition_impl(
             )?;
             let tx = prove_transition(
                 &witness,
-                next_obj.commitment(),
+                next_obj.clone(),
                 TransitionPayload::LpBond {
                     prior,
                     next,
@@ -703,16 +692,27 @@ pub fn verify_genesis_to_tip_impl(block_proof_json: &str) -> Result<String, Stri
     dec.ensure_finished()
         .map_err(|e| format!("trailing BlockProof bytes: {e}"))?;
 
+    let mut demo_committee = Vec::new();
+    for name in ["folder-1", "folder-2", "folder-3"] {
+        let id = folder_id_for_name(name);
+        let kp = folder_keypair_for_name(name, 0)?;
+        let w = compute_weight(34_000_000, 600_000, DEFAULT_KAPPA);
+        demo_committee.push(ValidatorEntry {
+            id,
+            public_key: kp.public_key(),
+            weight: w,
+        });
+    }
     let backend = HashStarkBackend;
     let tip_kb = block.tip_size_bytes() as f64 / 1024.0;
     let full_kb = block.full_proof_size_bytes() as f64 / 1024.0;
-    match verify_block_proof(&block, &canonical_genesis, None, &backend) {
+    match verify_block_proof(&block, &canonical_genesis, None, &demo_committee, &backend) {
         Ok(()) => {
             // Derive slot and epoch strictly from the verified block height (never trust caller slot_hint).
             let verified_slot = block.height.saturating_add(1);
             let verified_epoch = verified_slot / 10;
             Ok(format!(
-                "{{\"valid\":true,\"genesis_root\":\"{}\",\"state_root\":\"{}\",\"height\":{},\"slot\":{},\"epoch\":{},\"block_txs\":{},\"total_txs\":{},\"nullifier_root\":\"{}\",\"qc_digest\":\"{}\",\"tip_size_kb\":{:.2},\"full_size_kb\":{:.2},\"quorum_signed\":\"{}\",\"quorum_total\":\"{}\"}}",
+                "{{\"valid\":true,\"demo_sandbox\":true,\"genesis_root\":\"{}\",\"state_root\":\"{}\",\"height\":{},\"slot\":{},\"epoch\":{},\"block_txs\":{},\"total_txs\":{},\"nullifier_root\":\"{}\",\"qc_digest\":\"{}\",\"tip_size_kb\":{:.2},\"full_size_kb\":{:.2},\"quorum_signed\":\"{}\",\"quorum_total\":\"{}\"}}",
                 block.genesis_root,
                 block.state_root,
                 block.height,
@@ -729,7 +729,7 @@ pub fn verify_genesis_to_tip_impl(block_proof_json: &str) -> Result<String, Stri
             ))
         }
         Err(e) => Ok(format!(
-            "{{\"valid\":false,\"genesis_root\":\"{}\",\"state_root\":\"{}\",\"tip_size_kb\":{:.2},\"full_size_kb\":{:.2},\"error\":\"{}\"}}",
+            "{{\"valid\":false,\"demo_sandbox\":true,\"genesis_root\":\"{}\",\"state_root\":\"{}\",\"tip_size_kb\":{:.2},\"full_size_kb\":{:.2},\"error\":\"{}\"}}",
             block.genesis_root,
             block.state_root,
             tip_kb,

@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 
 use mote_kernel::codec::{Decoder, Encoder};
 use mote_kernel::hash::{blake3_keyed_hash, ct_eq, domain_hash, Digest};
-use mote_kernel::verifier::{verify_block_proof, ProofBackend};
+use mote_kernel::verifier::{verify_block_proof, CommitteeMember, ProofBackend};
 
 use crate::messages::{
     GossipFrame, GossipTopic, NetworkError, SyncRequest, SyncResponse, TransportBackend,
@@ -674,6 +674,7 @@ impl P2pNode {
         &self,
         peer_addr: &Multiaddr,
         genesis_hash: Digest,
+        committee: &[CommitteeMember],
         backend: &B,
     ) -> Result<(SyncResponse, f64), NetworkError> {
         let target = peer_addr
@@ -747,7 +748,7 @@ impl P2pNode {
 
         let verify_start = Instant::now();
         if let Some(bp) = &resp.latest_block_proof {
-            verify_block_proof(bp, &genesis_hash, None, backend)
+            verify_block_proof(bp, &genesis_hash, None, committee, backend)
                 .map_err(|e| NetworkError::SyncVerificationFailed(e.to_string()))?;
             if bp.state_root != resp.state_root {
                 return Err(NetworkError::SyncVerificationFailed(
@@ -953,23 +954,20 @@ mod tests {
         store.put_object(0, obj.clone()).unwrap();
         let genesis_root = store.state_root();
         let witness = store.build_witness(0).unwrap();
-        let nullifier = Nullifier::derive(&user_kp.key_hash(), &obj.id, 0);
-        let sign_msg = domain_hash(
-            b"MOTE:SIGN_TX:V1",
-            &[
-                &InvariantId::AmmConstantProduct.as_u32().to_le_bytes(),
-                &[OwnershipMode::Shared.to_u8()],
-                obj.id.as_bytes(),
-                obj.commitment().as_bytes(),
-                next_obj.commitment().as_bytes(),
-                nullifier.digest().as_bytes(),
-                &100u64.to_le_bytes(),
-            ],
+        let nullifier = Nullifier::derive_for_object(&obj);
+        let sign_msg = mote_kernel::verifier::TransitionProof::sign_message(
+            InvariantId::AmmConstantProduct,
+            OwnershipMode::Shared,
+            &obj.id,
+            &obj.commitment(),
+            &next_obj.commitment(),
+            &nullifier,
+            100,
         );
         let sig = user_kp.sign(&sign_msg).unwrap();
         let tx = prove_transition(
             &witness,
-            next_obj.commitment(),
+            next_obj.clone(),
             TransitionPayload::AmmSwap {
                 prior,
                 next,
@@ -1033,7 +1031,7 @@ mod tests {
         .unwrap();
 
         let (resp, verify_ms) = light
-            .sync_from_peer(folder.listen_multiaddr(), genesis_root, &backend)
+            .sync_from_peer(folder.listen_multiaddr(), genesis_root, &validators, &backend)
             .unwrap();
         assert_eq!(resp.slot, 1);
         assert_eq!(resp.state_root, block.state_root);
@@ -1043,7 +1041,11 @@ mod tests {
         // Wrong genesis hash must be rejected!
         let bad_gen = domain_hash(b"BAD", &[b"genesis"]);
         assert!(light
-            .sync_from_peer(folder.listen_multiaddr(), bad_gen, &backend)
+            .sync_from_peer(folder.listen_multiaddr(), bad_gen, &validators, &backend)
+            .is_err());
+        // Wrong committee must be rejected!
+        assert!(light
+            .sync_from_peer(folder.listen_multiaddr(), genesis_root, &[], &backend)
             .is_err());
 
         folder.shutdown();

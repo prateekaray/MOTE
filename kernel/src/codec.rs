@@ -257,15 +257,27 @@ impl Encoder {
         }
     }
 
-    /// Encodes a [`TransitionProof`].
+    /// Encodes a v2 [`TransitionProof`].
     pub fn write_transition_proof(&mut self, tx: &TransitionProof) {
+        self.write_u8(2);
         self.write_u32(tx.invariant_id.as_u32());
         self.write_u8(tx.ownership.to_u8());
         self.write_digest(&tx.object_id);
         self.write_u64(tx.leaf_index);
+        self.write_state_object(&tx.prior_object);
+        self.write_state_object(&tx.next_object);
         self.write_digest(&tx.prior_commitment);
         self.write_digest(&tx.next_commitment);
         self.write_nullifier(&tx.nullifier);
+        self.write_pq_public_key(&tx.signer_pk);
+        self.write_pq_signature(&tx.signature);
+        if let Some((cp_pk, cp_sig)) = &tx.counterparty {
+            self.write_bool(true);
+            self.write_pq_public_key(cp_pk);
+            self.write_pq_signature(cp_sig);
+        } else {
+            self.write_bool(false);
+        }
         self.write_digest(&tx.sig_commitment);
         self.write_u64(tx.fee);
         self.write_merkle_proof(&tx.merkle_proof);
@@ -273,21 +285,28 @@ impl Encoder {
         self.write_stark_proof(&tx.stark_proof);
     }
 
-    /// Encodes a [`FoldedQuorumCert`].
+    /// Encodes a v2 [`FoldedQuorumCert`].
     pub fn write_quorum_cert(&mut self, qc: &FoldedQuorumCert) {
+        self.write_u8(2);
         self.write_u64(qc.block_height);
         self.write_digest(&qc.block_hash);
         self.write_digest(&qc.state_root);
         self.write_digest(&qc.validator_set_root);
         write_digest_vec(self, &qc.signer_ids);
+        self.write_u32(qc.vote_sigs.len() as u32);
+        for (sid, sig) in &qc.vote_sigs {
+            self.write_digest(sid);
+            self.write_pq_signature(sig);
+        }
         self.write_u128(qc.total_weight);
         self.write_u128(qc.signed_weight);
         self.write_digest(&qc.sigs_merkle_root);
         self.write_digest(&qc.fold_commitment);
     }
 
-    /// Encodes a [`BlockProof`].
+    /// Encodes a v2 [`BlockProof`].
     pub fn write_block_proof(&mut self, block: &BlockProof) {
+        self.write_u8(2);
         self.write_u64(block.height);
         self.write_digest(&block.genesis_root);
         self.write_digest(&block.prev_state_root);
@@ -649,8 +668,12 @@ impl<'a> Decoder<'a> {
         })
     }
 
-    /// Reads a [`TransitionProof`].
+    /// Reads a v2 [`TransitionProof`].
     pub fn read_transition_proof(&mut self) -> Result<TransitionProof, CodecError> {
+        let ver = self.read_u8()?;
+        if ver != 2 {
+            return Err(CodecError::InvalidTag("TransitionProof_version", u32::from(ver)));
+        }
         let inv_raw = self.read_u32()?;
         let invariant_id =
             InvariantId::from_u32(inv_raw).ok_or(CodecError::InvalidTag("InvariantId", inv_raw))?;
@@ -659,9 +682,20 @@ impl<'a> Decoder<'a> {
             .ok_or(CodecError::InvalidTag("OwnershipMode", u32::from(mode_byte)))?;
         let object_id = self.read_digest()?;
         let leaf_index = self.read_u64()?;
+        let prior_object = self.read_state_object()?;
+        let next_object = self.read_state_object()?;
         let prior_commitment = self.read_digest()?;
         let next_commitment = self.read_digest()?;
         let nullifier = self.read_nullifier()?;
+        let signer_pk = self.read_pq_public_key()?;
+        let signature = self.read_pq_signature()?;
+        let counterparty = if self.read_bool()? {
+            let cp_pk = self.read_pq_public_key()?;
+            let cp_sig = self.read_pq_signature()?;
+            Some((cp_pk, cp_sig))
+        } else {
+            None
+        };
         let sig_commitment = self.read_digest()?;
         let fee = self.read_u64()?;
         let merkle_proof = self.read_merkle_proof()?;
@@ -672,9 +706,14 @@ impl<'a> Decoder<'a> {
             ownership,
             object_id,
             leaf_index,
+            prior_object,
+            next_object,
             prior_commitment,
             next_commitment,
             nullifier,
+            signer_pk,
+            signature,
+            counterparty,
             sig_commitment,
             fee,
             merkle_proof,
@@ -683,13 +722,32 @@ impl<'a> Decoder<'a> {
         })
     }
 
-    /// Reads a [`FoldedQuorumCert`].
+    /// Reads a v2 [`FoldedQuorumCert`].
     pub fn read_quorum_cert(&mut self) -> Result<FoldedQuorumCert, CodecError> {
+        let ver = self.read_u8()?;
+        if ver != 2 {
+            return Err(CodecError::InvalidTag("FoldedQuorumCert_version", u32::from(ver)));
+        }
         let block_height = self.read_u64()?;
         let block_hash = self.read_digest()?;
         let state_root = self.read_digest()?;
         let validator_set_root = self.read_digest()?;
-        let signer_ids = read_digest_vec(self, "signer_ids")?;
+        let signer_ids = read_digest_vec_capped(self, "signer_ids", 256)?;
+        let sig_len = self.read_u32()? as usize;
+        if sig_len > 256 || sig_len != signer_ids.len() {
+            return Err(CodecError::LengthLimitExceeded("vote_sigs", sig_len));
+        }
+        let rem = self.src.len().saturating_sub(self.pos);
+        // Minimum per entry: 32 (id) + 4 (leaf) + 67*32 (wots) + 4 (auth_len) = 2184 bytes.
+        if sig_len.saturating_mul(2184) > rem {
+            return Err(CodecError::UnexpectedEof);
+        }
+        let mut vote_sigs = Vec::with_capacity(sig_len);
+        for _ in 0..sig_len {
+            let sid = self.read_digest()?;
+            let sig = self.read_pq_signature()?;
+            vote_sigs.push((sid, sig));
+        }
         let total_weight = self.read_u128()?;
         let signed_weight = self.read_u128()?;
         let sigs_merkle_root = self.read_digest()?;
@@ -700,6 +758,7 @@ impl<'a> Decoder<'a> {
             state_root,
             validator_set_root,
             signer_ids,
+            vote_sigs,
             total_weight,
             signed_weight,
             sigs_merkle_root,
@@ -707,8 +766,12 @@ impl<'a> Decoder<'a> {
         })
     }
 
-    /// Reads a [`BlockProof`].
+    /// Reads a v2 [`BlockProof`].
     pub fn read_block_proof(&mut self) -> Result<BlockProof, CodecError> {
+        let ver = self.read_u8()?;
+        if ver != 2 {
+            return Err(CodecError::InvalidTag("BlockProof_version", u32::from(ver)));
+        }
         let height = self.read_u64()?;
         let genesis_root = self.read_digest()?;
         let prev_state_root = self.read_digest()?;
@@ -845,5 +908,26 @@ mod tests {
         let tiny = enc3.finish();
         let mut dec3 = Decoder::new(&tiny);
         assert!(dec3.read_stark_proof().is_err());
+    }
+
+    #[test]
+    fn codec_rejects_non_v2_versions() {
+        for bad_ver in [0u8, 1u8, 3u8] {
+            let mut enc = Encoder::new();
+            enc.write_u8(bad_ver);
+            let bytes = enc.finish();
+            assert_eq!(
+                Decoder::new(&bytes).read_transition_proof().err(),
+                Some(CodecError::InvalidTag("TransitionProof_version", u32::from(bad_ver)))
+            );
+            assert_eq!(
+                Decoder::new(&bytes).read_quorum_cert().err(),
+                Some(CodecError::InvalidTag("FoldedQuorumCert_version", u32::from(bad_ver)))
+            );
+            assert_eq!(
+                Decoder::new(&bytes).read_block_proof().err(),
+                Some(CodecError::InvalidTag("BlockProof_version", u32::from(bad_ver)))
+            );
+        }
     }
 }

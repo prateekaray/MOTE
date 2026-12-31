@@ -160,8 +160,7 @@ impl CausalFastPath {
             return Err(CausalError::UnauthorizedOwner);
         }
 
-        let expected_nullifier =
-            Nullifier::derive(&owner_hash, &tx.prior_object.id, tx.prior_object.version);
+        let expected_nullifier = Nullifier::derive_for_object(&tx.prior_object);
         if tx.nullifier != expected_nullifier {
             return Err(CausalError::StaleObjectVersion);
         }
@@ -338,7 +337,7 @@ mod tests {
         };
         let mut next = shared.clone();
         next.version = 1;
-        let nullifier = Nullifier::derive(&pk.key_hash(), &shared.id, 0);
+        let nullifier = Nullifier::derive_for_object(&shared);
         let sig = kp
             .sign(&CausalTransfer::sign_message(&shared, &next, &nullifier))
             .unwrap();
@@ -389,7 +388,7 @@ mod tests {
             payload: next_state.encode(),
             ..prior_obj.clone()
         };
-        let nullifier = Nullifier::derive(&pk.key_hash(), &prior_obj.id, 0);
+        let nullifier = Nullifier::derive_for_object(&prior_obj);
         let msg = CausalTransfer::sign_message(&prior_obj, &next_obj, &nullifier);
         let sig_a = kp.sign(&msg).unwrap();
         let sig_b = kp.sign(&msg).unwrap();

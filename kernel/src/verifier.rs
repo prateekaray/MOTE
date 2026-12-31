@@ -1,10 +1,12 @@
 //! Minimal post-quantum verifier kernel: Goldilocks field, Fiat-Shamir transcript,
 //! DEEP-ALI STARK/FRI verifier, [`ProofBackend`] trait, and stateless block proof verification.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::hash::{domain_hash, merkle_leaf_hash, merkle_node_hash, merkle_root_of_digests, Digest, MerkleProof, Nullifier, OwnershipMode};
-use crate::predicate::{InvariantId, PredicateError, TransitionPayload};
+use crate::hash::{domain_hash, merkle_leaf_hash, merkle_node_hash, merkle_root_of_digests, Digest, MerkleProof, Nullifier, OwnershipMode, StateObject};
+use crate::pq_sig::{PqPublicKey, PqSignature};
+use crate::predicate::{InvariantId, LpBondAction, PredicateError, TransitionPayload};
 
 /// Goldilocks prime modulus `p = 2^64 - 2^32 + 1`.
 pub const GOLDILOCKS_PRIME: u64 = 0xFFFF_FFFF_0000_0001;
@@ -1018,10 +1020,11 @@ impl ProofBackend for StarkVerifierBackend {
     }
 }
 
-/// Proof-Carrying State Transition submitted by users or AI agents.
+/// Proof-Carrying State Transition (v2) submitted by users or AI agents.
 ///
-/// Notice: NO raw post-quantum signature appears here—only `sig_commitment`, which is
-/// bound inside the verified STARK proof.
+/// Carries `prior_object`, `next_object`, and raw post-quantum authorization signatures
+/// explicitly so every verifier checks signatures, ownership, full commitment binding, and
+/// nullifier derivation directly (until an audited in-circuit PQ STARK prover is integrated).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct TransitionProof {
     /// Governing invariant identifier.
@@ -1032,13 +1035,23 @@ pub struct TransitionProof {
     pub object_id: Digest,
     /// Leaf slot inside the global `StateRoot` accumulator.
     pub leaf_index: u64,
-    /// Prior object commitment.
+    /// Prior state object committed at `prior_commitment`.
+    pub prior_object: StateObject,
+    /// Resulting state object committed at `next_commitment`.
+    pub next_object: StateObject,
+    /// Prior object commitment (must equal `prior_object.commitment()`).
     pub prior_commitment: Digest,
-    /// New object commitment after the transition.
+    /// New object commitment after the transition (must equal `next_object.commitment()`).
     pub next_commitment: Digest,
-    /// Cryptographic nullifier preventing double-spend/replay.
+    /// Cryptographic nullifier preventing double-spend/replay (recomputed from `prior_object`).
     pub nullifier: Nullifier,
-    /// 32-byte commitment to the off-chain verified PQ signature.
+    /// Authorizing post-quantum public key.
+    pub signer_pk: PqPublicKey,
+    /// Post-quantum WOTS+/MSS signature over [`TransitionProof::sign_message`].
+    pub signature: PqSignature,
+    /// Counterparty public key and signature (required iff `ownership == Bilateral`).
+    pub counterparty: Option<(PqPublicKey, PqSignature)>,
+    /// 32-byte commitment to the verified signer PQ signature.
     pub sig_commitment: Digest,
     /// Fee attached to this transition (paid in base fee split on shared path).
     pub fee: u64,
@@ -1046,15 +1059,40 @@ pub struct TransitionProof {
     pub merkle_proof: MerkleProof,
     /// Typed invariant delta checked against the algebraic predicate.
     pub payload: TransitionPayload,
-    /// Goldilocks STARK/FRI proof binding public commitments and execution witness.
+    /// Toy Goldilocks STARK/FRI proof binding public commitments and limb-subtraction trace.
     pub stark_proof: StarkProof,
 }
 
 impl TransitionProof {
+    /// Canonical v2 signing digest over all transition authorization & commitment fields.
+    #[allow(clippy::too_many_arguments)]
+    pub fn sign_message(
+        invariant_id: InvariantId,
+        ownership: OwnershipMode,
+        object_id: &Digest,
+        prior_commitment: &Digest,
+        next_commitment: &Digest,
+        nullifier: &Nullifier,
+        fee: u64,
+    ) -> Digest {
+        domain_hash(
+            b"MOTE:SIGN_TX:V2",
+            &[
+                &invariant_id.as_u32().to_le_bytes(),
+                &[ownership.to_u8()],
+                object_id.as_bytes(),
+                prior_commitment.as_bytes(),
+                next_commitment.as_bytes(),
+                nullifier.digest().as_bytes(),
+                &fee.to_le_bytes(),
+            ],
+        )
+    }
+
     /// Canonical digest identifying this transition inside a block batch Merkle tree.
     pub fn tx_hash(&self) -> Digest {
         domain_hash(
-            b"MOTE:TX:V1",
+            b"MOTE:TX:V2",
             &[
                 &self.invariant_id.as_u32().to_le_bytes(),
                 &[self.ownership.to_u8()],
@@ -1063,6 +1101,7 @@ impl TransitionProof {
                 self.prior_commitment.as_bytes(),
                 self.next_commitment.as_bytes(),
                 self.nullifier.digest().as_bytes(),
+                self.signer_pk.key_hash().as_bytes(),
                 self.sig_commitment.as_bytes(),
                 &self.fee.to_le_bytes(),
                 self.stark_proof.digest().as_bytes(),
@@ -1071,17 +1110,68 @@ impl TransitionProof {
     }
 }
 
-/// Verifies a [`TransitionProof`] against `state_root` using `backend`.
+/// Consensus context enforced during transition verification.
+#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+pub struct VerifyContext {
+    /// Trusted chain epoch enforced on epoch-sensitive predicates (`LpCooldownBond`).
+    pub expected_epoch: Option<u64>,
+    /// Whether `LpBondAction::Slash` is permitted (must be `false` for user transactions).
+    pub allow_lp_slash: bool,
+}
+
+fn encode_payload_prior_next(payload: &TransitionPayload) -> (Vec<u8>, Vec<u8>) {
+    match payload {
+        TransitionPayload::Token { prior, next, .. } => (prior.encode(), next.encode()),
+        TransitionPayload::AmmSwap { prior, next, .. } => (prior.encode(), next.encode()),
+        TransitionPayload::LpBond { prior, next, .. } => (prior.encode(), next.encode()),
+    }
+}
+
+/// Verifies a [`TransitionProof`] with default strict context and no pre-spent nullifiers.
 pub fn verify_transition<B: ProofBackend>(
     tx: &TransitionProof,
     state_root: &Digest,
     backend: &B,
 ) -> Result<(), VerifierError> {
-    // 1. Check Merkle inclusion of the prior state object commitment.
+    let empty = BTreeSet::new();
+    verify_transition_with_context(tx, state_root, &empty, VerifyContext::default(), backend)
+}
+
+/// Verifies a [`TransitionProof`] against `state_root`, `spent_nullifiers`, and [`VerifyContext`].
+pub fn verify_transition_with_context<B: ProofBackend>(
+    tx: &TransitionProof,
+    state_root: &Digest,
+    spent_nullifiers: &BTreeSet<Nullifier>,
+    ctx: VerifyContext,
+    backend: &B,
+) -> Result<(), VerifierError> {
+    // 1. Recompute full StateObject commitments and verify Merkle inclusion in `state_root`.
+    let computed_prior = tx.prior_object.commitment();
+    let computed_next = tx.next_object.commitment();
+    if computed_prior != tx.prior_commitment || computed_next != tx.next_commitment {
+        return Err(VerifierError::PublicInputMismatch(
+            "prior/next commitment does not match full StateObject",
+        ));
+    }
     if tx.merkle_proof.leaf_index != tx.leaf_index
-        || !tx.merkle_proof.verify(&tx.prior_commitment, state_root)
+        || !tx.merkle_proof.verify(&computed_prior, state_root)
     {
         return Err(VerifierError::StateWitnessInvalid);
+    }
+
+    // 2. Verify object identity, ownership mode, invariant id, owner immutability, and version + 1.
+    if tx.prior_object.id != tx.object_id
+        || tx.next_object.id != tx.object_id
+        || tx.prior_object.ownership != tx.ownership
+        || tx.next_object.ownership != tx.ownership
+        || tx.prior_object.invariant_id != tx.invariant_id.as_u32()
+        || tx.next_object.invariant_id != tx.invariant_id.as_u32()
+        || tx.next_object.owner != tx.prior_object.owner
+        || tx.prior_object.version.checked_add(1) != Some(tx.next_object.version)
+    {
+        return Err(VerifierError::PublicInputMismatch(
+            "object metadata mismatch across transition",
+        ));
     }
 
     // Reject zero-delta transitions to prevent identical-commitment nullifier replay.
@@ -1091,21 +1181,142 @@ pub fn verify_transition<B: ProofBackend>(
         ));
     }
 
-    // 2. Check invariant identifier consistency.
+    // 3. Recompute canonical v2 nullifier and reject already-spent nullifiers.
+    let expected_nullifier = Nullifier::derive_for_object(&tx.prior_object);
+    if tx.nullifier != expected_nullifier {
+        return Err(VerifierError::PublicInputMismatch(
+            "nullifier does not match prior StateObject",
+        ));
+    }
+    if spent_nullifiers.contains(&expected_nullifier) {
+        return Err(VerifierError::DuplicateNullifier);
+    }
+
+    // 4. Bind TransitionPayload prior/next strictly to encoded StateObject payloads.
     if tx.payload.invariant_id() != tx.invariant_id {
         return Err(VerifierError::PublicInputMismatch("payload invariant mismatch"));
     }
+    let (prior_enc, next_enc) = encode_payload_prior_next(&tx.payload);
+    if tx.prior_object.payload != prior_enc || tx.next_object.payload != next_enc {
+        return Err(VerifierError::PublicInputMismatch(
+            "transition payload bytes do not match StateObject payloads",
+        ));
+    }
 
-    // 3. Evaluate exact deterministic predicate rule.
+    // 5. Verify post-quantum signature and explicit ownership/authorization rules.
+    let sign_msg = TransitionProof::sign_message(
+        tx.invariant_id,
+        tx.ownership,
+        &tx.object_id,
+        &computed_prior,
+        &computed_next,
+        &expected_nullifier,
+        tx.fee,
+    );
+    let signer_hash = tx.signer_pk.key_hash();
+    tx.signer_pk
+        .verify(&sign_msg, &tx.signature)
+        .map_err(|_| VerifierError::QuorumFailed("invalid transaction PQ signature"))?;
+    let expected_sig_comm = tx.signature.commitment(&signer_hash, &sign_msg);
+    if tx.sig_commitment != expected_sig_comm {
+        return Err(VerifierError::PublicInputMismatch(
+            "sig_commitment does not match verified signature",
+        ));
+    }
+
+    match tx.ownership {
+        OwnershipMode::Owned => {
+            if signer_hash != tx.prior_object.owner {
+                return Err(VerifierError::PublicInputMismatch(
+                    "signer does not own Owned object",
+                ));
+            }
+            if tx.counterparty.is_some() {
+                return Err(VerifierError::PublicInputMismatch(
+                    "unexpected counterparty signature on Owned object",
+                ));
+            }
+        }
+        OwnershipMode::Bilateral => {
+            if signer_hash != tx.prior_object.owner {
+                return Err(VerifierError::PublicInputMismatch(
+                    "primary signer does not own Bilateral object",
+                ));
+            }
+            let Some((cp_pk, cp_sig)) = &tx.counterparty else {
+                return Err(VerifierError::PublicInputMismatch(
+                    "Bilateral transition requires counterparty signature",
+                ));
+            };
+            if cp_pk.key_hash() == signer_hash {
+                return Err(VerifierError::PublicInputMismatch(
+                    "Bilateral counterparty cannot equal primary owner",
+                ));
+            }
+            cp_pk
+                .verify(&sign_msg, cp_sig)
+                .map_err(|_| VerifierError::QuorumFailed("invalid counterparty PQ signature"))?;
+        }
+        OwnershipMode::Shared => {
+            if tx.counterparty.is_some() {
+                return Err(VerifierError::PublicInputMismatch(
+                    "unexpected counterparty signature on Shared object",
+                ));
+            }
+            match &tx.payload {
+                // Any authenticated trader may execute a fee-paying swap satisfying k' >= k.
+                // (Fee/LP share mutations remain rejected inside check_amm_constant_product.)
+                TransitionPayload::AmmSwap { .. } => {}
+                TransitionPayload::Token { .. } => {
+                    if signer_hash != tx.prior_object.owner {
+                        return Err(VerifierError::PublicInputMismatch(
+                            "signer not authorized for Shared Token object",
+                        ));
+                    }
+                }
+                TransitionPayload::LpBond { action, .. } => match action {
+                    LpBondAction::Slash(_) => {
+                        if !ctx.allow_lp_slash {
+                            return Err(VerifierError::PublicInputMismatch(
+                                "LpBondAction::Slash requires consensus slashing authorization",
+                            ));
+                        }
+                    }
+                    LpBondAction::Deposit(_)
+                    | LpBondAction::RequestUnbond(_)
+                    | LpBondAction::FinalizeUnbond(_) => {
+                        if signer_hash != tx.prior_object.owner {
+                            return Err(VerifierError::PublicInputMismatch(
+                                "signer does not own LP bond object",
+                            ));
+                        }
+                    }
+                },
+            }
+        }
+    }
+
+    // 6. Enforce trusted epoch on LP cooldown bond transitions when provided.
+    if let TransitionPayload::LpBond { prior, next, .. } = &tx.payload {
+        if let Some(trusted_epoch) = ctx.expected_epoch {
+            if prior.current_epoch != trusted_epoch || next.current_epoch != trusted_epoch {
+                return Err(VerifierError::PublicInputMismatch(
+                    "LP bond current_epoch does not match trusted chain epoch",
+                ));
+            }
+        }
+    }
+
+    // 7. Evaluate exact deterministic predicate rule.
     tx.payload.check()?;
 
-    // 4. Verify STARK public input bindings match transition envelope.
+    // 8. Verify STARK public input bindings match transition envelope.
     let pi = &tx.stark_proof.public_inputs;
     if pi.invariant_id != tx.invariant_id
-        || pi.prior_commitment != tx.prior_commitment
-        || pi.next_commitment != tx.next_commitment
-        || pi.nullifier != tx.nullifier
-        || pi.sig_commitment != tx.sig_commitment
+        || pi.prior_commitment != computed_prior
+        || pi.next_commitment != computed_next
+        || pi.nullifier != expected_nullifier
+        || pi.sig_commitment != expected_sig_comm
         || pi.fee != tx.fee
     {
         return Err(VerifierError::PublicInputMismatch(
@@ -1113,7 +1324,7 @@ pub fn verify_transition<B: ProofBackend>(
         ));
     }
 
-    // 5. Verify the state limbs committed inside `pub_col0`/`pub_col1` match `tx.payload`.
+    // 9. Verify the state limbs committed inside `pub_col0`/`pub_col1` match `tx.payload`.
     let (exp_c0, exp_c1, exp_c7) = expected_public_columns(&tx.payload);
     if pi.pub_col0 != exp_c0 || pi.pub_col1 != exp_c1 || pi.pub_col7 != exp_c7 {
         return Err(VerifierError::PublicInputMismatch(
@@ -1121,7 +1332,7 @@ pub fn verify_transition<B: ProofBackend>(
         ));
     }
 
-    // 6. Verify the cryptographic STARK/FRI proof.
+    // 10. Verify the toy STARK/FRI proof (does not replace full PQ/hash circuit).
     backend.verify(&tx.stark_proof)
 }
 
@@ -1193,7 +1404,53 @@ pub fn expected_public_columns(
     (c0, c1, c7)
 }
 
-/// Compact folded post-quantum quorum certificate attesting 2/3+ Folder finality.
+/// Canonical vote signing digest for a committee member voting on a block header.
+pub fn vote_sign_message(block_height: u64, block_hash: &Digest, state_root: &Digest) -> Digest {
+    domain_hash(
+        b"MOTE:VOTE:V1",
+        &[
+            &block_height.to_le_bytes(),
+            block_hash.as_bytes(),
+            state_root.as_bytes(),
+        ],
+    )
+}
+
+/// Committed validator entry used to verify quorum certificates and block finality.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct CommitteeMember {
+    /// Stable Folder identifier.
+    pub id: Digest,
+    /// Post-quantum MSS public key.
+    pub public_key: PqPublicKey,
+    /// Consensus weight committed in genesis / chain state.
+    pub weight: u128,
+}
+
+impl CommitteeMember {
+    /// Canonical digest commitment for the validator set Merkle tree.
+    pub fn commitment(&self) -> Digest {
+        domain_hash(
+            b"MOTE:VAL:V1",
+            &[
+                self.id.as_bytes(),
+                self.public_key.key_hash().as_bytes(),
+                &self.weight.to_le_bytes(),
+            ],
+        )
+    }
+}
+
+/// Computes the Merkle root over the committed validator set.
+pub fn committee_root(committee: &[CommitteeMember]) -> Digest {
+    let leaves: Vec<Digest> = committee.iter().map(CommitteeMember::commitment).collect();
+    merkle_root_of_digests(&leaves)
+}
+
+/// Quorum certificate (v2) carrying verifiable WOTS+/MSS vote signatures alongside commitments.
+///
+/// NOTE: Signatures are verified explicitly against the committed validator set until an audited
+/// recursive/in-circuit signature verifier replaces raw `vote_sigs`.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct FoldedQuorumCert {
     /// Finalized block height.
@@ -1202,26 +1459,28 @@ pub struct FoldedQuorumCert {
     pub block_hash: Digest,
     /// Post-block global 32-byte `StateRoot`.
     pub state_root: Digest,
-    /// Merkle root of the active validator set `(folder_id, pk_hash, weight)`.
+    /// Merkle root of the committed active validator set `(folder_id, pk_hash, weight)`.
     pub validator_set_root: Digest,
     /// Identifiers of Folders participating in this quorum.
     pub signer_ids: Vec<Digest>,
-    /// Total active consensus weight `Σ W_i`.
+    /// Verifiable `(folder_id, signature)` pairs aligned with `signer_ids`.
+    pub vote_sigs: Vec<(Digest, PqSignature)>,
+    /// Total active consensus weight `Σ W_i` (always recomputed from committee during verify).
     pub total_weight: u128,
-    /// Weight represented by verified PQ signatures in this certificate.
+    /// Weight represented by verified PQ signatures (always recomputed from committee during verify).
     pub signed_weight: u128,
-    /// Merkle root compressing all verified raw WOTS+/MSS vote signatures.
+    /// Merkle root over verified raw vote signature commitments.
     pub sigs_merkle_root: Digest,
     /// Compact folding digest committing the quorum proof.
     pub fold_commitment: Digest,
 }
 
 impl FoldedQuorumCert {
-    /// Computes the canonical quorum certificate digest.
+    /// Computes the canonical v2 quorum certificate digest.
     pub fn digest(&self) -> Digest {
         let signers_root = merkle_root_of_digests(&self.signer_ids);
         domain_hash(
-            b"MOTE:FQC:V1",
+            b"MOTE:FQC:V2",
             &[
                 &self.block_height.to_le_bytes(),
                 self.block_hash.as_bytes(),
@@ -1236,18 +1495,28 @@ impl FoldedQuorumCert {
         )
     }
 
-    /// Serialized wire size in bytes.
+    /// Serialized wire size in bytes (includes raw vote signatures until in-circuit aggregation).
     pub fn serialized_size(&self) -> usize {
-        8 + 32 * 5 + 16 * 2 + self.signer_ids.len() * 32
+        let sigs_bytes: usize = self
+            .vote_sigs
+            .iter()
+            .map(|(_, s)| 32 + s.serialized_size())
+            .sum();
+        8 + 32 * 5 + 16 * 2 + self.signer_ids.len() * 32 + sigs_bytes
     }
 }
 
-/// Verifies quorum certificate supermajority (`3 * signed_weight >= 2 * total_weight`) and binding.
+/// Verifies quorum certificate against the committed `committee` validator set:
+/// - checks `committee_root(committee) == qc.validator_set_root`
+/// - recomputes `total_weight` and `signed_weight` strictly from `committee`
+/// - verifies every individual WOTS+/MSS vote signature against `committee` public keys
+/// - checks `3 * signed_weight >= 2 * total_weight`, `sigs_merkle_root`, and `fold_commitment`.
 pub fn verify_quorum_cert(
     qc: &FoldedQuorumCert,
     expected_height: u64,
     expected_block_hash: &Digest,
     expected_state_root: &Digest,
+    committee: &[CommitteeMember],
 ) -> Result<(), VerifierError> {
     if qc.block_height != expected_height
         || qc.block_hash != *expected_block_hash
@@ -1255,28 +1524,81 @@ pub fn verify_quorum_cert(
     {
         return Err(VerifierError::QuorumFailed("QC header mismatch"));
     }
-    if qc.total_weight == 0 || qc.signer_ids.is_empty() {
-        return Err(VerifierError::QuorumFailed("empty quorum"));
+    if committee.is_empty() {
+        return Err(VerifierError::QuorumFailed("empty validator committee"));
     }
-    let mut seen_signers = std::collections::BTreeSet::new();
-    for sid in &qc.signer_ids {
-        if !seen_signers.insert(sid) {
+    let mut val_map: BTreeMap<Digest, &CommitteeMember> = BTreeMap::new();
+    let mut expected_total_weight: u128 = 0;
+    for member in committee {
+        if val_map.insert(member.id, member).is_some() {
+            return Err(VerifierError::QuorumFailed("duplicate member in committee"));
+        }
+        expected_total_weight = expected_total_weight
+            .checked_add(member.weight)
+            .ok_or(VerifierError::QuorumFailed("committee weight overflow"))?;
+    }
+    if expected_total_weight == 0 {
+        return Err(VerifierError::QuorumFailed("zero total committee weight"));
+    }
+    let expected_val_root = committee_root(committee);
+    if qc.validator_set_root != expected_val_root {
+        return Err(VerifierError::QuorumFailed("validator_set_root mismatch"));
+    }
+    if qc.total_weight != expected_total_weight {
+        return Err(VerifierError::QuorumFailed("total_weight does not match committee"));
+    }
+    if qc.signer_ids.is_empty() || qc.signer_ids.len() != qc.vote_sigs.len() {
+        return Err(VerifierError::QuorumFailed("missing or misaligned vote signatures"));
+    }
+
+    let vote_msg = vote_sign_message(expected_height, expected_block_hash, expected_state_root);
+    let mut seen_signers = BTreeSet::new();
+    let mut recomputed_signed: u128 = 0;
+    let mut sig_commitments = Vec::with_capacity(qc.vote_sigs.len());
+
+    for (sid, (sig_id, sig)) in qc.signer_ids.iter().zip(&qc.vote_sigs) {
+        if sid != sig_id {
+            return Err(VerifierError::QuorumFailed("signer_id / vote_sig order mismatch"));
+        }
+        if !seen_signers.insert(*sid) {
             return Err(VerifierError::QuorumFailed("duplicate signer_id in QC"));
         }
+        let member = val_map
+            .get(sid)
+            .ok_or(VerifierError::QuorumFailed("unknown signer in QC"))?;
+        if member.weight == 0 {
+            return Err(VerifierError::QuorumFailed("zero-weight signer in QC"));
+        }
+        member
+            .public_key
+            .verify(&vote_msg, sig)
+            .map_err(|_| VerifierError::QuorumFailed("invalid vote PQ signature in QC"))?;
+        sig_commitments.push(sig.commitment(&member.public_key.key_hash(), &vote_msg));
+        recomputed_signed = recomputed_signed
+            .checked_add(member.weight)
+            .ok_or(VerifierError::QuorumFailed("signed weight overflow"))?;
     }
-    if qc.signed_weight > qc.total_weight {
+
+    if qc.signed_weight != recomputed_signed {
+        return Err(VerifierError::QuorumFailed("signed_weight does not match verified votes"));
+    }
+    if recomputed_signed > expected_total_weight {
         return Err(VerifierError::QuorumFailed("signed weight exceeds total weight"));
     }
-    let lhs = crate::predicate::u256_mul(qc.signed_weight, 3);
-    let rhs = crate::predicate::u256_mul(qc.total_weight, 2);
+    let lhs = crate::predicate::u256_mul(recomputed_signed, 3);
+    let rhs = crate::predicate::u256_mul(expected_total_weight, 2);
     if lhs < rhs {
         return Err(VerifierError::QuorumFailed(
             "insufficient quorum weight (< 2/3 supermajority)",
         ));
     }
+    let expected_sigs_root = merkle_root_of_digests(&sig_commitments);
+    if qc.sigs_merkle_root != expected_sigs_root {
+        return Err(VerifierError::QuorumFailed("sigs_merkle_root mismatch"));
+    }
     let signers_root = merkle_root_of_digests(&qc.signer_ids);
     let expected_fold = domain_hash(
-        b"MOTE:QC_FOLD:V1",
+        b"MOTE:QC_FOLD:V2",
         &[
             &qc.block_height.to_le_bytes(),
             qc.block_hash.as_bytes(),
@@ -1284,8 +1606,8 @@ pub fn verify_quorum_cert(
             qc.validator_set_root.as_bytes(),
             signers_root.as_bytes(),
             qc.sigs_merkle_root.as_bytes(),
-            &qc.signed_weight.to_le_bytes(),
-            &qc.total_weight.to_le_bytes(),
+            &recomputed_signed.to_le_bytes(),
+            &expected_total_weight.to_le_bytes(),
         ],
     );
     if qc.fold_commitment != expected_fold {
@@ -1294,7 +1616,7 @@ pub fn verify_quorum_cert(
     Ok(())
 }
 
-/// Constant-size folded block proof envelope enabling a stateless ~100 KB full node.
+/// Constant-size header + folding proof envelope (carrying verifiable QC signatures in v2).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct BlockProof {
     /// Block height (`0` = genesis).
@@ -1315,17 +1637,17 @@ pub struct BlockProof {
     pub total_txs: u64,
     /// Rolling nullifier accumulator root.
     pub nullifier_accumulator_root: Digest,
-    /// Post-quantum folded quorum certificate finalizing this block.
+    /// Post-quantum quorum certificate finalizing this block.
     pub quorum_cert: FoldedQuorumCert,
-    /// STARK/FRI proof attesting valid folding of `prev_block_proof_hash` and the batch.
+    /// Toy STARK/FRI proof committing `prev_block_proof_hash` and `batch_merkle_root`.
     pub folding_proof: StarkProof,
 }
 
 impl BlockProof {
-    /// Canonical header hash signed by Folders in `quorum_cert`.
+    /// Canonical v2 header hash signed by Folders in `quorum_cert`.
     pub fn header_hash(&self) -> Digest {
         domain_hash(
-            b"MOTE:BLK:V1",
+            b"MOTE:BLK:V2",
             &[
                 &self.height.to_le_bytes(),
                 self.genesis_root.as_bytes(),
@@ -1340,10 +1662,10 @@ impl BlockProof {
         )
     }
 
-    /// Canonical digest identifying this `BlockProof` for the next fold step.
+    /// Canonical v2 digest identifying this `BlockProof` for the next fold step.
     pub fn proof_hash(&self) -> Digest {
         domain_hash(
-            b"MOTE:BLK_PROOF:V1",
+            b"MOTE:BLK_PROOF:V2",
             &[
                 self.header_hash().as_bytes(),
                 self.quorum_cert.digest().as_bytes(),
@@ -1352,7 +1674,7 @@ impl BlockProof {
         )
     }
 
-    /// Serialized wire size in bytes of the constant-size tip envelope.
+    /// Serialized wire size in bytes of the tip envelope (includes QC vote signatures in v2).
     pub fn tip_size_bytes(&self) -> usize {
         8 * 3 + 32 * 6 + self.quorum_cert.serialized_size() + self.folding_proof.folded_envelope_size()
     }
@@ -1363,11 +1685,14 @@ impl BlockProof {
     }
 }
 
-/// Verifies a folded [`BlockProof`] (optionally against a known previous block proof digest/root).
+/// Verifies a [`BlockProof`] strictly against `expected_genesis`, `expected_prev`, and `committee`.
+///
+/// Non-genesis blocks (`height > 0`) MUST supply `expected_prev = Some((prev_h, prev_state, prev_hash))`.
 pub fn verify_block_proof<B: ProofBackend>(
     block: &BlockProof,
     expected_genesis: &Digest,
     expected_prev: Option<(u64, &Digest, &Digest)>,
+    committee: &[CommitteeMember],
     backend: &B,
 ) -> Result<(), VerifierError> {
     if block.genesis_root != *expected_genesis {
@@ -1396,10 +1721,14 @@ pub fn verify_block_proof<B: ProofBackend>(
         if block.total_txs != block.block_txs {
             return Err(VerifierError::BlockLinkageInvalid("genesis total_txs != block_txs"));
         }
+    } else {
+        return Err(VerifierError::BlockLinkageInvalid(
+            "non-genesis block requires exact expected_prev parent linkage",
+        ));
     }
 
     let header = block.header_hash();
-    verify_quorum_cert(&block.quorum_cert, block.height, &header, &block.state_root)?;
+    verify_quorum_cert(&block.quorum_cert, block.height, &header, &block.state_root, committee)?;
 
     let pi = &block.folding_proof.public_inputs;
     if pi.invariant_id != InvariantId::FoldingStep {
@@ -1454,6 +1783,58 @@ pub fn verify_block_proof<B: ProofBackend>(
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+    use crate::pq_sig::PqKeypair;
+
+    fn make_signed_qc(
+        height: u64,
+        header: Digest,
+        root: Digest,
+        committee: &[CommitteeMember],
+        signers: &mut [(usize, &mut PqKeypair)],
+    ) -> FoldedQuorumCert {
+        let val_root = committee_root(committee);
+        let total_weight: u128 = committee.iter().map(|m| m.weight).sum();
+        let vote_msg = vote_sign_message(height, &header, &root);
+        let mut signer_ids = Vec::new();
+        let mut vote_sigs = Vec::new();
+        let mut sig_comms = Vec::new();
+        let mut signed_weight = 0u128;
+        for (idx, kp) in signers {
+            let member = &committee[*idx];
+            let sig = kp.sign(&vote_msg).unwrap();
+            sig_comms.push(sig.commitment(&member.public_key.key_hash(), &vote_msg));
+            signer_ids.push(member.id);
+            vote_sigs.push((member.id, sig));
+            signed_weight += member.weight;
+        }
+        let signers_root = merkle_root_of_digests(&signer_ids);
+        let sigs_root = merkle_root_of_digests(&sig_comms);
+        let fold_commitment = domain_hash(
+            b"MOTE:QC_FOLD:V2",
+            &[
+                &height.to_le_bytes(),
+                header.as_bytes(),
+                root.as_bytes(),
+                val_root.as_bytes(),
+                signers_root.as_bytes(),
+                sigs_root.as_bytes(),
+                &signed_weight.to_le_bytes(),
+                &total_weight.to_le_bytes(),
+            ],
+        );
+        FoldedQuorumCert {
+            block_height: height,
+            block_hash: header,
+            state_root: root,
+            validator_set_root: val_root,
+            signer_ids,
+            vote_sigs,
+            total_weight,
+            signed_weight,
+            sigs_merkle_root: sigs_root,
+            fold_commitment,
+        }
+    }
 
     #[test]
     fn goldilocks_field_arithmetic_and_roots() {
@@ -1493,65 +1874,57 @@ mod tests {
     }
 
     #[test]
-    fn quorum_cert_rejects_under_two_thirds() {
+    fn quorum_cert_verifies_committee_weights_and_pq_signatures() {
+        let mut kp1 = PqKeypair::from_seed([0x11u8; 32], 3).unwrap();
+        let mut kp2 = PqKeypair::from_seed([0x22u8; 32], 3).unwrap();
+        let mut kp3 = PqKeypair::from_seed([0x33u8; 32], 3).unwrap();
+        let committee = vec![
+            CommitteeMember {
+                id: domain_hash(b"F", &[b"1"]),
+                public_key: kp1.public_key(),
+                weight: 34,
+            },
+            CommitteeMember {
+                id: domain_hash(b"F", &[b"2"]),
+                public_key: kp2.public_key(),
+                weight: 33,
+            },
+            CommitteeMember {
+                id: domain_hash(b"F", &[b"3"]),
+                public_key: kp3.public_key(),
+                weight: 33,
+            },
+        ];
         let header = domain_hash(b"H", &[b"1"]);
         let root = domain_hash(b"R", &[b"1"]);
-        let vroot = domain_hash(b"V", &[b"1"]);
-        let sroot = domain_hash(b"S", &[b"1"]);
-        let signer = domain_hash(b"F", &[b"1"]);
-        let signers_root = merkle_root_of_digests(&[signer]);
-        let fold = domain_hash(
-            b"MOTE:QC_FOLD:V1",
-            &[
-                &1u64.to_le_bytes(),
-                header.as_bytes(),
-                root.as_bytes(),
-                vroot.as_bytes(),
-                signers_root.as_bytes(),
-                sroot.as_bytes(),
-                &66u128.to_le_bytes(),
-                &100u128.to_le_bytes(),
-            ],
-        );
-        let qc = FoldedQuorumCert {
-            block_height: 1,
-            block_hash: header,
-            state_root: root,
-            validator_set_root: vroot,
-            signer_ids: vec![signer],
-            total_weight: 100,
-            signed_weight: 66,
-            sigs_merkle_root: sroot,
-            fold_commitment: fold,
-        };
-        assert!(verify_quorum_cert(&qc, 1, &header, &root).is_err());
 
-        // 67 / 100 passes.
-        let fold_ok = domain_hash(
-            b"MOTE:QC_FOLD:V1",
-            &[
-                &1u64.to_le_bytes(),
-                header.as_bytes(),
-                root.as_bytes(),
-                vroot.as_bytes(),
-                signers_root.as_bytes(),
-                sroot.as_bytes(),
-                &67u128.to_le_bytes(),
-                &100u128.to_le_bytes(),
-            ],
-        );
-        let qc_ok = FoldedQuorumCert {
-            signed_weight: 67,
-            fold_commitment: fold_ok,
-            ..qc
-        };
-        assert!(verify_quorum_cert(&qc_ok, 1, &header, &root).is_ok());
+        // 66 / 100 (< 2/3) must fail.
+        let qc_low = make_signed_qc(1, header, root, &committee, &mut [(1, &mut kp2), (2, &mut kp3)]);
+        assert!(verify_quorum_cert(&qc_low, 1, &header, &root, &committee).is_err());
 
-        // Duplicate signer_ids must be rejected.
-        let qc_dup = FoldedQuorumCert {
-            signer_ids: vec![signer, signer],
-            ..qc_ok
-        };
-        assert!(verify_quorum_cert(&qc_dup, 1, &header, &root).is_err());
+        // 67 / 100 (>= 2/3) with real signatures passes.
+        let qc_ok = make_signed_qc(1, header, root, &committee, &mut [(0, &mut kp1), (1, &mut kp2)]);
+        assert!(verify_quorum_cert(&qc_ok, 1, &header, &root, &committee).is_ok());
+
+        // Tampered signature must fail.
+        let mut qc_bad_sig = qc_ok.clone();
+        qc_bad_sig.vote_sigs[0].1.wots_sig[0][0] ^= 0xFF;
+        assert!(verify_quorum_cert(&qc_bad_sig, 1, &header, &root, &committee).is_err());
+
+        // Self-declared inflated weights must fail.
+        let mut qc_fake_w = qc_ok.clone();
+        qc_fake_w.signed_weight = 100;
+        assert!(verify_quorum_cert(&qc_fake_w, 1, &header, &root, &committee).is_err());
+
+        // Wrong committee must fail.
+        let mut other_committee = committee.clone();
+        other_committee[2].weight = 50;
+        assert!(verify_quorum_cert(&qc_ok, 1, &header, &root, &other_committee).is_err());
+
+        // Duplicate signer_ids must fail.
+        let mut qc_dup = qc_ok;
+        qc_dup.signer_ids.push(committee[0].id);
+        qc_dup.vote_sigs.push(qc_dup.vote_sigs[0].clone());
+        assert!(verify_quorum_cert(&qc_dup, 1, &header, &root, &committee).is_err());
     }
 }

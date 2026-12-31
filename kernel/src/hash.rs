@@ -522,13 +522,33 @@ fn hex_nibble(b: u8) -> Result<u8, HashError> {
 pub struct Nullifier(pub Digest);
 
 impl Nullifier {
-    /// Derives a deterministic nullifier from owner public-key hash, object id, and nonce/version.
-    pub fn derive(owner_pk_hash: &Digest, object_id: &Digest, version: u64) -> Self {
+    /// Derives a deterministic v2 nullifier from ownership mode, owner public-key hash,
+    /// object id, and monotonic object version.
+    pub fn derive_v2(
+        ownership: OwnershipMode,
+        owner_pk_hash: &Digest,
+        object_id: &Digest,
+        version: u64,
+    ) -> Self {
+        let mode = [ownership.to_u8()];
         let ver = version.to_le_bytes();
         Self(domain_hash(
-            b"MOTE:NULL:V1",
-            &[owner_pk_hash.as_bytes(), object_id.as_bytes(), &ver],
+            b"MOTE:NULL:V2",
+            &[&mode, owner_pk_hash.as_bytes(), object_id.as_bytes(), &ver],
         ))
+    }
+
+    /// Derives the canonical nullifier directly from a [`StateObject`].
+    ///
+    /// Uses `object.owner` (rather than an arbitrary caller key) so two different traders
+    /// targeting the same shared object version always map to the same nullifier.
+    pub fn derive_for_object(object: &StateObject) -> Self {
+        Self::derive_v2(object.ownership, &object.owner, &object.id, object.version)
+    }
+
+    /// Legacy v2 helper defaulting to `Owned` mode (call [`Self::derive_for_object`] when available).
+    pub fn derive(owner_pk_hash: &Digest, object_id: &Digest, version: u64) -> Self {
+        Self::derive_v2(OwnershipMode::Owned, owner_pk_hash, object_id, version)
     }
 
     /// Returns the underlying digest.

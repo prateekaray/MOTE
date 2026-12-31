@@ -21,7 +21,8 @@ pub use predicate::{
     TransitionPayload, COOLDOWN_EPOCHS,
 };
 pub use verifier::{
-    BlockProof, FoldedQuorumCert, Fp, ProofBackend, StarkProof, StarkPublicInputs,
-    StarkVerifierBackend, TransitionProof, VerifierError, verify_block_proof, verify_quorum_cert,
-    verify_transition,
+    committee_root, verify_block_proof, verify_quorum_cert, verify_transition,
+    verify_transition_with_context, vote_sign_message, BlockProof, CommitteeMember,
+    FoldedQuorumCert, Fp, ProofBackend, StarkProof, StarkPublicInputs, StarkVerifierBackend,
+    TransitionProof, VerifierError, VerifyContext,
 };
