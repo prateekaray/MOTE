@@ -2,11 +2,13 @@
 
 **Invariants are Law.** · **`v0.2.0-testnet` (`mote-testnet-0`)**
 
-> **Note:** The hosted web app ([mote-fawn.vercel.app](https://mote-fawn.vercel.app)) is the **browser verifier and interactive testnet client** (`web/` + `mote-wasm`). For the native Rust node, see [github.com/prateekaray/mote-node](https://github.com/prateekaray/mote-node).
+> **WARNING — INSECURE RESEARCH CODE:** This repository is an **insecure, unaudited research prototype**. Do **not** expose it to untrusted networks, do **not** run it with real keys, and do **not** use real funds. Known unfixed security defects include deterministic string-derived keys, unpersisted OTS leaf indices, unverified quorum certificates and transaction signatures, unauthenticated P2P framing (labeled `quic-v1` over TCP), and a non-production toy STARK with low query security. RPC and P2P default to `127.0.0.1`, and `/intent` and `/bond` are disabled (`501`) pending authentication.
 
-Mote is a post-quantum, stateless blockchain protocol that deletes the on-chain virtual machine. Instead of deploying imperative bytecode that thousands of validators blindly re-execute, Mote contracts are pure **Lean 4 mathematical invariants**. Users and AI agents execute logic locally off-chain and submit tiny, hash-based STARK proofs showing their state transition obeys every touched invariant.
+> **Note:** The hosted web app ([mote-fawn.vercel.app](https://mote-fawn.vercel.app)) is the **browser demo / interactive testnet client** (`web/` + `mote-wasm`). For the native Rust node, see [github.com/prateekaray/mote-node](https://github.com/prateekaray/mote-node).
 
-> **Release Status:** `v0.2.0-testnet` (**Testnet-0**). Real multi-node P2P networking, persistent stateless storage, HTTP/WebSocket RPC + faucet, live adversarial slashing, and a 5-node Docker devnet. Experimental research software — do not use with real funds.
+Mote is an experimental blockchain protocol prototype exploring declarative **Lean 4 invariants** in place of an on-chain VM, off-chain proof-carrying transitions, and Proof-of-Folding consensus.
+
+> **Release Status:** `v0.2.0-testnet` (**Testnet-0**). Insecure research code under active remediation. Do not use in production or with real funds.
 
 ## Why Mote?
 
