@@ -8,7 +8,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use mote_kernel::hash::{domain_hash, Digest, Nullifier, OwnershipMode, StateObject};
+use mote_kernel::hash::{
+    chain_id_hash, domain_hash, Digest, Nullifier, OwnershipMode, StateObject, DEFAULT_CHAIN_ID,
+};
 use mote_kernel::pq_sig::{PqError, PqPublicKey, PqSignature};
 use mote_kernel::predicate::{PredicateError, TransitionPayload};
 
@@ -21,8 +23,10 @@ pub enum CausalError {
     DoubleSpend(Nullifier),
     /// Signer public key does not match the object owner commitment.
     UnauthorizedOwner,
-    /// Bilateral transition requires a valid counterparty signature.
+    /// Bilateral transition requires the pinned counterparty signature.
     MissingCounterpartySignature,
+    /// Bilateral counterparty key did not match the counterparty pinned in the object.
+    WrongCounterparty,
     /// Post-quantum signature verification failed.
     InvalidSignature(PqError),
     /// State invariant predicate rejected the transition.
@@ -41,6 +45,9 @@ impl fmt::Display for CausalError {
             Self::UnauthorizedOwner => write!(f, "signer does not own this object"),
             Self::MissingCounterpartySignature => {
                 write!(f, "bilateral transfer requires counterparty signature")
+            }
+            Self::WrongCounterparty => {
+                write!(f, "counterparty key does not match StateObject.counterparty")
             }
             Self::InvalidSignature(e) => write!(f, "invalid PQ signature: {e}"),
             Self::Predicate(e) => write!(f, "invariant predicate rejected transfer: {e}"),
@@ -71,15 +78,18 @@ pub struct CausalTransfer {
 }
 
 impl CausalTransfer {
-    /// Canonical message signed by the owner (and counterparty for bilateral objects).
-    pub fn sign_message(
+    /// Canonical v2 message signed by the owner (and counterparty for bilateral objects),
+    /// bound to `chain_id_hash`.
+    pub fn sign_message_for_chain(
+        chain_id_hash: &Digest,
         prior_object: &StateObject,
         next_object: &StateObject,
         nullifier: &Nullifier,
     ) -> Digest {
         domain_hash(
-            b"MOTE:CAUSAL:V1",
+            b"MOTE:CAUSAL:V2",
             &[
+                chain_id_hash.as_bytes(),
                 prior_object.id.as_bytes(),
                 &prior_object.commitment().0,
                 &next_object.commitment().0,
@@ -88,9 +98,33 @@ impl CausalTransfer {
         )
     }
 
-    /// Returns the signing digest for this transfer.
+    /// Canonical message signed using `DEFAULT_CHAIN_ID`.
+    pub fn sign_message(
+        prior_object: &StateObject,
+        next_object: &StateObject,
+        nullifier: &Nullifier,
+    ) -> Digest {
+        Self::sign_message_for_chain(
+            &chain_id_hash(DEFAULT_CHAIN_ID),
+            prior_object,
+            next_object,
+            nullifier,
+        )
+    }
+
+    /// Returns the signing digest for `chain_id_hash`.
+    pub fn message_for_chain(&self, chain_id_hash: &Digest) -> Digest {
+        Self::sign_message_for_chain(
+            chain_id_hash,
+            &self.prior_object,
+            &self.next_object,
+            &self.nullifier,
+        )
+    }
+
+    /// Returns the signing digest for `DEFAULT_CHAIN_ID`.
     pub fn message(&self) -> Digest {
-        Self::sign_message(&self.prior_object, &self.next_object, &self.nullifier)
+        self.message_for_chain(&chain_id_hash(DEFAULT_CHAIN_ID))
     }
 }
 
@@ -126,6 +160,22 @@ impl CausalFastPath {
         if !object.ownership.uses_fast_path() {
             return Err(CausalError::SharedObjectNotAllowed);
         }
+        match object.ownership {
+            OwnershipMode::Bilateral => {
+                let Some(cp) = object.counterparty else {
+                    return Err(CausalError::MissingCounterpartySignature);
+                };
+                if cp == object.owner {
+                    return Err(CausalError::WrongCounterparty);
+                }
+            }
+            OwnershipMode::Owned => {
+                if object.counterparty.is_some() {
+                    return Err(CausalError::WrongCounterparty);
+                }
+            }
+            OwnershipMode::Shared => return Err(CausalError::SharedObjectNotAllowed),
+        }
         if self.live_objects.contains_key(&object.id) {
             return Err(CausalError::StaleObjectVersion);
         }
@@ -150,14 +200,24 @@ impl CausalFastPath {
         {
             return Err(CausalError::SharedObjectNotAllowed);
         }
+        if matches!(tx.payload, TransitionPayload::AmmSwap { .. }) {
+            return Err(CausalError::Predicate(
+                mote_kernel::predicate::PredicateError::AmmViolation(
+                    "AMM swaps disabled until atomic multi-object asset settlement is implemented",
+                ),
+            ));
+        }
 
         if self.spent_nullifiers.contains(&tx.nullifier) {
             return Err(CausalError::DoubleSpend(tx.nullifier));
         }
 
         let owner_hash = tx.owner_pk.key_hash();
-        if tx.prior_object.owner != owner_hash {
+        if tx.prior_object.owner != owner_hash || tx.next_object.owner != tx.prior_object.owner {
             return Err(CausalError::UnauthorizedOwner);
+        }
+        if tx.next_object.counterparty != tx.prior_object.counterparty {
+            return Err(CausalError::WrongCounterparty);
         }
 
         let expected_nullifier = Nullifier::derive_for_object(&tx.prior_object);
@@ -218,6 +278,10 @@ impl CausalFastPath {
             .map_err(CausalError::InvalidSignature)?;
 
         if tx.prior_object.ownership == OwnershipMode::Bilateral {
+            let expected_cp = tx
+                .prior_object
+                .counterparty
+                .ok_or(CausalError::MissingCounterpartySignature)?;
             let (cp_pk, cp_sig) = tx
                 .counterparty
                 .as_ref()
@@ -225,9 +289,14 @@ impl CausalFastPath {
             if cp_pk.key_hash() == owner_hash {
                 return Err(CausalError::UnauthorizedOwner);
             }
+            if cp_pk.key_hash() != expected_cp {
+                return Err(CausalError::WrongCounterparty);
+            }
             cp_pk
                 .verify(&msg, cp_sig)
                 .map_err(CausalError::InvalidSignature)?;
+        } else if tx.prior_object.counterparty.is_some() || tx.counterparty.is_some() {
+            return Err(CausalError::WrongCounterparty);
         }
 
         tx.payload.check().map_err(CausalError::Predicate)?;
@@ -279,6 +348,7 @@ mod tests {
         let prior_obj = StateObject {
             id: domain_hash(b"OBJ", &[b"p2p-wallet"]),
             owner: pk.key_hash(),
+            counterparty: None,
             invariant_id: InvariantId::TokenConservation.as_u32(),
             ownership: OwnershipMode::Owned,
             version: 0,
@@ -330,6 +400,7 @@ mod tests {
         let shared = StateObject {
             id: domain_hash(b"OBJ", &[b"shared"]),
             owner: pk.key_hash(),
+            counterparty: None,
             invariant_id: InvariantId::TokenConservation.as_u32(),
             ownership: OwnershipMode::Shared,
             version: 0,
@@ -364,6 +435,7 @@ mod tests {
     #[test]
     fn causal_rejects_unregistered_object_and_bilateral_self_sign() {
         let mut kp = PqKeypair::from_seed([0x66u8; 32], 3).unwrap();
+        let bob = PqKeypair::from_seed([0x67u8; 32], 3).unwrap();
         let pk = kp.public_key();
         let prior_state = TokenState {
             balance_a: 100,
@@ -378,6 +450,7 @@ mod tests {
         let prior_obj = StateObject {
             id: domain_hash(b"OBJ", &[b"unreg"]),
             owner: pk.key_hash(),
+            counterparty: Some(bob.key_hash()),
             invariant_id: InvariantId::TokenConservation.as_u32(),
             ownership: OwnershipMode::Bilateral,
             version: 0,
@@ -413,5 +486,100 @@ mod tests {
         // Even once registered, bilateral self-signature must be rejected.
         fp.register_object(&prior_obj).unwrap();
         assert_eq!(fp.process_transfer(&tx), Err(CausalError::UnauthorizedOwner));
+    }
+
+    #[test]
+    fn item4_bilateral_rejects_unpinned_counterparty() {
+        let mut alice = PqKeypair::from_seed([0xA1u8; 32], 3).unwrap();
+        let mut bob = PqKeypair::from_seed([0xC3u8; 32], 3).unwrap();
+        let mut mallory = PqKeypair::from_seed([0xB2u8; 32], 3).unwrap();
+        let alice_pk = alice.public_key();
+        let bob_pk = bob.public_key();
+        let mallory_pk = mallory.public_key();
+        let prior_state = TokenState {
+            balance_a: 100,
+            balance_b: 0,
+            total_supply: 100,
+        };
+        let next_state = TokenState {
+            balance_a: 70,
+            balance_b: 30,
+            total_supply: 100,
+        };
+        // Missing counterparty on Bilateral object must be rejected at registration.
+        let missing_cp = StateObject {
+            id: domain_hash(b"OBJ", &[b"bilat-missing"]),
+            owner: alice_pk.key_hash(),
+            counterparty: None,
+            invariant_id: InvariantId::TokenConservation.as_u32(),
+            ownership: OwnershipMode::Bilateral,
+            version: 0,
+            payload: prior_state.encode(),
+        };
+        let mut fp = CausalFastPath::new();
+        assert_eq!(
+            fp.register_object(&missing_cp),
+            Err(CausalError::MissingCounterpartySignature)
+        );
+
+        let prior_obj = StateObject {
+            id: domain_hash(b"OBJ", &[b"bilat-pin"]),
+            owner: alice_pk.key_hash(),
+            counterparty: Some(bob_pk.key_hash()),
+            invariant_id: InvariantId::TokenConservation.as_u32(),
+            ownership: OwnershipMode::Bilateral,
+            version: 0,
+            payload: prior_state.encode(),
+        };
+        let next_obj = StateObject {
+            version: 1,
+            payload: next_state.encode(),
+            ..prior_obj.clone()
+        };
+        let nullifier = Nullifier::derive_for_object(&prior_obj);
+        let msg = CausalTransfer::sign_message(&prior_obj, &next_obj, &nullifier);
+        let sig_a = alice.sign(&msg).unwrap();
+        let sig_m = mallory.sign(&msg).unwrap();
+        let sig_b = bob.sign(&msg).unwrap();
+        let bad_tx = CausalTransfer {
+            prior_object: prior_obj.clone(),
+            next_object: next_obj.clone(),
+            payload: TransitionPayload::Token {
+                prior: prior_state,
+                next: next_state,
+                fee_burned: 0,
+            },
+            nullifier,
+            owner_pk: alice_pk,
+            owner_sig: sig_a.clone(),
+            counterparty: Some((mallory_pk, sig_m)),
+        };
+        fp.register_object(&prior_obj).unwrap();
+        assert_eq!(fp.process_transfer(&bad_tx), Err(CausalError::WrongCounterparty));
+
+        // Mutating counterparty across transition must fail.
+        let mut mutated_next = next_obj.clone();
+        mutated_next.counterparty = Some(mallory_pk.key_hash());
+        let mut_tx = CausalTransfer {
+            next_object: mutated_next,
+            ..bad_tx.clone()
+        };
+        assert_eq!(fp.process_transfer(&mut_tx), Err(CausalError::WrongCounterparty));
+
+        // Pinned Bob co-signing succeeds.
+        let ok_tx = CausalTransfer {
+            prior_object: prior_obj,
+            next_object: next_obj,
+            payload: TransitionPayload::Token {
+                prior: prior_state,
+                next: next_state,
+                fee_burned: 0,
+            },
+            nullifier,
+            owner_pk: alice_pk,
+            owner_sig: sig_a,
+            counterparty: Some((bob_pk, sig_b)),
+        };
+        assert!(fp.process_transfer(&ok_tx).is_ok());
     }
 }

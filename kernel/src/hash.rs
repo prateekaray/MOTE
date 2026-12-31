@@ -591,6 +591,14 @@ impl OwnershipMode {
     }
 }
 
+/// Canonical default chain identifier (`mote-testnet-0`).
+pub const DEFAULT_CHAIN_ID: &str = "mote-testnet-0";
+
+/// Computes a canonical domain-separated 32-byte hash for a protocol `chain_id`.
+pub fn chain_id_hash(chain_id: &str) -> Digest {
+    domain_hash(b"MOTE:CHAIN_ID:V1", &[chain_id.as_bytes()])
+}
+
 /// A stateless object held locally by users/agents and committed inside `StateRoot`.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct StateObject {
@@ -598,6 +606,8 @@ pub struct StateObject {
     pub id: Digest,
     /// 32-byte hash of the owning post-quantum public key.
     pub owner: Digest,
+    /// Required counterparty public-key hash (`Some` iff `ownership == Bilateral`).
+    pub counterparty: Option<Digest>,
     /// Numeric identifier of the governing invariant predicate.
     pub invariant_id: u32,
     /// Consensus path classification.
@@ -609,16 +619,22 @@ pub struct StateObject {
 }
 
 impl StateObject {
-    /// Computes the canonical 32-byte BLAKE3 commitment for this object.
+    /// Computes the canonical 32-byte BLAKE3 commitment for this object (`MOTE:OBJ:V2`).
     pub fn commitment(&self) -> Digest {
         let inv = self.invariant_id.to_le_bytes();
         let mode = [self.ownership.to_u8()];
         let ver = self.version.to_le_bytes();
+        let (cp_tag, cp_bytes): ([u8; 1], &[u8]) = match &self.counterparty {
+            Some(cp) => ([1], cp.as_bytes()),
+            None => ([0], &[]),
+        };
         domain_hash(
-            b"MOTE:OBJ:V1",
+            b"MOTE:OBJ:V2",
             &[
                 self.id.as_bytes(),
                 self.owner.as_bytes(),
+                &cp_tag,
+                cp_bytes,
                 &inv,
                 &mode,
                 &ver,

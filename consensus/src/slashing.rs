@@ -90,6 +90,12 @@ impl EquivocationEvidence {
         if self.vote_a.block_height != self.height || self.vote_b.block_height != self.height {
             return Err(SlashError::InvalidEquivocation("height mismatch"));
         }
+        if self.vote_a.chain_id_hash != self.vote_b.chain_id_hash {
+            return Err(SlashError::InvalidEquivocation("chain_id mismatch"));
+        }
+        if self.vote_a.view != self.vote_b.view || self.vote_a.phase != self.vote_b.phase {
+            return Err(SlashError::InvalidEquivocation("view or phase mismatch"));
+        }
         if self.vote_a.block_hash == self.vote_b.block_hash
             && self.vote_a.state_root == self.vote_b.state_root
         {
@@ -460,19 +466,31 @@ mod tests {
         let bh = domain_hash(b"B", &[b"same-hash"]);
         let sr1 = domain_hash(b"SR", &[b"1"]);
         let sr2 = domain_hash(b"SR", &[b"2"]);
+        let ch = mote_kernel::hash::chain_id_hash(mote_kernel::hash::DEFAULT_CHAIN_ID);
+        let phase = mote_kernel::verifier::VotePhase::Prepare;
         let va = FolderVote {
+            chain_id_hash: ch,
             folder_id: fid,
             block_height: 7,
+            view: 0,
+            phase,
             block_hash: bh,
             state_root: sr1,
-            signature: kp.sign(&FolderVote::sign_message(7, &bh, &sr1)).unwrap(),
+            signature: kp
+                .sign(&FolderVote::sign_message(&ch, 7, 0, phase, &bh, &sr1))
+                .unwrap(),
         };
         let vb = FolderVote {
+            chain_id_hash: ch,
             folder_id: fid,
             block_height: 7,
+            view: 0,
+            phase,
             block_hash: bh,
             state_root: sr2,
-            signature: kp.sign(&FolderVote::sign_message(7, &bh, &sr2)).unwrap(),
+            signature: kp
+                .sign(&FolderVote::sign_message(&ch, 7, 0, phase, &bh, &sr2))
+                .unwrap(),
         };
         let ev = EquivocationEvidence {
             folder_id: fid,

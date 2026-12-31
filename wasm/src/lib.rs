@@ -16,12 +16,17 @@ mod json;
 use json::{escape_json, parse_json, JsonValue};
 use mote_consensus::weights::{compute_fee_split, compute_weight, DEFAULT_KAPPA};
 use mote_kernel::codec::{Decoder, Encoder};
-use mote_kernel::hash::{domain_hash, Digest, Nullifier, OwnershipMode, StateObject};
+use mote_kernel::hash::{
+    chain_id_hash, domain_hash, Digest, Nullifier, OwnershipMode, StateObject, DEFAULT_CHAIN_ID,
+};
 use mote_kernel::pq_sig::{PqKeypair, DEFAULT_MSS_HEIGHT};
 use mote_kernel::predicate::{
     AmmPoolState, InvariantId, LpBondAction, LpBondState, TokenState, TransitionPayload,
 };
-use mote_kernel::verifier::{verify_block_proof, verify_transition as kernel_verify_transition, BlockProof, TransitionProof};
+use mote_kernel::verifier::{
+    leader_for_height_view, verify_block_proof, verify_transition as kernel_verify_transition,
+    BlockProof, TransitionProof, VotePhase,
+};
 use mote_prover::folder::{fold_block, FolderVote, ValidatorEntry};
 use mote_prover::stark::{prove_transition, HashStarkBackend};
 use mote_prover::witness::LocalStateStore;
@@ -69,10 +74,25 @@ fn format_mote_address(pk_hash: &Digest) -> String {
     format!("mote1{}", &hex[..38])
 }
 
-/// Builds the canonical `mote-testnet-0` genesis state matching `testnet/genesis.json`.
+/// Builds the canonical `mote-testnet-0` genesis state matching `testnet/genesis.json`
+/// (leaf 0: shared `TokenConservation`, leaf 1: `AmmConstantProduct` — swaps disabled).
 fn build_canonical_genesis() -> Result<(LocalStateStore, Digest, StateObject, AmmPoolState), String> {
     let mut store = LocalStateStore::new_default().map_err(|e| e.to_string())?;
     let pool_owner_pk_hash = domain_hash(b"MOTE:TESTNET0:POOL_OWNER_PUB", &[b"mote-testnet-0"]);
+    let tok_state = TokenState {
+        balance_a: 1_000_000_000,
+        balance_b: 0,
+        total_supply: 1_000_000_000,
+    };
+    let tok_obj = StateObject {
+        id: domain_hash(b"MOTE:TESTNET0:TOKEN", &[b"shared-treasury"]),
+        owner: pool_owner_pk_hash,
+        counterparty: None,
+        invariant_id: InvariantId::TokenConservation.as_u32(),
+        ownership: OwnershipMode::Shared,
+        version: 0,
+        payload: tok_state.encode(),
+    };
     let amm_state = AmmPoolState {
         reserve_x: 10_000_000,
         reserve_y: 20_000_000,
@@ -82,13 +102,46 @@ fn build_canonical_genesis() -> Result<(LocalStateStore, Digest, StateObject, Am
     let amm_obj = StateObject {
         id: domain_hash(b"MOTE:TESTNET0:POOL", &[b"tMOTE-tUSDC"]),
         owner: pool_owner_pk_hash,
+        counterparty: None,
         invariant_id: InvariantId::AmmConstantProduct.as_u32(),
         ownership: OwnershipMode::Shared,
         version: 0,
         payload: amm_state.encode(),
     };
-    let root = store.put_object(0, amm_obj.clone()).map_err(|e| e.to_string())?;
-    Ok((store, root, amm_obj, amm_state))
+    store.put_object(0, tok_obj.clone()).map_err(|e| e.to_string())?;
+    let root = store.put_object(1, amm_obj).map_err(|e| e.to_string())?;
+    Ok((store, root, tok_obj, amm_state))
+}
+
+/// DEMO SANDBOX ONLY: deterministic owner keypair used solely for the browser
+/// `token_block` interactive demo. Never used by `mote-node` or `testnet/genesis.json`.
+fn demo_sandbox_owner_keypair() -> Result<PqKeypair, String> {
+    let seed = domain_hash(b"MOTE:WASM:DEMO_SANDBOX_OWNER_SK", &[b"mote-wasm-demo"]).0;
+    PqKeypair::from_seed(seed, 4).map_err(|e| e.to_string())
+}
+
+/// DEMO SANDBOX ONLY: builds a separate sandbox genesis store where leaf 0 is owned by
+/// `demo_sandbox_owner_keypair()` so `token_block` passes `mote-kernel`'s strict owner check.
+fn build_demo_sandbox_genesis() -> Result<(LocalStateStore, Digest, StateObject), String> {
+    let owner_kp = demo_sandbox_owner_keypair()?;
+    let owner_pk_hash = owner_kp.key_hash();
+    let mut store = LocalStateStore::new_default().map_err(|e| e.to_string())?;
+    let tok_state = TokenState {
+        balance_a: 1_000_000_000,
+        balance_b: 0,
+        total_supply: 1_000_000_000,
+    };
+    let tok_obj = StateObject {
+        id: domain_hash(b"MOTE:WASM:DEMO_TOKEN", &[b"sandbox-treasury"]),
+        owner: owner_pk_hash,
+        counterparty: None,
+        invariant_id: InvariantId::TokenConservation.as_u32(),
+        ownership: OwnershipMode::Shared,
+        version: 0,
+        payload: tok_state.encode(),
+    };
+    let root = store.put_object(0, tok_obj.clone()).map_err(|e| e.to_string())?;
+    Ok((store, root, tok_obj))
 }
 
 fn folder_id_for_name(name: &str) -> Digest {
@@ -101,7 +154,7 @@ fn folder_keypair_for_name(name: &str, window: u64) -> Result<PqKeypair, String>
         &[name.as_bytes(), &window.to_le_bytes()],
     )
     .0;
-    PqKeypair::from_seed(seed, 3).map_err(|e| e.to_string())
+    PqKeypair::from_seed(seed, 4).map_err(|e| e.to_string())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -115,7 +168,8 @@ fn sign_tx_msg(
     nullifier: &Nullifier,
     fee: u64,
 ) -> Result<mote_kernel::pq_sig::PqSignature, String> {
-    let msg = TransitionProof::sign_message(inv, ownership, obj_id, prior_comm, next_comm, nullifier, fee);
+    let cid_hash = chain_id_hash(DEFAULT_CHAIN_ID);
+    let msg = TransitionProof::sign_message(&cid_hash, inv, ownership, obj_id, prior_comm, next_comm, nullifier, fee);
     kp.sign(&msg).map_err(|e| e.to_string())
 }
 
@@ -295,6 +349,7 @@ pub fn prove_and_submit_transition_impl(
             let prior_obj = StateObject {
                 id: obj_id,
                 owner: pk.key_hash(),
+                counterparty: None,
                 invariant_id: InvariantId::TokenConservation.as_u32(),
                 ownership: OwnershipMode::Owned,
                 version,
@@ -370,45 +425,43 @@ pub fn prove_and_submit_transition_impl(
             ))
         }
         "amm" | "ammconstantproduct" => {
-            let (client_store, genesis_root, amm_obj, amm_state) = build_canonical_genesis()?;
+            Err("AMM swaps are disabled until input and output assets move atomically (Item 5)".to_string())
+        }
+        "token_block" | "block" => {
+            let (client_store, sandbox_genesis_root, tok_obj) = build_demo_sandbox_genesis()?;
+            let mut owner_kp = demo_sandbox_owner_keypair()?;
+            let owner_pk = owner_kp.public_key();
             let mut node_store = client_store.clone();
-            let dx_in = val.get_u128_or("dx_in", 10_000)?;
-            let fee_bps = amm_state.fee_bps;
-            let num = amm_state
-                .reserve_x
-                .checked_mul(amm_state.reserve_y)
-                .and_then(|k| k.checked_mul(10_000))
-                .ok_or_else(|| "AMM reserve overflow".to_string())?;
-            let den = amm_state
-                .reserve_x
-                .checked_mul(10_000)
-                .and_then(|a| a.checked_add(dx_in.saturating_mul(10_000 - u128::from(fee_bps))))
-                .filter(|d| *d > 0)
-                .ok_or_else(|| "AMM denominator overflow".to_string())?;
-            let next_y = num.div_ceil(den);
-            let next_x = amm_state
-                .reserve_x
-                .checked_add(dx_in)
-                .ok_or_else(|| "AMM reserve_x overflow".to_string())?;
-            let next_state = AmmPoolState {
-                reserve_x: next_x,
-                reserve_y: next_y,
-                fee_bps,
-                lp_shares: amm_state.lp_shares,
+            let prior = TokenState::decode(&tok_obj.payload).map_err(|e| e.to_string())?;
+            let amount = val.get_u128_or("amount", 10_000)?;
+            let fee_u128 = u128::from(fee);
+            let total_debit = amount
+                .checked_add(fee_u128)
+                .ok_or_else(|| "token debit overflow".to_string())?;
+            if total_debit > prior.balance_a {
+                return Err("insufficient genesis balance_a".to_string());
+            }
+            let next = TokenState {
+                balance_a: prior.balance_a - total_debit,
+                balance_b: prior
+                    .balance_b
+                    .checked_add(amount)
+                    .ok_or_else(|| "balance_b overflow".to_string())?,
+                total_supply: prior.total_supply - fee_u128,
             };
             let next_obj = StateObject {
-                version: amm_obj.version + 1,
-                payload: next_state.encode(),
-                ..amm_obj.clone()
+                version: tok_obj.version + 1,
+                payload: next.encode(),
+                ..tok_obj.clone()
             };
             let witness = client_store.build_witness(0).map_err(|e| e.to_string())?;
-            let nullifier = Nullifier::derive_for_object(&amm_obj);
+            let nullifier = Nullifier::derive_for_object(&tok_obj);
             let sig = sign_tx_msg(
-                &mut user_kp,
-                InvariantId::AmmConstantProduct,
+                &mut owner_kp,
+                InvariantId::TokenConservation,
                 OwnershipMode::Shared,
-                &amm_obj.id,
-                &amm_obj.commitment(),
+                &tok_obj.id,
+                &tok_obj.commitment(),
                 &next_obj.commitment(),
                 &nullifier,
                 fee,
@@ -416,26 +469,28 @@ pub fn prove_and_submit_transition_impl(
             let tx = prove_transition(
                 &witness,
                 next_obj.clone(),
-                TransitionPayload::AmmSwap {
-                    prior: amm_state,
-                    next: next_state,
-                    dx_in,
+                TransitionPayload::Token {
+                    prior,
+                    next,
+                    fee_burned: fee_u128,
                 },
                 OwnershipMode::Shared,
                 fee,
-                &pk,
+                &owner_pk,
                 &sig,
             )
             .map_err(|e| e.to_string())?;
-            kernel_verify_transition(&tx, &genesis_root, &backend).map_err(|e| e.to_string())?;
+            kernel_verify_transition(&tx, &sandbox_genesis_root, &backend)
+                .map_err(|e| e.to_string())?;
 
-            // Fold into a real BlockProof with a 3-Folder PQ quorum certificate (demo sandbox committee).
-            let win = 0u64;
+            let genesis_root = sandbox_genesis_root;
+
+            let cid_hash = chain_id_hash(DEFAULT_CHAIN_ID);
             let mut val_entries = Vec::new();
             let mut val_kps = Vec::new();
             for name in ["folder-1", "folder-2", "folder-3"] {
                 let id = folder_id_for_name(name);
-                let kp = folder_keypair_for_name(name, win)?;
+                let kp = folder_keypair_for_name(name, 0)?;
                 let w = compute_weight(34_000_000, 600_000, DEFAULT_KAPPA);
                 val_entries.push(ValidatorEntry {
                     id,
@@ -444,6 +499,9 @@ pub fn prove_and_submit_transition_impl(
                 });
                 val_kps.push((id, kp));
             }
+            let leader_id = leader_for_height_view(0, 0, &val_entries)
+                .ok_or_else(|| "empty demo committee".to_string())?;
+            let kps_cell = std::cell::RefCell::new(&mut val_kps);
             let block = fold_block(
                 genesis_root,
                 None,
@@ -451,14 +509,28 @@ pub fn prove_and_submit_transition_impl(
                 std::slice::from_ref(&tx),
                 &val_entries,
                 &backend,
-                |h, bh, sr| {
-                    let msg = FolderVote::sign_message(h, &bh, &sr);
-                    val_kps
+                |prop_msg| {
+                    let mut kps = kps_cell.borrow_mut();
+                    let (_, kp) = kps
                         .iter_mut()
+                        .find(|(id, _)| *id == leader_id)
+                        .ok_or(mote_prover::folder::FolderError::UnknownValidator(leader_id))?;
+                    let p_sig = kp
+                        .sign(&prop_msg)
+                        .map_err(|_| mote_prover::folder::FolderError::StateUpdateFailed)?;
+                    Ok((leader_id, p_sig))
+                },
+                |h, v, bh, sr| {
+                    let msg = FolderVote::sign_message(&cid_hash, h, v, VotePhase::Commit, &bh, &sr);
+                    let mut kps = kps_cell.borrow_mut();
+                    kps.iter_mut()
                         .filter_map(|(id, kp)| {
                             kp.sign(&msg).ok().map(|s| FolderVote {
+                                chain_id_hash: cid_hash,
                                 folder_id: *id,
                                 block_height: h,
+                                view: v,
+                                phase: VotePhase::Commit,
                                 block_hash: bh,
                                 state_root: sr,
                                 signature: s,
@@ -475,12 +547,12 @@ pub fn prove_and_submit_transition_impl(
             let mut blk_enc = Encoder::new();
             blk_enc.write_block_proof(&block);
             let blk_hex = to_hex(&blk_enc.finish());
-            let split = compute_fee_split(u128::from(fee));
+            let split = compute_fee_split(fee_u128);
             let new_slot = slot.saturating_add(1);
             let new_epoch = new_slot / 10;
 
             Ok(format!(
-                "{{\"ok\":true,\"invariant\":\"AmmConstantProduct\",\"ownership\":\"Shared\",\"slot\":{},\"epoch\":{},\"total_txs\":{},\"genesis_root\":\"{}\",\"prior_state_root\":\"{}\",\"state_root\":\"{}\",\"prior_commitment\":\"{}\",\"next_commitment\":\"{}\",\"nullifier\":\"{}\",\"sig_commitment\":\"{}\",\"fee\":{},\"fee_burned\":{},\"lp_tip\":{},\"folder_tip\":{},\"dx_in\":\"{}\",\"next_reserve_x\":\"{}\",\"next_reserve_y\":\"{}\",\"raw_sig_bytes\":{},\"stark_size_bytes\":{},\"folded_envelope_bytes\":{},\"tip_size_bytes\":{},\"full_block_bytes\":{},\"quorum_signed\":\"{}\",\"quorum_total\":\"{}\",\"transition_hex\":\"{}\",\"block_proof_hex\":\"{}\",\"transition_json\":{{\"invariant\":\"AmmConstantProduct\",\"state_root\":\"{}\",\"next_state_root\":\"{}\",\"tx_hex\":\"{}\"}},\"block_proof_json\":{{\"genesis_root\":\"{}\",\"slot\":{},\"epoch\":{},\"state_root\":\"{}\",\"block_hex\":\"{}\"}}}}",
+                "{{\"ok\":true,\"invariant\":\"TokenConservation\",\"ownership\":\"Shared\",\"slot\":{},\"epoch\":{},\"total_txs\":{},\"genesis_root\":\"{}\",\"prior_state_root\":\"{}\",\"state_root\":\"{}\",\"prior_commitment\":\"{}\",\"next_commitment\":\"{}\",\"nullifier\":\"{}\",\"sig_commitment\":\"{}\",\"fee\":{},\"fee_burned\":{},\"lp_tip\":{},\"folder_tip\":{},\"raw_sig_bytes\":{},\"stark_size_bytes\":{},\"folded_envelope_bytes\":{},\"tip_size_bytes\":{},\"full_block_bytes\":{},\"quorum_signed\":\"{}\",\"quorum_total\":\"{}\",\"transition_hex\":\"{}\",\"block_proof_hex\":\"{}\",\"transition_json\":{{\"invariant\":\"TokenConservation\",\"state_root\":\"{}\",\"next_state_root\":\"{}\",\"tx_hex\":\"{}\"}},\"block_proof_json\":{{\"genesis_root\":\"{}\",\"slot\":{},\"epoch\":{},\"state_root\":\"{}\",\"block_hex\":\"{}\"}}}}",
                 new_slot,
                 new_epoch,
                 prev_slot_txs.saturating_add(1),
@@ -495,9 +567,6 @@ pub fn prove_and_submit_transition_impl(
                 split.burned,
                 split.lp_tip,
                 split.folder_tip,
-                dx_in,
-                next_x,
-                next_y,
                 sig.serialized_size(),
                 tx.stark_proof.serialized_size(),
                 tx.stark_proof.folded_envelope_size(),
@@ -542,6 +611,7 @@ pub fn prove_and_submit_transition_impl(
             let prior_obj = StateObject {
                 id: obj_id,
                 owner: pk.key_hash(),
+                counterparty: None,
                 invariant_id: InvariantId::LpCooldownBond.as_u32(),
                 ownership: OwnershipMode::Shared,
                 version: 0,
@@ -661,7 +731,7 @@ pub fn verify_transition_impl(transition_json: &str) -> Result<String, String> {
     }
 }
 
-/// Verifies a folded `BlockProof` pinned strictly against the canonical `mote-testnet-0` genesis root.
+/// Verifies a folded `BlockProof` pinned strictly against the WASM demo sandbox genesis root.
 pub fn verify_genesis_to_tip_impl(block_proof_json: &str) -> Result<String, String> {
     if block_proof_json.len() > MAX_WASM_INPUT_BYTES {
         return Err("block_proof JSON exceeds max allowed size".to_string());
@@ -671,13 +741,13 @@ pub fn verify_genesis_to_tip_impl(block_proof_json: &str) -> Result<String, Stri
     if blk_hex.len() > MAX_WASM_HEX_LEN {
         return Err("block_hex exceeds max allowed size".to_string());
     }
-    let canonical_genesis = build_canonical_genesis()?.1;
+    let canonical_genesis = build_demo_sandbox_genesis()?.1;
     match val.as_object()?.get("genesis_root") {
         Some(JsonValue::Str(g_hex)) => {
             let supplied =
                 Digest::from_hex(g_hex).map_err(|e| format!("invalid genesis_root: {e}"))?;
             if supplied != canonical_genesis {
-                return Err("genesis_root does not match canonical mote-testnet-0 genesis".to_string());
+                return Err("genesis_root does not match WASM demo sandbox genesis".to_string());
             }
         }
         Some(JsonValue::Null) | None => {}
@@ -703,9 +773,10 @@ pub fn verify_genesis_to_tip_impl(block_proof_json: &str) -> Result<String, Stri
         });
     }
     let backend = HashStarkBackend;
+    let cid_hash = chain_id_hash(DEFAULT_CHAIN_ID);
     let tip_kb = block.tip_size_bytes() as f64 / 1024.0;
     let full_kb = block.full_proof_size_bytes() as f64 / 1024.0;
-    match verify_block_proof(&block, &canonical_genesis, None, &demo_committee, &backend) {
+    match verify_block_proof(&block, &cid_hash, &canonical_genesis, None, &demo_committee, &backend) {
         Ok(()) => {
             // Derive slot and epoch strictly from the verified block height (never trust caller slot_hint).
             let verified_slot = block.height.saturating_add(1);
@@ -951,8 +1022,9 @@ mod tests {
     #[test]
     fn wasm_genesis_matches_canonical_testnet0_root() {
         let genesis_json = include_str!("../../testnet/genesis.json");
+        let expected_root = build_canonical_genesis().unwrap().1.to_hex();
         let out = init_genesis_impl(genesis_json).unwrap();
-        assert!(out.contains("7933e4875e6e2d3d91d06ed81f1c0ca83fa7eef966b2dd57ef204802f3869602"));
+        assert!(out.contains(&expected_root));
         assert!(out.contains("\"chain_id\":\"mote-testnet-0\""));
     }
 
@@ -979,13 +1051,18 @@ mod tests {
         let v_out = verify_transition_impl(&verify_in).unwrap();
         assert!(v_out.contains("\"valid\":true"));
 
-        // Shared AMM swap + folded BlockProof genesis-to-tip verification.
-        let amm_res =
-            prove_and_submit_transition_impl("amm", "{\"dx_in\":10000,\"slot\":0}", &seed)
+        // Item 5: AMM swaps must be disabled in WASM too.
+        assert!(
+            prove_and_submit_transition_impl("amm", "{\"dx_in\":10000,\"slot\":0}", &seed).is_err()
+        );
+
+        // Shared TokenConservation transition + folded v3 BlockProof genesis-to-tip verification.
+        let blk_res =
+            prove_and_submit_transition_impl("token_block", "{\"amount\":10000,\"slot\":0}", &seed)
                 .unwrap();
-        let amm_val = parse_json(&amm_res).unwrap();
-        let blk_hex = amm_val.get_str("block_proof_hex").unwrap();
-        let g_root = amm_val.get_str("genesis_root").unwrap();
+        let blk_val = parse_json(&blk_res).unwrap();
+        let blk_hex = blk_val.get_str("block_proof_hex").unwrap();
+        let g_root = blk_val.get_str("genesis_root").unwrap();
         let blk_in = format!(
             "{{\"genesis_root\":\"{g_root}\",\"slot\":1,\"block_hex\":\"{blk_hex}\"}}"
         );
@@ -1023,11 +1100,11 @@ mod tests {
         .is_err());
 
         // 4. Non-canonical genesis_root override and spoofed slot_hint must be rejected/ignored.
-        let amm_res =
-            prove_and_submit_transition_impl("amm", "{\"dx_in\":10000,\"slot\":0}", &seed)
+        let blk_res =
+            prove_and_submit_transition_impl("token_block", "{\"amount\":10000,\"slot\":0}", &seed)
                 .unwrap();
-        let amm_val = parse_json(&amm_res).unwrap();
-        let blk_hex = amm_val.get_str("block_proof_hex").unwrap();
+        let blk_val = parse_json(&blk_res).unwrap();
+        let blk_hex = blk_val.get_str("block_proof_hex").unwrap();
 
         let fake_gen = format!(
             "{{\"genesis_root\":\"{}\",\"slot\":999999,\"block_hex\":\"{blk_hex}\"}}",

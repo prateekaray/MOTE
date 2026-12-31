@@ -1,7 +1,7 @@
 //! Live multi-node P2P mesh transport using OS TCP sockets, BLAKE3-authenticated framed channels,
 //! UDP peer-discovery beacons, GossipSub deduplication, and `/mote/sync/v1` request-response.
 
-use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -11,7 +11,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use mote_kernel::codec::{Decoder, Encoder};
-use mote_kernel::hash::{blake3_keyed_hash, ct_eq, domain_hash, Digest};
+use mote_kernel::hash::{blake3_keyed_hash, chain_id_hash, ct_eq, domain_hash, Digest};
 use mote_kernel::pq_sig::{PqKeypair, PqPublicKey, PqSignature};
 use mote_kernel::verifier::{verify_block_proof, CommitteeMember, ProofBackend};
 
@@ -56,6 +56,34 @@ pub trait SyncProvider: Send + Sync + 'static {
     fn build_sync_response(&self, req: &SyncRequest, peer_count: usize) -> SyncResponse;
 }
 
+/// Signer trait allowing callers (such as `mote-storage::PersistentSigner`) to plug a
+/// crash-safe, leaf-persisted PQ identity key directly into the P2P transport handshake.
+pub trait TransportSigner: Send + Sync + 'static {
+    /// Returns the transport identity public key (`peer_id = public_key().key_hash()`).
+    fn public_key(&self) -> PqPublicKey;
+    /// Durably advances the signer state and signs `msg`.
+    fn sign(&self, msg: &Digest) -> Result<PqSignature, String>;
+}
+
+struct EphemeralTransportSigner(Mutex<PqKeypair>);
+
+impl TransportSigner for EphemeralTransportSigner {
+    fn public_key(&self) -> PqPublicKey {
+        match self.0.lock() {
+            Ok(kp) => kp.public_key(),
+            Err(poisoned) => poisoned.into_inner().public_key(),
+        }
+    }
+
+    fn sign(&self, msg: &Digest) -> Result<PqSignature, String> {
+        let mut kp = self
+            .0
+            .lock()
+            .map_err(|_| "identity key lock poisoned".to_string())?;
+        kp.sign(msg).map_err(|e| e.to_string())
+    }
+}
+
 /// Configuration for a live [`P2pNode`].
 ///
 /// **Transport Security Note:** This pure-std TCP transport authenticates peer
@@ -66,15 +94,21 @@ pub trait SyncProvider: Send + Sync + 'static {
 pub struct P2pConfig {
     /// Chain identifier (e.g., `"mote-testnet-0"`).
     pub chain_id: String,
-    /// Optional PQ transport identity keypair; if `None`, generates a fresh OS-random ephemeral keypair.
-    /// `peer_id` is always derived from `identity.public_key().key_hash()` (never self-declared).
+    /// Optional PQ transport identity keypair; if `None` (and `identity_signer` is `None`),
+    /// generates a fresh OS-random ephemeral keypair.
+    /// `peer_id` is always derived from `public_key().key_hash()` (never self-declared).
     pub identity: Option<PqKeypair>,
+    /// Optional external persistent signer overriding `identity` (used by validators so P2P
+    /// peer ID matches the committed genesis committee key and MSS leaves persist on disk).
+    pub identity_signer: Option<Arc<dyn TransportSigner>>,
     /// Listen multiaddress (must use `/tcp/<port>`; `/udp/.../quic-v1` is rejected).
     pub listen_addr: Multiaddr,
     /// Bootnode multiaddresses to dial on startup (must use `/tcp/<port>`).
     pub bootnodes: Vec<Multiaddr>,
     /// Optional UDP port for LAN peer-discovery beacons.
     pub discovery_udp_port: Option<u16>,
+    /// Optional peer-key allowlist (`pk.key_hash()`). When `Some`, only listed peer IDs are permitted.
+    pub allowed_peer_ids: Option<BTreeSet<Digest>>,
 }
 
 /// Verified event delivered from the P2P mesh to the node runtime.
@@ -126,17 +160,19 @@ struct PeerConn {
     conn_id: u64,
     writer: Arc<Mutex<TcpStream>>,
     session_key: [u8; 32],
+    sync_waiter: Arc<Mutex<Option<mpsc::SyncSender<Vec<u8>>>>>,
 }
 
 struct SharedState {
     chain_id: String,
     peer_id: Digest,
     identity_pk: PqPublicKey,
-    identity_kp: Mutex<PqKeypair>,
+    identity_signer: Arc<dyn TransportSigner>,
     peers: Mutex<BTreeMap<Digest, PeerConn>>,
     seen: Mutex<SeenCache>,
     event_tx: mpsc::SyncSender<NetworkEvent>,
     sync_provider: Mutex<Option<Arc<dyn SyncProvider>>>,
+    allowed_peer_ids: Option<BTreeSet<Digest>>,
     active_conns: AtomicUsize,
     conns_per_ip: Mutex<BTreeMap<IpAddr, usize>>,
     shutdown: AtomicBool,
@@ -479,11 +515,9 @@ fn decode_handshake_ack(bytes: &[u8]) -> Result<PqSignature, NetworkError> {
 }
 
 fn sign_with_identity(shared: &SharedState, msg: &Digest) -> Result<PqSignature, NetworkError> {
-    let mut kp = shared
-        .identity_kp
-        .lock()
-        .map_err(|_| NetworkError::HandshakeRejected("identity key lock poisoned".to_string()))?;
-    kp.sign(msg)
+    shared
+        .identity_signer
+        .sign(msg)
         .map_err(|e| NetworkError::HandshakeRejected(format!("transport sign failed: {e}")))
 }
 
@@ -511,6 +545,13 @@ fn perform_outbound_handshake(
             "chain mismatch: {remote_chain} != {}",
             shared.chain_id
         )));
+    }
+    if let Some(allow) = &shared.allowed_peer_ids {
+        if !allow.contains(&remote_id) {
+            return Err(NetworkError::HandshakeRejected(
+                "remote peer_id is not in allowed_peer_ids".to_string(),
+            ));
+        }
     }
     if let Some(pin) = expected_peer_id {
         if remote_id.to_hex() != pin.to_ascii_lowercase() {
@@ -556,6 +597,14 @@ fn perform_inbound_handshake(
             "chain mismatch: {remote_chain} != {}",
             shared.chain_id
         )));
+    }
+    // Check allowlist BEFORE signing so unauthorized peers cannot burn one-time MSS leaves.
+    if let Some(allow) = &shared.allowed_peer_ids {
+        if !allow.contains(&remote_id) {
+            return Err(NetworkError::HandshakeRejected(
+                "remote peer_id is not in allowed_peer_ids".to_string(),
+            ));
+        }
     }
     let local_nonce = make_nonce(&shared.peer_id, 0);
     let transcript = handshake_transcript(
@@ -678,6 +727,7 @@ fn handle_connection(
         Err(_) => return,
     };
     let my_conn_id = CONN_ID_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let sync_waiter = Arc::new(Mutex::new(None));
 
     if let Ok(mut guard) = shared.peers.lock() {
         if guard.contains_key(&remote_id) {
@@ -689,6 +739,7 @@ fn handle_connection(
                 conn_id: my_conn_id,
                 writer: Arc::clone(&writer),
                 session_key,
+                sync_waiter: Arc::clone(&sync_waiter),
             },
         );
     }
@@ -751,6 +802,13 @@ fn handle_connection(
                     }
                 }
             }
+            Ok((CH_SYNC_RESP, payload)) => {
+                if let Ok(mut w) = sync_waiter.lock() {
+                    if let Some(tx) = w.take() {
+                        let _ = tx.try_send(payload);
+                    }
+                }
+            }
             Ok(_) => {}
             Err(NetworkError::Timeout) => continue,
             Err(_) => break,
@@ -786,12 +844,19 @@ impl P2pNode {
                 config.listen_addr
             )));
         }
-        let identity_kp = match config.identity {
-            Some(kp) => kp,
-            None => PqKeypair::generate_random(TRANSPORT_MSS_HEIGHT)
-                .map_err(|e| NetworkError::HandshakeRejected(format!("transport keygen failed: {e}")))?,
+        let identity_signer: Arc<dyn TransportSigner> = match config.identity_signer {
+            Some(s) => s,
+            None => {
+                let kp = match config.identity {
+                    Some(kp) => kp,
+                    None => PqKeypair::generate_random(TRANSPORT_MSS_HEIGHT).map_err(|e| {
+                        NetworkError::HandshakeRejected(format!("transport keygen failed: {e}"))
+                    })?,
+                };
+                Arc::new(EphemeralTransportSigner(Mutex::new(kp)))
+            }
         };
-        let identity_pk = identity_kp.public_key();
+        let identity_pk = identity_signer.public_key();
         let peer_id = identity_pk.key_hash();
 
         let listener = TcpListener::bind(config.listen_addr.bind_addr())
@@ -809,11 +874,12 @@ impl P2pNode {
             chain_id: config.chain_id.clone(),
             peer_id,
             identity_pk,
-            identity_kp: Mutex::new(identity_kp),
+            identity_signer,
             peers: Mutex::new(BTreeMap::new()),
             seen: Mutex::new(SeenCache::new()),
             event_tx,
             sync_provider: Mutex::new(None),
+            allowed_peer_ids: config.allowed_peer_ids,
             active_conns: AtomicUsize::new(0),
             conns_per_ip: Mutex::new(BTreeMap::new()),
             shutdown: AtomicBool::new(false),
@@ -974,13 +1040,14 @@ impl P2pNode {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
-        // PQ-authenticated 3-message handshake using a fresh ephemeral client keypair.
-        let mut client_kp = PqKeypair::generate_random(2)
-            .map_err(|e| NetworkError::HandshakeRejected(format!("sync keygen failed: {e}")))?;
-        let client_pk = client_kp.public_key();
-        let client_id = client_pk.key_hash();
-        let local_nonce = make_nonce(&client_id, 42);
-        let init_bytes = encode_init_handshake(&self.shared.chain_id, &client_id, &client_pk, &local_nonce);
+        // PQ-authenticated 3-message handshake using this node's transport identity keypair.
+        let local_nonce = make_nonce(&self.shared.peer_id, 42);
+        let init_bytes = encode_init_handshake(
+            &self.shared.chain_id,
+            &self.shared.peer_id,
+            &self.shared.identity_pk,
+            &local_nonce,
+        );
         write_raw_frame(&mut stream, CH_HANDSHAKE, &init_bytes)?;
         let (ch, hs_payload) = read_raw_frame_capped(&mut stream, MAX_HANDSHAKE_BYTES)?;
         if ch != CH_HANDSHAKE {
@@ -993,6 +1060,13 @@ impl P2pNode {
                 "sync chain mismatch: {remote_chain}"
             )));
         }
+        if let Some(allow) = &self.shared.allowed_peer_ids {
+            if !allow.contains(&remote_id) {
+                return Err(NetworkError::HandshakeRejected(
+                    "sync remote peer_id is not in allowed_peer_ids".to_string(),
+                ));
+            }
+        }
         if let Some(pin) = peer_addr.peer_id.as_deref() {
             if remote_id.to_hex() != pin.to_ascii_lowercase() {
                 return Err(NetworkError::HandshakeRejected(
@@ -1002,7 +1076,7 @@ impl P2pNode {
         }
         let transcript = handshake_transcript(
             &self.shared.chain_id,
-            &client_id,
+            &self.shared.peer_id,
             &remote_id,
             &local_nonce,
             &remote_nonce,
@@ -1010,12 +1084,10 @@ impl P2pNode {
         remote_pk
             .verify(&transcript, &resp_sig)
             .map_err(|e| NetworkError::HandshakeRejected(format!("sync remote PQ sig invalid: {e}")))?;
-        let init_sig = client_kp
-            .sign(&transcript)
-            .map_err(|e| NetworkError::HandshakeRejected(format!("sync sign failed: {e}")))?;
+        let init_sig = sign_with_identity(&self.shared, &transcript)?;
         write_raw_frame(&mut stream, CH_HANDSHAKE_ACK, &encode_handshake_ack(&init_sig))?;
 
-        // Send v2 /mote/sync/v1 request.
+        // Send v3 /mote/sync/v1 request.
         let req = SyncRequest {
             chain_id: self.shared.chain_id.clone(),
             genesis_hash,
@@ -1023,7 +1095,7 @@ impl P2pNode {
         };
         write_raw_frame(&mut stream, CH_SYNC_REQ, &req.encode())?;
 
-        // Read v2 /mote/sync/v1 response (skipping any interleaved CH_GOSSIP broadcasts).
+        // Read v3 /mote/sync/v1 response (skipping any interleaved CH_GOSSIP broadcasts).
         let sync_deadline = Instant::now() + Duration::from_secs(5);
         let resp_payload = loop {
             let now = Instant::now();
@@ -1040,7 +1112,26 @@ impl P2pNode {
             }
             return Err(NetworkError::InvalidFrame("expected CH_SYNC_RESP"));
         };
-        let resp = SyncResponse::decode(&resp_payload)?;
+        self.verify_sync_response(
+            &resp_payload,
+            genesis_hash,
+            from_height,
+            expected_prev,
+            committee,
+            backend,
+        )
+    }
+
+    fn verify_sync_response<B: ProofBackend>(
+        &self,
+        resp_payload: &[u8],
+        genesis_hash: Digest,
+        from_height: u64,
+        expected_prev: Option<(u64, Digest, Digest)>,
+        committee: &[CommitteeMember],
+        backend: &B,
+    ) -> Result<(SyncResponse, f64), NetworkError> {
+        let resp = SyncResponse::decode(resp_payload)?;
         if resp.chain_id != self.shared.chain_id {
             return Err(NetworkError::SyncVerificationFailed(
                 "peer returned mismatched chain_id".to_string(),
@@ -1057,6 +1148,7 @@ impl P2pNode {
             ));
         }
 
+        let cid_hash = chain_id_hash(&self.shared.chain_id);
         let verify_start = Instant::now();
         let mut link = expected_prev;
         let mut next_h = from_height;
@@ -1068,7 +1160,7 @@ impl P2pNode {
                 )));
             }
             let prev_ref = link.as_ref().map(|(h, sr, ph)| (*h, sr, ph));
-            verify_block_proof(bp, &genesis_hash, prev_ref, committee, backend)
+            verify_block_proof(bp, &cid_hash, &genesis_hash, prev_ref, committee, backend)
                 .map_err(|e| NetworkError::SyncVerificationFailed(e.to_string()))?;
             if bp.block_txs != txs.len() as u64 {
                 return Err(NetworkError::SyncVerificationFailed(
@@ -1099,6 +1191,68 @@ impl P2pNode {
         let verify_ms = verify_start.elapsed().as_secs_f64() * 1000.0;
 
         Ok((resp, verify_ms))
+    }
+
+    /// Sends a `/mote/sync/v1` (v3) request over an already-authenticated peer connection
+    /// (zero extra handshakes, zero extra MSS leaves consumed).
+    pub fn sync_from_connected_peer<B: ProofBackend>(
+        &self,
+        genesis_hash: Digest,
+        from_height: u64,
+        expected_prev: Option<(u64, Digest, Digest)>,
+        committee: &[CommitteeMember],
+        backend: &B,
+    ) -> Result<(SyncResponse, f64), NetworkError> {
+        let target = self
+            .shared
+            .peers
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.values()
+                    .next()
+                    .map(|p| (Arc::clone(&p.writer), Arc::clone(&p.sync_waiter)))
+            })
+            .ok_or_else(|| NetworkError::Io("no connected peers for sync".to_string()))?;
+        let (writer, waiter_slot) = target;
+        let (tx, rx) = mpsc::sync_channel(1);
+        {
+            let mut slot = waiter_slot
+                .lock()
+                .map_err(|_| NetworkError::Io("sync waiter lock poisoned".to_string()))?;
+            *slot = Some(tx);
+        }
+        let req = SyncRequest {
+            chain_id: self.shared.chain_id.clone(),
+            genesis_hash,
+            from_height,
+        };
+        let send_res = writer
+            .lock()
+            .map_err(|_| NetworkError::Io("peer writer lock poisoned".to_string()))
+            .and_then(|mut w| write_raw_frame(&mut w, CH_SYNC_REQ, &req.encode()));
+        if let Err(e) = send_res {
+            if let Ok(mut slot) = waiter_slot.lock() {
+                let _ = slot.take();
+            }
+            return Err(e);
+        }
+        let payload = rx
+            .recv_timeout(Duration::from_millis(500))
+            .map_err(|_| {
+                if let Ok(mut slot) = waiter_slot.lock() {
+                    let _ = slot.take();
+                }
+                NetworkError::Timeout
+            })?;
+        self.verify_sync_response(
+            &payload,
+            genesis_hash,
+            from_height,
+            expected_prev,
+            committee,
+            backend,
+        )
     }
 
     /// Signals all background accept/peer threads to shut down cleanly.
@@ -1151,9 +1305,10 @@ mod tests {
     use super::*;
     use crate::messages::IntentMessage;
     use mote_consensus::weights::{compute_weight, DEFAULT_KAPPA};
-    use mote_kernel::hash::{Nullifier, OwnershipMode, StateObject};
+    use mote_kernel::hash::{Nullifier, OwnershipMode, StateObject, DEFAULT_CHAIN_ID};
     use mote_kernel::pq_sig::PqKeypair;
-    use mote_kernel::predicate::{AmmPoolState, InvariantId, TransitionPayload};
+    use mote_kernel::predicate::{InvariantId, TokenState, TransitionPayload};
+    use mote_kernel::verifier::VotePhase;
     use mote_prover::folder::{fold_block, FolderVote, ValidatorEntry};
     use mote_prover::stark::{prove_transition, HashStarkBackend};
     use mote_prover::witness::LocalStateStore;
@@ -1178,6 +1333,8 @@ mod tests {
             listen_addr: P2pNode::loopback_multiaddr(0),
             bootnodes: vec![],
             discovery_udp_port: None,
+            identity_signer: None,
+            allowed_peer_ids: None,
         };
         let (node_a, _rx_a) = P2pNode::start(cfg_a).unwrap();
 
@@ -1187,6 +1344,8 @@ mod tests {
             listen_addr: P2pNode::loopback_multiaddr(0),
             bootnodes: vec![node_a.listen_multiaddr().clone()],
             discovery_udp_port: None,
+            identity_signer: None,
+            allowed_peer_ids: None,
         };
         let (node_b, rx_b) = P2pNode::start(cfg_b).unwrap();
 
@@ -1196,6 +1355,8 @@ mod tests {
             listen_addr: P2pNode::loopback_multiaddr(0),
             bootnodes: vec![node_b.listen_multiaddr().clone()],
             discovery_udp_port: None,
+            identity_signer: None,
+            allowed_peer_ids: None,
         };
         let (node_c, rx_c) = P2pNode::start(cfg_c).unwrap();
 
@@ -1248,7 +1409,7 @@ mod tests {
     fn stateless_light_node_syncs_and_verifies_block_proof_over_socket() {
         let backend = HashStarkBackend;
         let mut store = LocalStateStore::new_default().unwrap();
-        let mut val_kp = PqKeypair::from_seed([0x41u8; 32], 3).unwrap();
+        let val_kp = PqKeypair::from_seed([0x41u8; 32], 4).unwrap();
         let val_id = domain_hash(b"VAL", &[b"folder-1"]);
         let validators = vec![ValidatorEntry {
             id: val_id,
@@ -1257,23 +1418,22 @@ mod tests {
         }];
 
         let mut user_kp = PqKeypair::from_seed([0x42u8; 32], 3).unwrap();
-        let prior = AmmPoolState {
-            reserve_x: 1_000_000,
-            reserve_y: 2_000_000,
-            fee_bps: 30,
-            lp_shares: 100_000,
+        let prior = TokenState {
+            balance_a: 1_000,
+            balance_b: 200,
+            total_supply: 1_200,
         };
-        let next = AmmPoolState {
-            reserve_x: 1_100_000,
-            reserve_y: 1_818_678,
-            fee_bps: 30,
-            lp_shares: 100_000,
+        let next = TokenState {
+            balance_a: 750,
+            balance_b: 350,
+            total_supply: 1_100,
         };
         let obj = StateObject {
-            id: domain_hash(b"POOL", &[b"0"]),
+            id: domain_hash(b"TOK", &[b"0"]),
             owner: user_kp.key_hash(),
-            invariant_id: InvariantId::AmmConstantProduct.as_u32(),
-            ownership: OwnershipMode::Shared,
+            counterparty: None,
+            invariant_id: InvariantId::TokenConservation.as_u32(),
+            ownership: OwnershipMode::Owned,
             version: 0,
             payload: prior.encode(),
         };
@@ -1286,9 +1446,11 @@ mod tests {
         let genesis_root = store.state_root();
         let witness = store.build_witness(0).unwrap();
         let nullifier = Nullifier::derive_for_object(&obj);
+        let cid_hash = chain_id_hash(DEFAULT_CHAIN_ID);
         let sign_msg = mote_kernel::verifier::TransitionProof::sign_message(
-            InvariantId::AmmConstantProduct,
-            OwnershipMode::Shared,
+            &cid_hash,
+            InvariantId::TokenConservation,
+            OwnershipMode::Owned,
             &obj.id,
             &obj.commitment(),
             &next_obj.commitment(),
@@ -1299,18 +1461,19 @@ mod tests {
         let tx = prove_transition(
             &witness,
             next_obj.clone(),
-            TransitionPayload::AmmSwap {
+            TransitionPayload::Token {
                 prior,
                 next,
-                dx_in: 100_000,
+                fee_burned: 100,
             },
-            OwnershipMode::Shared,
+            OwnershipMode::Owned,
             100,
             &user_kp.public_key(),
             &sig,
         )
         .unwrap();
 
+        let val_kp_cell = std::cell::RefCell::new(val_kp);
         let block = fold_block(
             genesis_root,
             None,
@@ -1318,30 +1481,36 @@ mod tests {
             std::slice::from_ref(&tx),
             &validators,
             &backend,
-            |h, bh, sr| {
-                let m = FolderVote::sign_message(h, &bh, &sr);
+            |prop_msg| Ok((val_id, val_kp_cell.borrow_mut().sign(&prop_msg).unwrap())),
+            |h, v, bh, sr| {
+                let m = FolderVote::sign_message(&cid_hash, h, v, VotePhase::Commit, &bh, &sr);
                 vec![FolderVote {
+                    chain_id_hash: cid_hash,
                     folder_id: val_id,
                     block_height: h,
+                    view: v,
+                    phase: VotePhase::Commit,
                     block_hash: bh,
                     state_root: sr,
-                    signature: val_kp.sign(&m).unwrap(),
+                    signature: val_kp_cell.borrow_mut().sign(&m).unwrap(),
                 }]
             },
         )
         .unwrap();
 
         let (folder, _rx_f) = P2pNode::start(P2pConfig {
-            chain_id: "mote-testnet-0".to_string(),
+            chain_id: DEFAULT_CHAIN_ID.to_string(),
             identity: Some(PqKeypair::from_seed([0xD4u8; 32], 4).unwrap()),
             listen_addr: P2pNode::loopback_multiaddr(0),
             bootnodes: vec![],
             discovery_udp_port: None,
+            identity_signer: None,
+            allowed_peer_ids: None,
         })
         .unwrap();
         folder.set_sync_provider(Arc::new(StaticSyncProvider {
             resp: SyncResponse {
-                chain_id: "mote-testnet-0".to_string(),
+                chain_id: DEFAULT_CHAIN_ID.to_string(),
                 genesis_root,
                 slot: 1,
                 epoch: 0,
@@ -1353,11 +1522,13 @@ mod tests {
         }));
 
         let (light, _rx_l) = P2pNode::start(P2pConfig {
-            chain_id: "mote-testnet-0".to_string(),
+            chain_id: DEFAULT_CHAIN_ID.to_string(),
             identity: Some(PqKeypair::from_seed([0xE5u8; 32], 4).unwrap()),
             listen_addr: P2pNode::loopback_multiaddr(0),
             bootnodes: vec![],
             discovery_udp_port: None,
+            identity_signer: None,
+            allowed_peer_ids: None,
         })
         .unwrap();
 
@@ -1439,6 +1610,8 @@ mod tests {
             listen_addr: quic_addr,
             bootnodes: vec![],
             discovery_udp_port: None,
+            identity_signer: None,
+            allowed_peer_ids: None,
         });
         assert!(
             res.is_err(),
@@ -1454,6 +1627,8 @@ mod tests {
             listen_addr: Multiaddr::parse("/ip4/127.0.0.1/tcp/0").unwrap(),
             bootnodes: vec![],
             discovery_udp_port: None,
+            identity_signer: None,
+            allowed_peer_ids: None,
         })
         .unwrap();
 
@@ -1496,6 +1671,94 @@ mod tests {
     }
 
     #[test]
+    fn item7_validator_rejects_unknown_peer_keys() {
+        let kp_val = PqKeypair::from_seed([0x71u8; 32], 4).unwrap();
+        let kp_peer = PqKeypair::from_seed([0x72u8; 32], 4).unwrap();
+        let kp_stranger = PqKeypair::from_seed([0x73u8; 32], 4).unwrap();
+
+        let id_val = kp_val.key_hash();
+        let id_peer = kp_peer.key_hash();
+
+        let mut val_allow = BTreeSet::new();
+        val_allow.insert(id_peer);
+
+        let (val, _rx_v) = P2pNode::start(P2pConfig {
+            chain_id: DEFAULT_CHAIN_ID.to_string(),
+            identity: Some(kp_val),
+            listen_addr: P2pNode::loopback_multiaddr(0),
+            bootnodes: vec![],
+            discovery_udp_port: None,
+            identity_signer: None,
+            allowed_peer_ids: Some(val_allow),
+        })
+        .unwrap();
+
+        let (stranger, _rx_s) = P2pNode::start(P2pConfig {
+            chain_id: DEFAULT_CHAIN_ID.to_string(),
+            identity: Some(kp_stranger),
+            listen_addr: P2pNode::loopback_multiaddr(0),
+            bootnodes: vec![],
+            discovery_udp_port: None,
+            identity_signer: None,
+            allowed_peer_ids: None,
+        })
+        .unwrap();
+
+        // Stranger tries inbound handshake into validator -> must be rejected!
+        let _ = stranger.dial(val.listen_multiaddr());
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            val.peer_count(),
+            0,
+            "validator accepted inbound connection from unknown peer key!"
+        );
+
+        // Validator tries outbound dial to stranger -> must also be rejected!
+        let _ = val.dial(stranger.listen_multiaddr());
+        thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            val.peer_count(),
+            0,
+            "validator completed outbound handshake with unknown peer key!"
+        );
+
+        // Known peer IS allowed!
+        let mut peer_allow = BTreeSet::new();
+        peer_allow.insert(id_val);
+        let (peer, _rx_p) = P2pNode::start(P2pConfig {
+            chain_id: DEFAULT_CHAIN_ID.to_string(),
+            identity: Some(kp_peer),
+            listen_addr: P2pNode::loopback_multiaddr(0),
+            bootnodes: vec![val.listen_multiaddr().clone()],
+            discovery_udp_port: None,
+            identity_signer: None,
+            allowed_peer_ids: Some(peer_allow),
+        })
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while (val.peer_count() < 1 || peer.peer_count() < 1) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(val.peer_count(), 1, "validator must accept allowlisted peer");
+        assert_eq!(peer.peer_count(), 1, "peer must accept allowlisted validator");
+
+        // Stranger trying sync_from_peer must be rejected!
+        let sync_res = stranger.sync_from_peer(
+            val.listen_multiaddr(),
+            Digest::ZERO,
+            0,
+            None,
+            &[],
+            &HashStarkBackend,
+        );
+        assert!(sync_res.is_err(), "validator must reject sync from unknown peer key");
+
+        val.shutdown();
+        peer.shutdown();
+        stranger.shutdown();
+    }
+
+    #[test]
     fn per_ip_conn_limit_blocks_single_ip_flood() {
         let (server, _rx) = P2pNode::start(P2pConfig {
             chain_id: "mote-testnet-0".to_string(),
@@ -1503,6 +1766,8 @@ mod tests {
             listen_addr: Multiaddr::parse("/ip4/127.0.0.1/tcp/0").unwrap(),
             bootnodes: vec![],
             discovery_udp_port: None,
+            identity_signer: None,
+            allowed_peer_ids: None,
         })
         .unwrap();
         let addr = server.local_addr();
@@ -1538,6 +1803,9 @@ mod tests {
             buf.clear();
             if i % 4 == 0 && len > 0 {
                 buf.push(HANDSHAKE_VERSION);
+            }
+            if i % 5 == 0 && len > 0 {
+                buf.push(3);
             }
             while buf.len() < len {
                 buf.extend_from_slice(&next_u64().to_le_bytes());

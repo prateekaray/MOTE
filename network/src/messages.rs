@@ -7,8 +7,10 @@ use mote_consensus::slashing::{
 };
 use mote_kernel::codec::{CodecError, Decoder, Encoder, MAX_CODEC_VEC_LEN};
 use mote_kernel::hash::{domain_hash, Digest, Nullifier, StateObject};
-use mote_kernel::pq_sig::PqPublicKey;
-use mote_kernel::verifier::{BlockProof, FoldedQuorumCert, TransitionProof};
+use mote_kernel::pq_sig::{PqPublicKey, PqSignature};
+use mote_kernel::verifier::{
+    BlockProof, FoldedQuorumCert, SignedTimeout, TimeoutCert, TransitionProof, VotePhase,
+};
 use mote_prover::folder::FolderVote;
 
 use crate::{TOPIC_BLOCKS, TOPIC_INTENTS, TOPIC_VOTES};
@@ -147,19 +149,31 @@ pub const MAX_BLOCK_TXS: usize = 64;
 /// Maximum blocks returned inside a single v2 `/mote/sync/v1` catch-up response.
 pub const MAX_SYNC_BLOCKS: usize = 64;
 
-/// Payload carried on `/mote/blocks/v1` (wire version 2).
+/// Payload carried on `/mote/blocks/v1` (wire version 3).
 #[derive(Clone, Debug)]
 pub enum BlockMessage {
-    /// Leader proposal awaiting independent validation and 1-round PQ votes from committee members.
+    /// Leader-signed proposal awaiting independent validation and 2-phase PQ votes.
     Proposal {
+        /// Domain-separated hash of `chain_id`.
+        chain_id_hash: Digest,
         /// Proposed block height (`0` at genesis).
         height: u64,
+        /// Proposed consensus view within `height`.
+        view: u64,
+        /// Expected leader identifier (`leader_for_height_view`).
+        proposer_id: Digest,
         /// Expected parent `StateRoot`.
         prev_state_root: Digest,
         /// Expected parent `BlockProof::proof_hash()` (`Digest::ZERO` at height `0`).
         prev_block_proof_hash: Digest,
-        /// Verified client-side v2 transactions included in this block.
+        /// Optional `PrepareQC` locking a candidate across view change (`justify_qc.view < view`).
+        justify_qc: Option<Box<FoldedQuorumCert>>,
+        /// Required when `view > 0`: `TimeoutCert` proving `2/3+` timed out at `view - 1`.
+        justify_tc: Option<Box<TimeoutCert>>,
+        /// Verified client-side v3 transactions included in this block.
         transactions: Vec<TransitionProof>,
+        /// Leader's WOTS+/MSS signature over the canonical v3 proposal digest.
+        signature: Box<PqSignature>,
     },
     /// Finalized block carrying its committee-verified `BlockProof` and full transactions for replay.
     Finalized {
@@ -171,7 +185,7 @@ pub enum BlockMessage {
         finality_ms: u64,
         /// Constant-size folded `BlockProof`.
         block_proof: Box<BlockProof>,
-        /// Full v2 transactions so peers verify and apply state atomically.
+        /// Full v3 transactions so peers verify and apply state atomically.
         transactions: Vec<TransitionProof>,
     },
 }
@@ -196,22 +210,46 @@ fn read_tx_vec(dec: &mut Decoder<'_>) -> Result<Vec<TransitionProof>, CodecError
 }
 
 impl BlockMessage {
-    /// Encodes the v2 block message.
+    /// Encodes the v3 block message.
     pub fn encode(&self) -> Vec<u8> {
         let mut enc = Encoder::new();
-        enc.write_u8(2);
+        enc.write_u8(3);
         match self {
             Self::Proposal {
+                chain_id_hash,
                 height,
+                view,
+                proposer_id,
                 prev_state_root,
                 prev_block_proof_hash,
+                justify_qc,
+                justify_tc,
                 transactions,
+                signature,
             } => {
                 enc.write_u8(1);
+                enc.write_digest(chain_id_hash);
                 enc.write_u64(*height);
+                enc.write_u64(*view);
+                enc.write_digest(proposer_id);
                 enc.write_digest(prev_state_root);
                 enc.write_digest(prev_block_proof_hash);
+                match justify_qc {
+                    Some(qc) => {
+                        enc.write_bool(true);
+                        enc.write_quorum_cert(qc);
+                    }
+                    None => enc.write_bool(false),
+                }
+                match justify_tc {
+                    Some(tc) => {
+                        enc.write_bool(true);
+                        enc.write_timeout_cert(tc);
+                    }
+                    None => enc.write_bool(false),
+                }
                 write_tx_vec(&mut enc, transactions);
+                enc.write_pq_signature(signature);
             }
             Self::Finalized {
                 slot,
@@ -231,21 +269,47 @@ impl BlockMessage {
         enc.finish()
     }
 
-    /// Decodes a v2 block message strictly.
+    /// Decodes a v3 block message strictly.
     pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
         let mut dec = Decoder::new(bytes);
         let ver = dec.read_u8()?;
-        if ver != 2 {
+        if ver != 3 {
             return Err(CodecError::InvalidTag("BlockMessage_version", u32::from(ver)));
         }
         let tag = dec.read_u8()?;
         let msg = match tag {
-            1 => Self::Proposal {
-                height: dec.read_u64()?,
-                prev_state_root: dec.read_digest()?,
-                prev_block_proof_hash: dec.read_digest()?,
-                transactions: read_tx_vec(&mut dec)?,
-            },
+            1 => {
+                let chain_id_hash = dec.read_digest()?;
+                let height = dec.read_u64()?;
+                let view = dec.read_u64()?;
+                let proposer_id = dec.read_digest()?;
+                let prev_state_root = dec.read_digest()?;
+                let prev_block_proof_hash = dec.read_digest()?;
+                let justify_qc = if dec.read_bool()? {
+                    Some(Box::new(dec.read_quorum_cert()?))
+                } else {
+                    None
+                };
+                let justify_tc = if dec.read_bool()? {
+                    Some(Box::new(dec.read_timeout_cert()?))
+                } else {
+                    None
+                };
+                let transactions = read_tx_vec(&mut dec)?;
+                let signature = Box::new(dec.read_pq_signature()?);
+                Self::Proposal {
+                    chain_id_hash,
+                    height,
+                    view,
+                    proposer_id,
+                    prev_state_root,
+                    prev_block_proof_hash,
+                    justify_qc,
+                    justify_tc,
+                    transactions,
+                    signature,
+                }
+            }
             2 => Self::Finalized {
                 slot: dec.read_u64()?,
                 epoch: dec.read_u64()?,
@@ -260,31 +324,50 @@ impl BlockMessage {
     }
 }
 
-/// Payload carried on `/mote/votes/v1`.
+/// Payload carried on `/mote/votes/v1` (wire version 3).
 #[derive(Clone, Debug)]
 pub enum VoteMessage {
-    /// Individual post-quantum Folder vote.
+    /// Individual post-quantum Folder vote (`Prepare` or `Commit`).
     Vote(Box<FolderVote>),
-    /// Aggregated folded quorum certificate.
+    /// Aggregated folded `Commit` quorum certificate.
     QuorumCert(FoldedQuorumCert),
-    /// Equivocation evidence proving double-signing at one height.
+    /// Equivocation evidence proving double-signing at one `(chain_id, height, view, phase)`.
     Equivocation(Box<EquivocationEvidence>),
-    /// Censorship omission fraud proof.
+    /// Censorship omission fraud proof (reporting only; slashing disabled).
     OmissionProof(OmissionFraudProof),
+    /// Signed view-change timeout message for `(height, view)`.
+    Timeout(Box<SignedTimeout>),
+    /// Aggregated `TimeoutCert` justifying advance to `view + 1`.
+    TimeoutCert(Box<TimeoutCert>),
+    /// Aggregated `PrepareQC` enabling validators to durably lock and emit `Commit` votes.
+    PrepareQc(Box<FoldedQuorumCert>),
 }
 
 fn encode_folder_vote(enc: &mut Encoder, v: &FolderVote) {
+    enc.write_digest(&v.chain_id_hash);
     enc.write_digest(&v.folder_id);
     enc.write_u64(v.block_height);
+    enc.write_u64(v.view);
+    enc.write_u8(v.phase.to_u8());
     enc.write_digest(&v.block_hash);
     enc.write_digest(&v.state_root);
     enc.write_pq_signature(&v.signature);
 }
 
 fn decode_folder_vote(dec: &mut Decoder<'_>) -> Result<FolderVote, CodecError> {
+    let chain_id_hash = dec.read_digest()?;
+    let folder_id = dec.read_digest()?;
+    let block_height = dec.read_u64()?;
+    let view = dec.read_u64()?;
+    let phase_raw = dec.read_u8()?;
+    let phase = VotePhase::from_u8(phase_raw)
+        .ok_or(CodecError::InvalidTag("VotePhase", u32::from(phase_raw)))?;
     Ok(FolderVote {
-        folder_id: dec.read_digest()?,
-        block_height: dec.read_u64()?,
+        chain_id_hash,
+        folder_id,
+        block_height,
+        view,
+        phase,
         block_hash: dec.read_digest()?,
         state_root: dec.read_digest()?,
         signature: dec.read_pq_signature()?,
@@ -292,9 +375,10 @@ fn decode_folder_vote(dec: &mut Decoder<'_>) -> Result<FolderVote, CodecError> {
 }
 
 impl VoteMessage {
-    /// Encodes the vote/evidence message.
+    /// Encodes the v3 vote/evidence/timeout message.
     pub fn encode(&self) -> Vec<u8> {
         let mut enc = Encoder::new();
+        enc.write_u8(3);
         match self {
             Self::Vote(v) => {
                 enc.write_u8(1);
@@ -336,13 +420,29 @@ impl VoteMessage {
                     enc.write_pq_signature(&w.signature);
                 }
             }
+            Self::Timeout(t) => {
+                enc.write_u8(5);
+                enc.write_signed_timeout(t);
+            }
+            Self::TimeoutCert(tc) => {
+                enc.write_u8(6);
+                enc.write_timeout_cert(tc);
+            }
+            Self::PrepareQc(qc) => {
+                enc.write_u8(7);
+                enc.write_quorum_cert(qc);
+            }
         }
         enc.finish()
     }
 
-    /// Decodes a vote/evidence message strictly.
+    /// Decodes a v3 vote/evidence/timeout message strictly.
     pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
         let mut dec = Decoder::new(bytes);
+        let ver = dec.read_u8()?;
+        if ver != 3 {
+            return Err(CodecError::InvalidTag("VoteMessage_version", u32::from(ver)));
+        }
         let tag = dec.read_u8()?;
         let msg = match tag {
             1 => Self::Vote(Box::new(decode_folder_vote(&mut dec)?)),
@@ -405,6 +505,9 @@ impl VoteMessage {
                     gossip_witnesses,
                 })
             }
+            5 => Self::Timeout(Box::new(dec.read_signed_timeout()?)),
+            6 => Self::TimeoutCert(Box::new(dec.read_timeout_cert()?)),
+            7 => Self::PrepareQc(Box::new(dec.read_quorum_cert()?)),
             other => return Err(CodecError::InvalidTag("VoteMessage", u32::from(other))),
         };
         dec.ensure_finished()?;
@@ -476,7 +579,7 @@ impl GossipFrame {
     }
 }
 
-/// Request sent on `/mote/sync/v1` (wire version 2) by a joining or catching-up node.
+/// Request sent on `/mote/sync/v1` (wire version 3) by a joining or catching-up node.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SyncRequest {
     /// Chain identifier (e.g., `"mote-testnet-0"`).
@@ -488,21 +591,21 @@ pub struct SyncRequest {
 }
 
 impl SyncRequest {
-    /// Encodes the v2 sync request.
+    /// Encodes the v3 sync request.
     pub fn encode(&self) -> Vec<u8> {
         let mut enc = Encoder::new();
-        enc.write_u8(2);
+        enc.write_u8(3);
         enc.write_str(&self.chain_id);
         enc.write_digest(&self.genesis_hash);
         enc.write_u64(self.from_height);
         enc.finish()
     }
 
-    /// Decodes a v2 sync request.
+    /// Decodes a v3 sync request.
     pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
         let mut dec = Decoder::new(bytes);
         let ver = dec.read_u8()?;
-        if ver != 2 {
+        if ver != 3 {
             return Err(CodecError::InvalidTag("SyncRequest_version", u32::from(ver)));
         }
         let chain_id = dec.read_str()?;
@@ -517,7 +620,7 @@ impl SyncRequest {
     }
 }
 
-/// Response returned on `/mote/sync/v1` (wire version 2) carrying sequential blocks + txs
+/// Response returned on `/mote/sync/v1` (wire version 3) carrying sequential blocks + txs
 /// so peers verify exact parent linkage, committee QC signatures, and every state transition.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SyncResponse {
@@ -540,10 +643,10 @@ pub struct SyncResponse {
 }
 
 impl SyncResponse {
-    /// Encodes the v2 sync response.
+    /// Encodes the v3 sync response.
     pub fn encode(&self) -> Vec<u8> {
         let mut enc = Encoder::new();
-        enc.write_u8(2);
+        enc.write_u8(3);
         enc.write_str(&self.chain_id);
         enc.write_digest(&self.genesis_root);
         enc.write_u64(self.slot);
@@ -559,11 +662,11 @@ impl SyncResponse {
         enc.finish()
     }
 
-    /// Decodes a v2 sync response.
+    /// Decodes a v3 sync response.
     pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
         let mut dec = Decoder::new(bytes);
         let ver = dec.read_u8()?;
-        if ver != 2 {
+        if ver != 3 {
             return Err(CodecError::InvalidTag("SyncResponse_version", u32::from(ver)));
         }
         let chain_id = dec.read_str()?;
@@ -610,7 +713,7 @@ pub enum NetworkError {
     InvalidFrame(&'static str),
     /// Binary payload decoding failed.
     Codec(CodecError),
-    /// Remote peer rejected handshake (e.g., wrong chain ID).
+    /// Remote peer rejected handshake (e.g., wrong chain ID or unauthorized key).
     HandshakeRejected(String),
     /// Stateless sync proof failed genesis-to-tip verification.
     SyncVerificationFailed(String),
@@ -670,6 +773,7 @@ mod tests {
     #[test]
     fn vote_message_rejects_oversized_omission_witness_count() {
         let mut enc = Encoder::new();
+        enc.write_u8(3); // VoteMessage v3
         enc.write_u8(4); // OmissionProof tag
         enc.write_digest(&Digest::ZERO); // intent_id
         enc.write_u128(200); // intent_fee
@@ -681,5 +785,17 @@ mod tests {
             VoteMessage::decode(&enc.finish()),
             Err(CodecError::LengthLimitExceeded("gossip_witnesses", 4096))
         ));
+    }
+
+    #[test]
+    fn vote_and_block_reject_legacy_v2_version() {
+        let mut enc = Encoder::new();
+        enc.write_u8(2);
+        enc.write_u8(1);
+        assert!(BlockMessage::decode(&enc.finish()).is_err());
+        let mut enc2 = Encoder::new();
+        enc2.write_u8(2);
+        enc2.write_u8(1);
+        assert!(VoteMessage::decode(&enc2.finish()).is_err());
     }
 }

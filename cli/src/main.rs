@@ -14,6 +14,7 @@
 
 mod node_runtime;
 
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
@@ -28,12 +29,17 @@ use mote_consensus::slashing::{
     OmissionFraudProof, PPM_DENOM,
 };
 use mote_consensus::weights::{compute_fee_split, compute_weight, FolderState, DEFAULT_KAPPA};
-use mote_kernel::hash::{domain_hash, Digest, MerkleTree, Nullifier, OwnershipMode, StateObject};
+use mote_kernel::hash::{
+    chain_id_hash, domain_hash, Digest, MerkleTree, Nullifier, OwnershipMode, StateObject,
+    DEFAULT_CHAIN_ID,
+};
 use mote_kernel::pq_sig::{PqKeypair, PqSignature, DEFAULT_MSS_HEIGHT};
 use mote_kernel::predicate::{
     AmmPoolState, InvariantId, LpBondAction, LpBondState, TokenState, TransitionPayload,
 };
-use mote_kernel::verifier::{verify_block_proof, verify_transition, BlockProof, ProofBackend};
+use mote_kernel::verifier::{
+    verify_block_proof, verify_transition, BlockProof, ProofBackend, VotePhase,
+};
 use mote_network::multiaddr::Multiaddr;
 use mote_prover::folder::{fold_block, FolderVote, ValidatorEntry};
 use mote_prover::stark::{prove_transition, HashStarkBackend};
@@ -104,6 +110,7 @@ fn print_node_help() {
     println!("  --listen <multiaddr>       Listen address (default: /ip4/127.0.0.1/tcp/9000)");
     println!("  --bootnodes <csv>          Comma-separated bootnode multiaddresses");
     println!("  --key-file <path>          Persistent 0o600 MSS validator key file (from `mote keygen`)");
+    println!("  --allow-peers <csv_hex>    Additional non-validator peer key hashes allowed to connect");
     println!("  --rpc-port <port>          Enable HTTP/1.1 + CORS + WebSocket RPC server");
     println!("  --rpc-host <host>          RPC bind host (default: 127.0.0.1)");
     println!("  --data-dir <dir>           Persistent storage directory (default: .mote/testnet-0)");
@@ -142,6 +149,7 @@ fn has_flag(args: &[String], flag: &str) -> bool {
         "--listen",
         "--bootnodes",
         "--key-file",
+        "--allow-peers",
         "--height",
         "--rpc-port",
         "--rpc-host",
@@ -267,11 +275,11 @@ fn cmd_keygen(args: &[String]) -> Result<(), String> {
         flag_value(args, "--out").ok_or_else(|| "missing required --out <path>".to_string())?,
     );
     let height = flag_value(args, "--height")
-        .unwrap_or("6")
+        .unwrap_or("8")
         .parse::<u8>()
         .map_err(|_| "invalid --height integer".to_string())?;
-    if height == 0 || height > 12 {
-        return Err("--height must be between 1 and 12".to_string());
+    if height == 0 || height > 10 {
+        return Err("--height must be between 1 and 10 (MAX_MSS_HEIGHT)".to_string());
     }
     let signer = mote_storage::PersistentSigner::create_random(&out_path, height)
         .map_err(|e| format!("keygen failed: {e}"))?;
@@ -346,7 +354,8 @@ fn sign_transition_digest(
     fee: u64,
 ) -> Result<PqSignature, String> {
     use mote_kernel::verifier::TransitionProof;
-    let msg = TransitionProof::sign_message(inv, ownership, obj_id, prior_comm, next_comm, nullifier, fee);
+    let cid = chain_id_hash(DEFAULT_CHAIN_ID);
+    let msg = TransitionProof::sign_message(&cid, inv, ownership, obj_id, prior_comm, next_comm, nullifier, fee);
     kp.sign(&msg).map_err(|e| e.to_string())
 }
 
@@ -364,6 +373,7 @@ fn cmd_init(args: &[String]) -> Result<(), String> {
     let genesis_token = StateObject {
         id: domain_hash(b"MOTE:OBJ:GENESIS", &[b"treasury"]),
         owner: pk_hash,
+        counterparty: None,
         invariant_id: InvariantId::TokenConservation.as_u32(),
         ownership: OwnershipMode::Owned,
         version: 0,
@@ -377,6 +387,7 @@ fn cmd_init(args: &[String]) -> Result<(), String> {
     let genesis_amm = StateObject {
         id: domain_hash(b"MOTE:OBJ:GENESIS", &[b"amm-mote-usdc"]),
         owner: pk_hash,
+        counterparty: None,
         invariant_id: InvariantId::AmmConstantProduct.as_u32(),
         ownership: OwnershipMode::Shared,
         version: 0,
@@ -905,28 +916,7 @@ fn cmd_prove(args: &[String]) -> Result<(), String> {
             )
         }
         "amm" | "AmmConstantProduct" => {
-            let fee_bps = u16::try_from(json.get_u64_or("fee_bps", 30)?)
-                .map_err(|_| "fee_bps exceeds u16".to_string())?;
-            let lp_shares = json.get_u128_or("lp_shares", 100_000)?;
-            let prior = AmmPoolState {
-                reserve_x: json.get_u128("prior_x")?,
-                reserve_y: json.get_u128("prior_y")?,
-                fee_bps,
-                lp_shares,
-            };
-            let next = AmmPoolState {
-                reserve_x: json.get_u128("next_x")?,
-                reserve_y: json.get_u128("next_y")?,
-                fee_bps,
-                lp_shares,
-            };
-            let dx_in = json.get_u128_or("dx_in", 0)?;
-            (
-                prior.encode(),
-                next.encode(),
-                TransitionPayload::AmmSwap { prior, next, dx_in },
-                OwnershipMode::Shared,
-            )
+            return Err("AMM swaps are disabled until input and output assets move atomically (Item 5)".to_string());
         }
         "lp" | "LpCooldownBond" => {
             let prior = LpBondState {
@@ -973,6 +963,7 @@ fn cmd_prove(args: &[String]) -> Result<(), String> {
     let prior_obj = StateObject {
         id: obj_id,
         owner: pk.key_hash(),
+        counterparty: None,
         invariant_id: inv_id.as_u32(),
         ownership,
         version: 0,
@@ -1041,13 +1032,14 @@ fn cmd_prove(args: &[String]) -> Result<(), String> {
 fn run_devnet_folding(blocks: usize, txs_per_block: usize) -> Result<(BlockProof, Digest, u64, f64, usize), String> {
     let backend = HashStarkBackend;
     let mut store = LocalStateStore::new_default().map_err(|e| e.to_string())?;
+    let cid_hash = chain_id_hash(DEFAULT_CHAIN_ID);
 
     let mut folder_kps: Vec<PqKeypair> = Vec::new();
     let mut validators: Vec<ValidatorEntry> = Vec::new();
     for i in 0..4u8 {
         let mut seed = [0u8; 32];
         seed[0] = 0xA0 + i;
-        let kp = PqKeypair::from_seed(seed, 5).map_err(|e| e.to_string())?;
+        let kp = PqKeypair::from_seed(seed, 6).map_err(|e| e.to_string())?;
         let id = domain_hash(b"MOTE:FOLDER", &[&[i]]);
         let w = compute_weight(5_000_000, 100_000, DEFAULT_KAPPA);
         validators.push(ValidatorEntry {
@@ -1058,28 +1050,28 @@ fn run_devnet_folding(blocks: usize, txs_per_block: usize) -> Result<(BlockProof
         folder_kps.push(kp);
     }
 
-    let mut pools: Vec<(u64, StateObject, AmmPoolState, PqKeypair)> = Vec::new();
+    let mut accounts: Vec<(u64, StateObject, TokenState, PqKeypair)> = Vec::new();
     for i in 0..txs_per_block {
         let mut seed = [0u8; 32];
         seed[0] = 0x30;
         seed[1..9].copy_from_slice(&(i as u64).to_le_bytes());
-        let kp = PqKeypair::from_seed(seed, 5).map_err(|e| e.to_string())?;
-        let state = AmmPoolState {
-            reserve_x: 1_000_000 + (i as u128) * 10_000,
-            reserve_y: 2_000_000,
-            fee_bps: 30,
-            lp_shares: 100_000,
+        let kp = PqKeypair::from_seed(seed, 6).map_err(|e| e.to_string())?;
+        let state = TokenState {
+            balance_a: 1_000_000 + (i as u128) * 10_000,
+            balance_b: 0,
+            total_supply: 1_000_000 + (i as u128) * 10_000,
         };
         let obj = StateObject {
-            id: domain_hash(b"MOTE:POOL", &[&(i as u64).to_le_bytes()]),
+            id: domain_hash(b"MOTE:TOK", &[&(i as u64).to_le_bytes()]),
             owner: kp.key_hash(),
-            invariant_id: InvariantId::AmmConstantProduct.as_u32(),
-            ownership: OwnershipMode::Shared,
+            counterparty: None,
+            invariant_id: InvariantId::TokenConservation.as_u32(),
+            ownership: OwnershipMode::Owned,
             version: 0,
             payload: state.encode(),
         };
         store.put_object(i as u64, obj.clone()).map_err(|e| e.to_string())?;
-        pools.push((i as u64, obj, state, kp));
+        accounts.push((i as u64, obj, state, kp));
     }
     let genesis_root = store.state_root();
     let mut client_store = store.clone();
@@ -1088,16 +1080,13 @@ fn run_devnet_folding(blocks: usize, txs_per_block: usize) -> Result<(BlockProof
 
     for _b in 0..blocks {
         let mut batch = Vec::with_capacity(txs_per_block);
-        for (leaf_idx, obj, cur_state, kp) in &mut pools {
-            let dx_in = 10_000u128;
-            let num = cur_state.reserve_x * cur_state.reserve_y * 10_000;
-            let den = cur_state.reserve_x * 10_000 + dx_in * (10_000 - u128::from(cur_state.fee_bps));
-            let next_y = num.div_ceil(den);
-            let next_state = AmmPoolState {
-                reserve_x: cur_state.reserve_x + dx_in,
-                reserve_y: next_y,
-                fee_bps: cur_state.fee_bps,
-                lp_shares: cur_state.lp_shares,
+        for (leaf_idx, obj, cur_state, kp) in &mut accounts {
+            let amount = 1_000u128;
+            let fee_burned = 100u128;
+            let next_state = TokenState {
+                balance_a: cur_state.balance_a - amount - fee_burned,
+                balance_b: cur_state.balance_b + amount,
+                total_supply: cur_state.total_supply - fee_burned,
             };
             let next_obj = StateObject {
                 version: obj.version + 1,
@@ -1108,8 +1097,8 @@ fn run_devnet_folding(blocks: usize, txs_per_block: usize) -> Result<(BlockProof
             let nullifier = Nullifier::derive_for_object(obj);
             let sig = sign_transition_digest(
                 kp,
-                InvariantId::AmmConstantProduct,
-                OwnershipMode::Shared,
+                InvariantId::TokenConservation,
+                OwnershipMode::Owned,
                 &obj.id,
                 &obj.commitment(),
                 &next_obj.commitment(),
@@ -1119,12 +1108,12 @@ fn run_devnet_folding(blocks: usize, txs_per_block: usize) -> Result<(BlockProof
             let tx = prove_transition(
                 &witness,
                 next_obj.clone(),
-                TransitionPayload::AmmSwap {
+                TransitionPayload::Token {
                     prior: *cur_state,
                     next: next_state,
-                    dx_in,
+                    fee_burned,
                 },
-                OwnershipMode::Shared,
+                OwnershipMode::Owned,
                 100,
                 &kp.public_key(),
                 &sig,
@@ -1140,7 +1129,15 @@ fn run_devnet_folding(blocks: usize, txs_per_block: usize) -> Result<(BlockProof
         }
 
         let prev_ref = chain.last();
+        let next_h = prev_ref.map_or(0, |p| p.height.saturating_add(1));
+        let leader_id = mote_kernel::verifier::leader_for_height_view(next_h, 0, &validators)
+            .ok_or_else(|| "empty validator set".to_string())?;
         let val_ids: Vec<Digest> = validators.iter().map(|v| v.id).collect();
+        let leader_idx = val_ids
+            .iter()
+            .position(|id| *id == leader_id)
+            .ok_or_else(|| "leader index missing".to_string())?;
+        let kps_cell = std::cell::RefCell::new(&mut folder_kps);
         let block = fold_block(
             genesis_root,
             prev_ref,
@@ -1148,14 +1145,32 @@ fn run_devnet_folding(blocks: usize, txs_per_block: usize) -> Result<(BlockProof
             &batch,
             &validators,
             &backend,
-            |height, block_hash, state_root| {
-                let mut votes = Vec::with_capacity(folder_kps.len());
-                for (i, kp) in folder_kps.iter_mut().enumerate() {
-                    let msg = FolderVote::sign_message(height, &block_hash, &state_root);
+            |prop_msg| {
+                let mut kps = kps_cell.borrow_mut();
+                let sig = kps[leader_idx]
+                    .sign(&prop_msg)
+                    .map_err(|_| mote_prover::folder::FolderError::StateUpdateFailed)?;
+                Ok((leader_id, sig))
+            },
+            |height, view, block_hash, state_root| {
+                let mut kps = kps_cell.borrow_mut();
+                let mut votes = Vec::with_capacity(kps.len());
+                for (i, kp) in kps.iter_mut().enumerate() {
+                    let msg = FolderVote::sign_message(
+                        &cid_hash,
+                        height,
+                        view,
+                        VotePhase::Commit,
+                        &block_hash,
+                        &state_root,
+                    );
                     if let Ok(sig) = kp.sign(&msg) {
                         votes.push(FolderVote {
+                            chain_id_hash: cid_hash,
                             folder_id: val_ids[i],
                             block_height: height,
+                            view,
+                            phase: VotePhase::Commit,
                             block_hash,
                             state_root,
                             signature: sig,
@@ -1173,7 +1188,7 @@ fn run_devnet_folding(blocks: usize, txs_per_block: usize) -> Result<(BlockProof
     let mut prev_link: Option<(u64, Digest, Digest)> = None;
     for blk in &chain {
         let p_ref = prev_link.as_ref().map(|(h, r, ph)| (*h, r, ph));
-        verify_block_proof(blk, &genesis_root, p_ref, &validators, &backend)
+        verify_block_proof(blk, &cid_hash, &genesis_root, p_ref, &validators, &backend)
             .map_err(|e| e.to_string())?;
         prev_link = Some((blk.height, blk.state_root, blk.proof_hash()));
     }
@@ -1206,7 +1221,7 @@ fn cmd_fold(args: &[String]) -> Result<(), String> {
     let raw_kb = raw_bytes as f64 / 1024.0;
     let fee_split = compute_fee_split(u128::from(total_txs) * 100);
 
-    println!("Folded {blocks} blocks ({total_txs} shared AMM transitions) into constant-size BlockProof");
+    println!("Folded {blocks} blocks ({total_txs} TokenConservation transitions) into v3 BlockProof");
     println!("  Genesis StateRoot  : {genesis_root}");
     println!("  Tip StateRoot      : {}", tip.state_root);
     println!("  Tip Block Height   : {}", tip.height);
@@ -1251,6 +1266,14 @@ fn cmd_node(args: &[String]) -> Result<(), String> {
     let listen_multiaddr = Multiaddr::parse(listen_str).map_err(|e| e.to_string())?;
     let bootnodes_csv = flag_value(args, "--bootnodes").unwrap_or("");
     let bootnodes = Multiaddr::parse_list(bootnodes_csv).map_err(|e| e.to_string())?;
+    let mut allowed_peers = BTreeSet::new();
+    if let Some(csv) = flag_value(args, "--allow-peers") {
+        for part in csv.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let d = Digest::from_hex(part)
+                .map_err(|e| format!("invalid --allow-peers digest '{part}': {e}"))?;
+            allowed_peers.insert(d);
+        }
+    }
     let rpc_port = match flag_value(args, "--rpc-port") {
         Some(p) => Some(p.parse::<u16>().map_err(|_| "invalid --rpc-port".to_string())?),
         None => None,
@@ -1281,6 +1304,7 @@ fn cmd_node(args: &[String]) -> Result<(), String> {
         rpc_host,
         data_dir,
         key_file,
+        allowed_peers,
         light_mode,
         folder_name: folder_name.clone(),
         slot_interval_ms,
@@ -1328,11 +1352,13 @@ fn run_verify_from_genesis(slots: usize) -> Result<(), String> {
     let mut tok_obj = StateObject {
         id: domain_hash(b"MOTE:CAUSAL:USER", &[b"alice"]),
         owner: user_pk.key_hash(),
+        counterparty: None,
         invariant_id: InvariantId::TokenConservation.as_u32(),
         ownership: OwnershipMode::Owned,
         version: 0,
         payload: tok_state.encode(),
     };
+    let cid_hash = chain_id_hash(DEFAULT_CHAIN_ID);
     causal.register_object(&tok_obj).map_err(|e| e.to_string())?;
     for _ in 0..slots {
         let next_state = TokenState {
@@ -1347,7 +1373,7 @@ fn run_verify_from_genesis(slots: usize) -> Result<(), String> {
         };
         let nullifier = Nullifier::derive_for_object(&tok_obj);
         let sig = user_kp
-            .sign(&CausalTransfer::sign_message(&tok_obj, &next_obj, &nullifier))
+            .sign(&CausalTransfer::sign_message_for_chain(&cid_hash, &tok_obj, &next_obj, &nullifier))
             .map_err(|e| e.to_string())?;
         let tx = CausalTransfer {
             prior_object: tok_obj,
@@ -1464,11 +1490,13 @@ fn simulate_censorship() -> Result<(), String> {
     let mut obj = StateObject {
         id: domain_hash(b"MOTE:USER", &[b"p2p-during-censorship"]),
         owner: user_pk.key_hash(),
+        counterparty: None,
         invariant_id: InvariantId::TokenConservation.as_u32(),
         ownership: OwnershipMode::Owned,
         version: 0,
         payload: state.encode(),
     };
+    let cid_hash = chain_id_hash(DEFAULT_CHAIN_ID);
     causal.register_object(&obj).map_err(|e| e.to_string())?;
 
     println!("=== Adversarial Simulation: 51% Censorship (Omission Fraud Proofs) ===");
@@ -1518,7 +1546,7 @@ fn simulate_censorship() -> Result<(), String> {
         };
         let nullifier = Nullifier::derive_for_object(&obj);
         let sig = user_kp
-            .sign(&CausalTransfer::sign_message(&obj, &next_obj, &nullifier))
+            .sign(&CausalTransfer::sign_message_for_chain(&cid_hash, &obj, &next_obj, &nullifier))
             .map_err(|e| e.to_string())?;
         causal
             .process_transfer(&CausalTransfer {

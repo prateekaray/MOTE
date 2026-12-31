@@ -7,9 +7,9 @@
 use std::collections::BTreeMap;
 use std::fmt;
 
-use mote_kernel::hash::Digest;
+use mote_kernel::hash::{chain_id_hash, Digest, DEFAULT_CHAIN_ID};
 use mote_kernel::pq_sig::PqPublicKey;
-use mote_kernel::verifier::FoldedQuorumCert;
+use mote_kernel::verifier::{FoldedQuorumCert, VotePhase};
 use mote_prover::folder::{fold_quorum_cert, FolderError, FolderVote, ValidatorEntry};
 
 use crate::slashing::{apply_equivocation_slash, EquivocationEvidence, SlashReport};
@@ -24,10 +24,10 @@ pub struct FolderRecord {
     pub public_key: PqPublicKey,
 }
 
-/// Result of finalizing a block height in 1 round.
+/// Result of finalizing a block height in a consensus round.
 #[derive(Clone, Debug)]
 pub struct FinalityOutcome {
-    /// Finalized post-quantum quorum certificate.
+    /// Finalized post-quantum `Commit` quorum certificate.
     pub quorum_cert: FoldedQuorumCert,
     /// Automated slashing reports triggered during vote aggregation (if any).
     pub slash_reports: Vec<SlashReport>,
@@ -59,22 +59,34 @@ impl From<FolderError> for FinalityError {
     }
 }
 
-/// 1-round Proof-of-Folding finality engine.
+/// 2-phase Proof-of-Folding finality engine bound to a specific `chain_id_hash`.
 #[derive(Clone, Debug)]
 pub struct FinalityEngine {
+    chain_id_hash: Digest,
     kappa: u128,
     folders: BTreeMap<Digest, FolderRecord>,
     last_finalized_height: Option<u64>,
 }
 
 impl FinalityEngine {
-    /// Initializes a finality engine with leverage cap `kappa` (default `70`).
+    /// Initializes a finality engine for `DEFAULT_CHAIN_ID` with leverage cap `kappa`.
     pub fn new(kappa: u128) -> Self {
+        Self::new_for_chain(chain_id_hash(DEFAULT_CHAIN_ID), kappa)
+    }
+
+    /// Initializes a finality engine pinned to `chain_id_hash`.
+    pub fn new_for_chain(chain_id_hash: Digest, kappa: u128) -> Self {
         Self {
+            chain_id_hash,
             kappa,
             folders: BTreeMap::new(),
             last_finalized_height: None,
         }
+    }
+
+    /// Returns the chain ID hash enforced by this finality engine.
+    pub fn chain_id_hash(&self) -> Digest {
+        self.chain_id_hash
     }
 
     /// Registers a Folder validator.
@@ -158,12 +170,13 @@ impl FinalityEngine {
         self.folders.values().map(|r| r.state).collect()
     }
 
-    /// Runs 1-round PQ vote aggregation, automatically detecting & slashing equivocation,
-    /// and finalizing with a [`FoldedQuorumCert`] if honest quorum reaches `>= 2/3` of the
-    /// pre-slash validator set weight.
-    pub fn finalize_round(
+    /// Runs v3 vote aggregation for `(block_height, view, phase)` with `chain_id_hash`,
+    /// automatically detecting & slashing equivocation on that exact round.
+    pub fn finalize_round_v3(
         &mut self,
         block_height: u64,
+        view: u64,
+        phase: VotePhase,
         block_hash: Digest,
         state_root: Digest,
         votes: &[FolderVote],
@@ -173,16 +186,19 @@ impl FinalityEngine {
                 return Err(FinalityError::Folder(FolderError::VoteTargetMismatch));
             }
         }
-        // Snapshot pre-slash validator weights so equivocators cannot lower the 2/3 quorum bar.
         let pre_slash_entries = self.validator_entries();
+        let chain_h = self.chain_id_hash;
 
-        // Detect equivocating Folders for this exact block height before folding quorum.
         let mut seen_votes: BTreeMap<Digest, &FolderVote> = BTreeMap::new();
         let mut equivocators: Vec<EquivocationEvidence> = Vec::new();
         let mut bad_ids: BTreeMap<Digest, ()> = BTreeMap::new();
 
         for vote in votes {
-            if vote.block_height != block_height {
+            if vote.chain_id_hash != chain_h
+                || vote.block_height != block_height
+                || vote.view != view
+                || vote.phase != phase
+            {
                 continue;
             }
             if let Some(record) = self.folders.get(&vote.folder_id) {
@@ -210,7 +226,6 @@ impl FinalityEngine {
             }
         }
 
-        // Verify all collected evidence strictly before summing equivocating_w.
         let verified_equivocators: Vec<EquivocationEvidence> = equivocators
             .into_iter()
             .filter(|ev| {
@@ -222,14 +237,12 @@ impl FinalityEngine {
             })
             .collect();
 
-        // Compute total and combined equivocating weights prior to applying correlated slash.
         let total_w = self.total_weight();
         let equivocating_w: u128 = verified_equivocators
             .iter()
             .filter_map(|ev| self.folders.get(&ev.folder_id))
             .fold(0u128, |acc, r| acc.saturating_add(r.state.weight(self.kappa)));
 
-        // Stage slashes so a failed round never drops slash_reports or lowers the quorum bar on retry.
         let mut staged_folders = self.folders.clone();
         let mut slash_reports = Vec::new();
         for ev in &verified_equivocators {
@@ -240,11 +253,13 @@ impl FinalityEngine {
             }
         }
 
-        // Pass only valid, known, non-equivocating votes matching this exact block target.
         let honest_votes: Vec<FolderVote> = votes
             .iter()
             .filter(|v| {
-                v.block_height == block_height
+                v.chain_id_hash == chain_h
+                    && v.block_height == block_height
+                    && v.view == view
+                    && v.phase == phase
                     && v.block_hash == block_hash
                     && v.state_root == state_root
                     && !bad_ids.contains_key(&v.folder_id)
@@ -258,16 +273,39 @@ impl FinalityEngine {
         let quorum_cert = fold_quorum_cert(
             &pre_slash_entries,
             &honest_votes,
+            &chain_h,
             block_height,
+            view,
+            phase,
             block_hash,
             state_root,
         )?;
         self.folders = staged_folders;
-        self.last_finalized_height = Some(block_height);
+        if phase == VotePhase::Commit {
+            self.last_finalized_height = Some(block_height);
+        }
         Ok(FinalityOutcome {
             quorum_cert,
             slash_reports,
         })
+    }
+
+    /// Convenience wrapper defaulting to `view = 0` and `VotePhase::Commit`.
+    pub fn finalize_round(
+        &mut self,
+        block_height: u64,
+        block_hash: Digest,
+        state_root: Digest,
+        votes: &[FolderVote],
+    ) -> Result<FinalityOutcome, FinalityError> {
+        self.finalize_round_v3(
+            block_height,
+            0,
+            VotePhase::Commit,
+            block_hash,
+            state_root,
+            votes,
+        )
     }
 }
 
@@ -279,12 +317,33 @@ mod tests {
     use mote_kernel::hash::domain_hash;
     use mote_kernel::pq_sig::PqKeypair;
 
+    fn mk_vote(
+        ch: Digest,
+        id: Digest,
+        h: u64,
+        bh: Digest,
+        sr: Digest,
+        kp: &mut PqKeypair,
+    ) -> FolderVote {
+        let msg = FolderVote::sign_message(&ch, h, 0, VotePhase::Commit, &bh, &sr);
+        FolderVote {
+            chain_id_hash: ch,
+            folder_id: id,
+            block_height: h,
+            view: 0,
+            phase: VotePhase::Commit,
+            block_hash: bh,
+            state_root: sr,
+            signature: kp.sign(&msg).unwrap(),
+        }
+    }
+
     #[test]
     fn finality_engine_slashes_equivocator_and_finalizes_with_honest_supermajority() {
         let mut engine = FinalityEngine::new(DEFAULT_KAPPA);
+        let ch = engine.chain_id_hash();
         let mut kps = Vec::new();
         let mut ids = Vec::new();
-        // 4 validators: weights 30, 30, 30, 10 (total = 100).
         let bonds = [3_000_000u128, 3_000_000, 3_000_000, 1_000_000];
         let fees = [50_000u128, 50_000, 50_000, 20_000];
         for i in 0..4 {
@@ -304,49 +363,17 @@ mod tests {
         let b_fork = domain_hash(b"BLK", &[b"fork"]);
         let root = domain_hash(b"ROOT", &[b"1"]);
 
-        // Honest 3 vote for canonical (90 / 90 post-slash = 100%!).
         let mut votes = Vec::new();
         for i in 0..3 {
-            let msg = FolderVote::sign_message(1, &b_hash, &root);
-            votes.push(FolderVote {
-                folder_id: ids[i],
-                block_height: 1,
-                block_hash: b_hash,
-                state_root: root,
-                signature: kps[i].sign(&msg).unwrap(),
-            });
+            votes.push(mk_vote(ch, ids[i], 1, b_hash, root, &mut kps[i]));
         }
-        // Validator 3 (10% weight) equivocates!
-        let m_a = FolderVote::sign_message(1, &b_hash, &root);
-        let m_b = FolderVote::sign_message(1, &b_fork, &root);
-        votes.push(FolderVote {
-            folder_id: ids[3],
-            block_height: 1,
-            block_hash: b_hash,
-            state_root: root,
-            signature: kps[3].sign(&m_a).unwrap(),
-        });
-        votes.push(FolderVote {
-            folder_id: ids[3],
-            block_height: 1,
-            block_hash: b_fork,
-            state_root: root,
-            signature: kps[3].sign(&m_b).unwrap(),
-        });
-        // Third conflicting vote from the same equivocator must NOT double-slash!
+        votes.push(mk_vote(ch, ids[3], 1, b_hash, root, &mut kps[3]));
+        votes.push(mk_vote(ch, ids[3], 1, b_fork, root, &mut kps[3]));
         let b_fork2 = domain_hash(b"BLK", &[b"fork2"]);
-        let m_c = FolderVote::sign_message(1, &b_fork2, &root);
-        votes.push(FolderVote {
-            folder_id: ids[3],
-            block_height: 1,
-            block_hash: b_fork2,
-            state_root: root,
-            signature: kps[3].sign(&m_c).unwrap(),
-        });
+        votes.push(mk_vote(ch, ids[3], 1, b_fork2, root, &mut kps[3]));
 
         let out = engine.finalize_round(1, b_hash, root, &votes).unwrap();
         assert_eq!(out.slash_reports.len(), 1);
-        // 10% equivocation -> 3 * 10% = 30% bond slash, 100% F_i zeroed!
         assert_eq!(out.slash_reports[0].slash_ppm, 300_000);
         assert_eq!(out.slash_reports[0].remaining_bond_b, 700_000);
         assert_eq!(out.slash_reports[0].remaining_fee_f, 0);
@@ -356,6 +383,7 @@ mod tests {
     #[test]
     fn failed_round_preserves_state_and_single_dissent_does_not_halt_finality() {
         let mut engine = FinalityEngine::new(70);
+        let ch = engine.chain_id_hash();
         let mut kps = Vec::new();
         let mut ids = Vec::new();
         for i in 0..4u8 {
@@ -374,55 +402,20 @@ mod tests {
         let b_fork = domain_hash(b"BLK", &[b"fork"]);
         let root = domain_hash(b"ROOT", &[b"ok"]);
 
-        // 1. Round with equivocation + insufficient honest votes must FAIL without slashing validator 3.
-        let m_a = FolderVote::sign_message(1, &b_hash, &root);
-        let m_b = FolderVote::sign_message(1, &b_fork, &root);
         let fail_votes = vec![
-            FolderVote {
-                folder_id: ids[0],
-                block_height: 1,
-                block_hash: b_hash,
-                state_root: root,
-                signature: kps[0].sign(&m_a).unwrap(),
-            },
-            FolderVote {
-                folder_id: ids[3],
-                block_height: 1,
-                block_hash: b_hash,
-                state_root: root,
-                signature: kps[3].sign(&m_a).unwrap(),
-            },
-            FolderVote {
-                folder_id: ids[3],
-                block_height: 1,
-                block_hash: b_fork,
-                state_root: root,
-                signature: kps[3].sign(&m_b).unwrap(),
-            },
+            mk_vote(ch, ids[0], 1, b_hash, root, &mut kps[0]),
+            mk_vote(ch, ids[3], 1, b_hash, root, &mut kps[3]),
+            mk_vote(ch, ids[3], 1, b_fork, root, &mut kps[3]),
         ];
         assert!(engine.finalize_round(1, b_hash, root, &fail_votes).is_err());
         assert_eq!(engine.folders.get(&ids[3]).unwrap().state.lp_bond_b, 100_000);
         assert!(!engine.folders.get(&ids[3]).unwrap().state.slashed);
 
-        // 2. Round with 3 honest votes (900k) + 1 dissenting (non-equivocating) vote (100k) must succeed.
         let mut ok_votes = Vec::new();
         for i in 0..3 {
-            ok_votes.push(FolderVote {
-                folder_id: ids[i],
-                block_height: 2,
-                block_hash: b_hash,
-                state_root: root,
-                signature: kps[i].sign(&FolderVote::sign_message(2, &b_hash, &root)).unwrap(),
-            });
+            ok_votes.push(mk_vote(ch, ids[i], 2, b_hash, root, &mut kps[i]));
         }
-        let m_dissent = FolderVote::sign_message(2, &b_fork, &root);
-        ok_votes.push(FolderVote {
-            folder_id: ids[3],
-            block_height: 2,
-            block_hash: b_fork,
-            state_root: root,
-            signature: kps[3].sign(&m_dissent).unwrap(),
-        });
+        ok_votes.push(mk_vote(ch, ids[3], 2, b_fork, root, &mut kps[3]));
         let out = engine.finalize_round(2, b_hash, root, &ok_votes).unwrap();
         assert_eq!(out.quorum_cert.signer_ids.len(), 3);
         assert!(out.slash_reports.is_empty());

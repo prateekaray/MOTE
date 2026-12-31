@@ -23,11 +23,11 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mote_kernel::codec::Encoder;
-use mote_kernel::hash::{domain_hash, Nullifier, OwnershipMode, StateObject};
+use mote_kernel::hash::{chain_id_hash, domain_hash, Nullifier, OwnershipMode, StateObject};
 use mote_kernel::pq_sig::PqKeypair;
-use mote_kernel::predicate::{AmmPoolState, InvariantId, TransitionPayload};
+use mote_kernel::predicate::{AmmPoolState, InvariantId, TokenState, TransitionPayload};
 use mote_kernel::verifier::TransitionProof;
-use mote_prover::stark::prove_transition;
+use mote_prover::stark::prove_transition_with_chain;
 use mote_prover::witness::LocalStateStore;
 use mote_rpc::json::parse_json;
 use mote_storage::PersistentSigner;
@@ -100,20 +100,18 @@ fn get_status(port: u16) -> (u64, String, u64, u64) {
 }
 
 fn build_tx(
+    chain_id: &str,
     store: &mut LocalStateStore,
     cur_obj: &mut StateObject,
-    dx_in: u128,
+    amount: u128,
     fee: u64,
     trader: &mut PqKeypair,
 ) -> (TransitionProof, String) {
-    let prior = AmmPoolState::decode(&cur_obj.payload).expect("decode prior");
-    let num = prior.reserve_x * prior.reserve_y * 10_000;
-    let den = prior.reserve_x * 10_000 + dx_in * (10_000 - u128::from(prior.fee_bps));
-    let next = AmmPoolState {
-        reserve_x: prior.reserve_x + dx_in,
-        reserve_y: num.div_ceil(den),
-        fee_bps: prior.fee_bps,
-        lp_shares: prior.lp_shares,
+    let prior = TokenState::decode(&cur_obj.payload).expect("decode prior");
+    let next = TokenState {
+        balance_a: prior.balance_a - amount - u128::from(fee),
+        balance_b: prior.balance_b + amount,
+        total_supply: prior.total_supply - u128::from(fee),
     };
     let next_obj = StateObject {
         version: cur_obj.version + 1,
@@ -122,8 +120,10 @@ fn build_tx(
     };
     let witness = store.build_witness(0).expect("build witness");
     let nullifier = Nullifier::derive_for_object(cur_obj);
+    let cid_hash = chain_id_hash(chain_id);
     let msg = TransitionProof::sign_message(
-        InvariantId::AmmConstantProduct,
+        &cid_hash,
+        InvariantId::TokenConservation,
         OwnershipMode::Shared,
         &cur_obj.id,
         &cur_obj.commitment(),
@@ -132,14 +132,20 @@ fn build_tx(
         fee,
     );
     let sig = trader.sign(&msg).expect("sign tx");
-    let tx = prove_transition(
+    let tx = prove_transition_with_chain(
+        &cid_hash,
         &witness,
         next_obj.clone(),
-        TransitionPayload::AmmSwap { prior, next, dx_in },
+        TransitionPayload::Token {
+            prior,
+            next,
+            fee_burned: u128::from(fee),
+        },
         OwnershipMode::Shared,
         fee,
         &trader.public_key(),
         &sig,
+        None,
     )
     .expect("prove tx");
     store.put_object(0, next_obj.clone()).expect("advance store");
@@ -221,7 +227,7 @@ fn three_separate_os_processes_converge_and_survive_restart() {
     let _ = fs::remove_dir_all(&root);
     fs::create_dir_all(&root).expect("mkdir root");
 
-    // 1. Generate 3 independent OS-random MSS key files via `mote keygen`.
+    // 1. Generate 3 independent OS-random MSS key files via `mote keygen` (height 6 = 64 leaves).
     let mut key_paths = Vec::new();
     let mut data_dirs = Vec::new();
     let mut validators_json = Vec::new();
@@ -235,7 +241,7 @@ fn three_separate_os_processes_converge_and_survive_restart() {
                 "--out",
                 kp.to_str().expect("kp"),
                 "--height",
-                "4",
+                "6",
             ])
             .output()
             .expect("run mote keygen");
@@ -249,12 +255,28 @@ fn three_separate_os_processes_converge_and_survive_restart() {
         data_dirs.push(dir);
     }
 
-    // 2. Build canonical genesis JSON matching those 3 random validator public keys.
-    let pool_owner_hash = domain_hash(b"MOTE:TESTNET0:POOL_OWNER_PUB", &[b"mote-3proc-test"]);
+    // 2. Build canonical genesis JSON matching build_genesis_store (leaf 0 Token owned by trader, leaf 1 AMM).
+    let mut trader = PqKeypair::generate_random(3).expect("trader keygen");
+    let pool_owner_hash = trader.key_hash();
     let mut store0 = LocalStateStore::new_default().expect("store0");
-    let mut amm_obj = StateObject {
+    let mut tok_obj = StateObject {
+        id: domain_hash(b"MOTE:TESTNET0:TOKEN", &[b"shared-treasury"]),
+        owner: pool_owner_hash,
+        counterparty: None,
+        invariant_id: InvariantId::TokenConservation.as_u32(),
+        ownership: OwnershipMode::Shared,
+        version: 0,
+        payload: TokenState {
+            balance_a: 1_000_000_000,
+            balance_b: 0,
+            total_supply: 1_000_000_000,
+        }
+        .encode(),
+    };
+    let amm_obj = StateObject {
         id: domain_hash(b"MOTE:TESTNET0:POOL", &[b"tMOTE-tUSDC"]),
         owner: pool_owner_hash,
+        counterparty: None,
         invariant_id: InvariantId::AmmConstantProduct.as_u32(),
         ownership: OwnershipMode::Shared,
         version: 0,
@@ -266,7 +288,8 @@ fn three_separate_os_processes_converge_and_survive_restart() {
         }
         .encode(),
     };
-    let genesis_root = store0.put_object(0, amm_obj.clone()).expect("put amm");
+    store0.put_object(0, tok_obj.clone()).expect("put token");
+    let genesis_root = store0.put_object(1, amm_obj).expect("put amm");
     let genesis_path = root.join("genesis.json");
     let genesis_json = format!(
         "{{\n  \"chain_id\": \"mote-3proc\",\n  \"version\": \"0.2.0-testnet\",\n  \"genesis_state_root\": \"{genesis_root}\",\n  \"pool_owner_pk_hash\": \"{pool_owner_hash}\",\n  \"amm_reserve_x\": 10000000,\n  \"amm_reserve_y\": 20000000,\n  \"amm_fee_bps\": 30,\n  \"amm_lp_shares\": 1000000,\n  \"kappa\": 70,\n  \"epoch_length_slots\": 10,\n  \"lp_cooldown_epochs\": 1,\n  \"faucet_tmote_amount\": 10000,\n  \"faucet_lp_amount\": 5000,\n  \"faucet_cooldown_secs\": 60,\n  \"whitelisted_invariants\": {{\n    \"TokenConservation\": \"{}\",\n    \"AmmConstantProduct\": \"{}\",\n    \"LpCooldownBond\": \"{}\"\n  }},\n  \"validators\": [{}],\n  \"bootnodes\": []\n}}\n",
@@ -321,7 +344,7 @@ fn three_separate_os_processes_converge_and_survive_restart() {
     }
     assert!(get_status(rpc0).3 >= 2, "mesh did not form across 3 processes");
 
-    // 4. Adversarial HTTP checks: sender-only, tampered tx, fake bond must be rejected.
+    // 4. Adversarial HTTP checks: sender-only, tampered tx, wrong chain_id, fake bond must fail.
     let (c_sender, _) = http_req(
         rpc0,
         "POST",
@@ -338,8 +361,19 @@ fn three_separate_os_processes_converge_and_survive_restart() {
     );
     assert_eq!(c_bond, 501);
 
-    let mut trader = PqKeypair::generate_random(3).expect("trader keygen");
-    let (_, tx1_hex) = build_tx(&mut store0, &mut amm_obj, 10_000, 100, &mut trader);
+    let mut wrong_store = store0.clone();
+    let mut wrong_obj = tok_obj.clone();
+    let (_, wrong_chain_hex) =
+        build_tx("other-chain-9", &mut wrong_store, &mut wrong_obj, 500, 100, &mut trader);
+    let (c_wc, _) = http_req(
+        rpc0,
+        "POST",
+        "/intent",
+        &format!("{{\"transition_hex\":\"{wrong_chain_hex}\"}}"),
+    );
+    assert_eq!(c_wc, 400, "wrong chain_id tx must be rejected");
+
+    let (_, tx1_hex) = build_tx("mote-3proc", &mut store0, &mut tok_obj, 10_000, 100, &mut trader);
     let mut bad_hex = tx1_hex.clone();
     bad_hex.replace_range(10..12, "ff");
     let (c_tamper, _) = http_req(
@@ -350,7 +384,7 @@ fn three_separate_os_processes_converge_and_survive_restart() {
     );
     assert_eq!(c_tamper, 400);
 
-    // 5. Submit valid signed v2 transaction #1 -> all 3 processes finalize slot 1 identically.
+    // 5. Submit valid signed v3 transaction #1 -> all 3 processes finalize slot 1 identically.
     let (c_tx1, b_tx1) = http_req(
         rpc0,
         "POST",
@@ -359,7 +393,7 @@ fn three_separate_os_processes_converge_and_survive_restart() {
     );
     assert_eq!(c_tx1, 200, "tx1 rejected: {b_tx1}");
 
-    let d1 = Instant::now() + Duration::from_secs(8);
+    let d1 = Instant::now() + Duration::from_secs(10);
     while Instant::now() < d1 {
         if get_status(rpc0).0 >= 1 && get_status(rpc1).0 >= 1 && get_status(rpc2).0 >= 1 {
             break;
@@ -385,12 +419,15 @@ fn three_separate_os_processes_converge_and_survive_restart() {
     );
     assert_eq!(c_replay, 409);
 
-    // 6. Kill node-0 and confirm its persisted MSS key file incremented next_leaf >= 1!
+    // 6. Kill node-0 and confirm persisted MSS next_leaf strictly advanced (>= 2 for handshakes + 2-phase votes).
     drop(proc0.take());
     let leaf_after_slot1 = PersistentSigner::open(&key_paths[0])
         .expect("open node-0 key")
         .next_leaf();
-    assert_eq!(leaf_after_slot1, 1, "node-0 must persist next_leaf=1 after signing slot 1");
+    assert!(
+        leaf_after_slot1 >= 2,
+        "node-0 must persist incremented next_leaf after P2P + 2-phase consensus, got {leaf_after_slot1}"
+    );
 
     // 7. Restart node-0, submit tx #2 to node-1, verify all 3 converge on slot 2 & leaf incremented!
     let _proc0_restarted = spawn_mote_proc(
@@ -414,7 +451,7 @@ fn three_separate_os_processes_converge_and_survive_restart() {
     assert_eq!(get_status(rpc0).0, 1, "restarted node-0 must restore slot 1");
     assert_eq!(get_status(rpc0).1, st1.1, "restarted node-0 must restore exact state_root");
 
-    let (_, tx2_hex) = build_tx(&mut store0, &mut amm_obj, 5_000, 120, &mut trader);
+    let (_, tx2_hex) = build_tx("mote-3proc", &mut store0, &mut tok_obj, 5_000, 120, &mut trader);
     let (c_tx2, b_tx2) = http_req(
         rpc1,
         "POST",
@@ -442,13 +479,12 @@ fn three_separate_os_processes_converge_and_survive_restart() {
     assert_eq!(st1_2.2, 2);
     assert_eq!(st2_2.2, 2);
 
-    // Wait briefly and check node-0 signed height 1 with leaf 1 (never reused leaf 0!).
     let leaf_after_slot2 = PersistentSigner::open(&key_paths[0])
         .expect("open node-0 key after slot 2")
         .next_leaf();
     assert!(
-        leaf_after_slot2 >= leaf_after_slot1 && leaf_after_slot2 >= 1,
-        "node-0 MSS next_leaf must never decrease or reset to 0 after restart (slot1={leaf_after_slot1}, slot2={leaf_after_slot2})"
+        leaf_after_slot2 > leaf_after_slot1,
+        "node-0 MSS next_leaf must strictly advance after restart + slot 2 (slot1={leaf_after_slot1}, slot2={leaf_after_slot2})"
     );
 
     drop((_proc0_restarted, _proc1, _proc2));

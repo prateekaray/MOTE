@@ -160,6 +160,7 @@ mod tests {
         let obj = StateObject {
             id: domain_hash(b"OBJ", &[b"acct-1"]),
             owner: domain_hash(b"PK", &[b"alice"]),
+            counterparty: None,
             invariant_id: InvariantId::TokenConservation.as_u32(),
             ownership: OwnershipMode::Owned,
             version: 0,

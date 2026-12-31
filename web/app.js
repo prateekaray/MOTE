@@ -17,6 +17,7 @@ const ALLOWED_INVARIANTS = new Set([
   "AmmConstantProduct",
   "LpCooldownBond",
   "token",
+  "token_block",
   "amm",
   "lp",
   "causal",
@@ -304,7 +305,7 @@ function renderProofLog() {
   container.replaceChildren();
   if (appState.proofs.length === 0) {
     container.appendChild(
-      el("div", "empty", "No proofs generated yet. Run Faucet, Causal Transfer, or Fold AMM Block.")
+      el("div", "empty", "No proofs generated yet. Run Faucet, Causal Transfer, or Fold Token Block.")
     );
     return;
   }
@@ -543,8 +544,8 @@ function handleFoldBlock() {
   if (!appState.wallet || !appState.genesis) return;
   try {
     const { seedHex, otsIndex } = consumeWalletKey();
-    const proved = prove_and_submit_transition("amm", {
-      dx_in: 10000,
+    const proved = prove_and_submit_transition("token_block", {
+      amount: 10000,
       slot: appState.slot,
       total_txs: appState.totalTxs,
       fee: 100,
@@ -565,7 +566,7 @@ function handleFoldBlock() {
 
     recordProof({
       kind: "BLOCK",
-      summary: `Folded demo AMM block -> Slot ${appState.slot} (sandbox QC 3/3)`,
+      summary: `Folded demo Token block -> Slot ${appState.slot} (sandbox QC 3/3)`,
       origin: "local-sandbox",
       valid: true,
       verifyMs: verified.verify_ms,

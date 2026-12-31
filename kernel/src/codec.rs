@@ -11,9 +11,9 @@ use crate::predicate::{
     AmmPoolState, InvariantId, LpBondAction, LpBondState, TokenState, TransitionPayload,
 };
 use crate::verifier::{
-    BlockProof, FoldedQuorumCert, Fp, FriLayerOpening, StarkProof, StarkPublicInputs,
-    StarkQueryOpening, TransitionProof, DOMAIN_SIZE, FRI_ROUNDS, GOLDILOCKS_PRIME, NUM_QUERIES,
-    TRACE_COLS, TRACE_LEN,
+    BlockProof, FoldedQuorumCert, Fp, FriLayerOpening, SignedTimeout, StarkProof,
+    StarkPublicInputs, StarkQueryOpening, TimeoutCert, TransitionProof, VotePhase, DOMAIN_SIZE,
+    FRI_ROUNDS, GOLDILOCKS_PRIME, NUM_QUERIES, TRACE_COLS, TRACE_LEN,
 };
 
 /// Maximum length allowed for a decoded vector field (defends against OOM on crafted frames).
@@ -140,6 +140,12 @@ impl Encoder {
     pub fn write_state_object(&mut self, obj: &StateObject) {
         self.write_digest(&obj.id);
         self.write_digest(&obj.owner);
+        if let Some(cp) = &obj.counterparty {
+            self.write_bool(true);
+            self.write_digest(cp);
+        } else {
+            self.write_bool(false);
+        }
         self.write_u32(obj.invariant_id);
         self.write_u8(obj.ownership.to_u8());
         self.write_u64(obj.version);
@@ -257,9 +263,9 @@ impl Encoder {
         }
     }
 
-    /// Encodes a v2 [`TransitionProof`].
+    /// Encodes a v3 [`TransitionProof`].
     pub fn write_transition_proof(&mut self, tx: &TransitionProof) {
-        self.write_u8(2);
+        self.write_u8(3);
         self.write_u32(tx.invariant_id.as_u32());
         self.write_u8(tx.ownership.to_u8());
         self.write_digest(&tx.object_id);
@@ -285,10 +291,13 @@ impl Encoder {
         self.write_stark_proof(&tx.stark_proof);
     }
 
-    /// Encodes a v2 [`FoldedQuorumCert`].
+    /// Encodes a v3 [`FoldedQuorumCert`].
     pub fn write_quorum_cert(&mut self, qc: &FoldedQuorumCert) {
-        self.write_u8(2);
+        self.write_u8(3);
+        self.write_digest(&qc.chain_id_hash);
         self.write_u64(qc.block_height);
+        self.write_u64(qc.view);
+        self.write_u8(qc.phase.to_u8());
         self.write_digest(&qc.block_hash);
         self.write_digest(&qc.state_root);
         self.write_digest(&qc.validator_set_root);
@@ -304,10 +313,51 @@ impl Encoder {
         self.write_digest(&qc.fold_commitment);
     }
 
-    /// Encodes a v2 [`BlockProof`].
+    /// Encodes a v3 [`SignedTimeout`].
+    pub fn write_signed_timeout(&mut self, t: &SignedTimeout) {
+        self.write_u8(3);
+        self.write_digest(&t.chain_id_hash);
+        self.write_u64(t.height);
+        self.write_u64(t.view);
+        self.write_digest(&t.folder_id);
+        match &t.high_prepare_qc {
+            Some(qc) => {
+                self.write_bool(true);
+                self.write_quorum_cert(qc);
+            }
+            None => self.write_bool(false),
+        }
+        self.write_pq_signature(&t.signature);
+    }
+
+    /// Encodes a v3 [`TimeoutCert`].
+    pub fn write_timeout_cert(&mut self, tc: &TimeoutCert) {
+        self.write_u8(3);
+        self.write_digest(&tc.chain_id_hash);
+        self.write_u64(tc.height);
+        self.write_u64(tc.view);
+        self.write_u32(tc.timeouts.len() as u32);
+        for t in &tc.timeouts {
+            self.write_signed_timeout(t);
+        }
+    }
+
+    /// Encodes a v3 [`BlockProof`].
     pub fn write_block_proof(&mut self, block: &BlockProof) {
-        self.write_u8(2);
+        self.write_u8(3);
+        self.write_digest(&block.chain_id_hash);
         self.write_u64(block.height);
+        self.write_u64(block.view);
+        self.write_digest(&block.proposer_id);
+        self.write_digest(&block.justify_qc_digest);
+        match &block.justify_tc {
+            Some(tc) => {
+                self.write_bool(true);
+                self.write_timeout_cert(tc);
+            }
+            None => self.write_bool(false),
+        }
+        self.write_pq_signature(&block.proposal_signature);
         self.write_digest(&block.genesis_root);
         self.write_digest(&block.prev_state_root);
         self.write_digest(&block.state_root);
@@ -449,6 +499,11 @@ impl<'a> Decoder<'a> {
     pub fn read_state_object(&mut self) -> Result<StateObject, CodecError> {
         let id = self.read_digest()?;
         let owner = self.read_digest()?;
+        let counterparty = if self.read_bool()? {
+            Some(self.read_digest()?)
+        } else {
+            None
+        };
         let invariant_id = self.read_u32()?;
         InvariantId::from_u32(invariant_id)
             .ok_or(CodecError::InvalidTag("InvariantId", invariant_id))?;
@@ -460,6 +515,7 @@ impl<'a> Decoder<'a> {
         Ok(StateObject {
             id,
             owner,
+            counterparty,
             invariant_id,
             ownership,
             version,
@@ -668,10 +724,10 @@ impl<'a> Decoder<'a> {
         })
     }
 
-    /// Reads a v2 [`TransitionProof`].
+    /// Reads a v3 [`TransitionProof`].
     pub fn read_transition_proof(&mut self) -> Result<TransitionProof, CodecError> {
         let ver = self.read_u8()?;
-        if ver != 2 {
+        if ver != 3 {
             return Err(CodecError::InvalidTag("TransitionProof_version", u32::from(ver)));
         }
         let inv_raw = self.read_u32()?;
@@ -722,13 +778,18 @@ impl<'a> Decoder<'a> {
         })
     }
 
-    /// Reads a v2 [`FoldedQuorumCert`].
+    /// Reads a v3 [`FoldedQuorumCert`].
     pub fn read_quorum_cert(&mut self) -> Result<FoldedQuorumCert, CodecError> {
         let ver = self.read_u8()?;
-        if ver != 2 {
+        if ver != 3 {
             return Err(CodecError::InvalidTag("FoldedQuorumCert_version", u32::from(ver)));
         }
+        let chain_id_hash = self.read_digest()?;
         let block_height = self.read_u64()?;
+        let view = self.read_u64()?;
+        let phase_raw = self.read_u8()?;
+        let phase = VotePhase::from_u8(phase_raw)
+            .ok_or(CodecError::InvalidTag("VotePhase", u32::from(phase_raw)))?;
         let block_hash = self.read_digest()?;
         let state_root = self.read_digest()?;
         let validator_set_root = self.read_digest()?;
@@ -753,7 +814,10 @@ impl<'a> Decoder<'a> {
         let sigs_merkle_root = self.read_digest()?;
         let fold_commitment = self.read_digest()?;
         Ok(FoldedQuorumCert {
+            chain_id_hash,
             block_height,
+            view,
+            phase,
             block_hash,
             state_root,
             validator_set_root,
@@ -766,13 +830,79 @@ impl<'a> Decoder<'a> {
         })
     }
 
-    /// Reads a v2 [`BlockProof`].
+    /// Reads a v3 [`SignedTimeout`].
+    pub fn read_signed_timeout(&mut self) -> Result<SignedTimeout, CodecError> {
+        let ver = self.read_u8()?;
+        if ver != 3 {
+            return Err(CodecError::InvalidTag("SignedTimeout_version", u32::from(ver)));
+        }
+        let chain_id_hash = self.read_digest()?;
+        let height = self.read_u64()?;
+        let view = self.read_u64()?;
+        let folder_id = self.read_digest()?;
+        let high_prepare_qc = if self.read_bool()? {
+            Some(self.read_quorum_cert()?)
+        } else {
+            None
+        };
+        let signature = self.read_pq_signature()?;
+        Ok(SignedTimeout {
+            chain_id_hash,
+            height,
+            view,
+            folder_id,
+            high_prepare_qc,
+            signature,
+        })
+    }
+
+    /// Reads a v3 [`TimeoutCert`].
+    pub fn read_timeout_cert(&mut self) -> Result<TimeoutCert, CodecError> {
+        let ver = self.read_u8()?;
+        if ver != 3 {
+            return Err(CodecError::InvalidTag("TimeoutCert_version", u32::from(ver)));
+        }
+        let chain_id_hash = self.read_digest()?;
+        let height = self.read_u64()?;
+        let view = self.read_u64()?;
+        let len = self.read_u32()? as usize;
+        if len > 256 {
+            return Err(CodecError::LengthLimitExceeded("timeouts", len));
+        }
+        let rem = self.src.len().saturating_sub(self.pos);
+        // Minimum per SignedTimeout: 1+32+8+8+32+1+2152 = 2234 bytes.
+        if len.saturating_mul(2234) > rem {
+            return Err(CodecError::UnexpectedEof);
+        }
+        let mut timeouts = Vec::with_capacity(len);
+        for _ in 0..len {
+            timeouts.push(self.read_signed_timeout()?);
+        }
+        Ok(TimeoutCert {
+            chain_id_hash,
+            height,
+            view,
+            timeouts,
+        })
+    }
+
+    /// Reads a v3 [`BlockProof`].
     pub fn read_block_proof(&mut self) -> Result<BlockProof, CodecError> {
         let ver = self.read_u8()?;
-        if ver != 2 {
+        if ver != 3 {
             return Err(CodecError::InvalidTag("BlockProof_version", u32::from(ver)));
         }
+        let chain_id_hash = self.read_digest()?;
         let height = self.read_u64()?;
+        let view = self.read_u64()?;
+        let proposer_id = self.read_digest()?;
+        let justify_qc_digest = self.read_digest()?;
+        let justify_tc = if self.read_bool()? {
+            Some(self.read_timeout_cert()?)
+        } else {
+            None
+        };
+        let proposal_signature = self.read_pq_signature()?;
         let genesis_root = self.read_digest()?;
         let prev_state_root = self.read_digest()?;
         let state_root = self.read_digest()?;
@@ -784,7 +914,13 @@ impl<'a> Decoder<'a> {
         let quorum_cert = self.read_quorum_cert()?;
         let folding_proof = self.read_stark_proof()?;
         Ok(BlockProof {
+            chain_id_hash,
             height,
+            view,
+            proposer_id,
+            justify_qc_digest,
+            justify_tc,
+            proposal_signature,
             genesis_root,
             prev_state_root,
             state_root,
@@ -847,6 +983,7 @@ mod tests {
         let obj = StateObject {
             id: domain_hash(b"OBJ", &[b"1"]),
             owner: pk.key_hash(),
+            counterparty: None,
             invariant_id: InvariantId::TokenConservation.as_u32(),
             ownership: OwnershipMode::Owned,
             version: 7,
@@ -911,8 +1048,8 @@ mod tests {
     }
 
     #[test]
-    fn codec_rejects_non_v2_versions() {
-        for bad_ver in [0u8, 1u8, 3u8] {
+    fn codec_rejects_non_v3_versions() {
+        for bad_ver in [0u8, 1u8, 2u8, 4u8] {
             let mut enc = Encoder::new();
             enc.write_u8(bad_ver);
             let bytes = enc.finish();
@@ -923,6 +1060,14 @@ mod tests {
             assert_eq!(
                 Decoder::new(&bytes).read_quorum_cert().err(),
                 Some(CodecError::InvalidTag("FoldedQuorumCert_version", u32::from(bad_ver)))
+            );
+            assert_eq!(
+                Decoder::new(&bytes).read_signed_timeout().err(),
+                Some(CodecError::InvalidTag("SignedTimeout_version", u32::from(bad_ver)))
+            );
+            assert_eq!(
+                Decoder::new(&bytes).read_timeout_cert().err(),
+                Some(CodecError::InvalidTag("TimeoutCert_version", u32::from(bad_ver)))
             );
             assert_eq!(
                 Decoder::new(&bytes).read_block_proof().err(),
@@ -945,7 +1090,7 @@ mod tests {
             let len = (next_u64() as usize) % 256;
             buf.clear();
             if i % 4 == 0 && len > 0 {
-                buf.push(2); // steer into v2 decoders
+                buf.push(3); // steer into v3 decoders
             }
             while buf.len() < len {
                 buf.extend_from_slice(&next_u64().to_le_bytes());
@@ -958,6 +1103,8 @@ mod tests {
             let _ = Decoder::new(&buf).read_stark_proof();
             let _ = Decoder::new(&buf).read_transition_proof();
             let _ = Decoder::new(&buf).read_quorum_cert();
+            let _ = Decoder::new(&buf).read_signed_timeout();
+            let _ = Decoder::new(&buf).read_timeout_cert();
             let _ = Decoder::new(&buf).read_block_proof();
         }
     }

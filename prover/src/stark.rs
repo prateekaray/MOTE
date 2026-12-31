@@ -11,7 +11,8 @@
 use std::fmt;
 
 use mote_kernel::hash::{
-    flat_merkle_tree, merkle_root_of_digests, Digest, Nullifier, OwnershipMode, StateObject,
+    chain_id_hash, flat_merkle_tree, merkle_root_of_digests, Digest, Nullifier, OwnershipMode,
+    StateObject, DEFAULT_CHAIN_ID,
 };
 use mote_kernel::pq_sig::{PqError, PqPublicKey, PqSignature};
 use mote_kernel::predicate::{
@@ -419,8 +420,8 @@ pub fn prove_stark_trace(
     Ok(proof)
 }
 
-/// Generates a v2 [`TransitionProof`] binding full `prior_object`/`next_object`, PQ signature,
-/// canonical `Nullifier::derive_for_object`, exact predicate checks, and toy STARK/FRI trace.
+/// Generates a v3 [`TransitionProof`] binding full `prior_object`/`next_object`, PQ signature
+/// (bound to `DEFAULT_CHAIN_ID`), canonical `Nullifier::derive_for_object`, and toy STARK/FRI trace.
 #[allow(clippy::too_many_arguments)]
 pub fn prove_transition(
     witness: &WitnessBundle,
@@ -443,7 +444,8 @@ pub fn prove_transition(
     )
 }
 
-/// Generates a v2 [`TransitionProof`] with optional bilateral counterparty signature.
+/// Generates a v3 [`TransitionProof`] with optional bilateral counterparty signature
+/// (bound to `DEFAULT_CHAIN_ID`).
 #[allow(clippy::too_many_arguments)]
 pub fn prove_transition_with_counterparty(
     witness: &WitnessBundle,
@@ -455,15 +457,52 @@ pub fn prove_transition_with_counterparty(
     signature: &PqSignature,
     counterparty: Option<(PqPublicKey, PqSignature)>,
 ) -> Result<TransitionProof, ProverError> {
+    let default_chain = chain_id_hash(DEFAULT_CHAIN_ID);
+    prove_transition_with_chain(
+        &default_chain,
+        witness,
+        next_object,
+        payload,
+        ownership,
+        fee,
+        signer_pk,
+        signature,
+        counterparty,
+    )
+}
+
+/// Generates a v3 [`TransitionProof`] strictly bound to `chain_id_hash`.
+#[allow(clippy::too_many_arguments)]
+pub fn prove_transition_with_chain(
+    chain_id_hash: &Digest,
+    witness: &WitnessBundle,
+    next_object: StateObject,
+    payload: TransitionPayload,
+    ownership: OwnershipMode,
+    fee: u64,
+    signer_pk: &PqPublicKey,
+    signature: &PqSignature,
+    counterparty: Option<(PqPublicKey, PqSignature)>,
+) -> Result<TransitionProof, ProverError> {
+    // 0. Item 5: Disable AMM swaps until atomic multi-object asset settlement lands.
+    let invariant_id = payload.invariant_id();
+    if matches!(payload, TransitionPayload::AmmSwap { .. })
+        || invariant_id == InvariantId::AmmConstantProduct
+    {
+        return Err(ProverError::Predicate(PredicateError::AmmViolation(
+            "AMM swaps disabled until atomic multi-object asset settlement is implemented",
+        )));
+    }
+
     // 1. Validate prior object Merkle witness and metadata consistency.
     witness.verify().map_err(|_| ProverError::InvalidWitness)?;
-    let invariant_id = payload.invariant_id();
     if witness.object.invariant_id != invariant_id.as_u32()
         || next_object.invariant_id != invariant_id.as_u32()
         || witness.object.ownership != ownership
         || next_object.ownership != ownership
         || witness.object.id != next_object.id
         || witness.object.owner != next_object.owner
+        || witness.object.counterparty != next_object.counterparty
         || witness.object.version.checked_add(1) != Some(next_object.version)
         || (ownership != OwnershipMode::Shared && witness.object.owner != signer_pk.key_hash())
     {
@@ -473,8 +512,9 @@ pub fn prove_transition_with_counterparty(
     let next_commitment = next_object.commitment();
     let nullifier = Nullifier::derive_for_object(&witness.object);
 
-    // 2. Verify post-quantum signature(s) over the canonical v2 transition digest.
+    // 2. Verify post-quantum signature(s) over the canonical v3 chain-bound transition digest.
     let sign_msg = TransitionProof::sign_message(
+        chain_id_hash,
         invariant_id,
         ownership,
         &witness.object.id,
@@ -485,14 +525,17 @@ pub fn prove_transition_with_counterparty(
     );
     signer_pk.verify(&sign_msg, signature)?;
     if ownership == OwnershipMode::Bilateral {
+        let Some(expected_cp) = witness.object.counterparty else {
+            return Err(ProverError::InvalidWitness);
+        };
         let Some((cp_pk, cp_sig)) = &counterparty else {
             return Err(ProverError::InvalidWitness);
         };
-        if cp_pk.key_hash() == signer_pk.key_hash() {
+        if cp_pk.key_hash() == signer_pk.key_hash() || cp_pk.key_hash() != expected_cp {
             return Err(ProverError::InvalidWitness);
         }
         cp_pk.verify(&sign_msg, cp_sig)?;
-    } else if counterparty.is_some() {
+    } else if counterparty.is_some() || witness.object.counterparty.is_some() {
         return Err(ProverError::InvalidWitness);
     }
     let sig_commitment = signature.commitment(&signer_pk.key_hash(), &sign_msg);
@@ -683,6 +726,7 @@ mod tests {
         fee: u64,
     ) -> PqSignature {
         let msg = TransitionProof::sign_message(
+            &chain_id_hash(DEFAULT_CHAIN_ID),
             inv,
             ownership,
             obj_id,
@@ -695,26 +739,25 @@ mod tests {
     }
 
     #[test]
-    fn stark_prove_and_verify_amm_swap_plus_negative_tamper_tests() {
+    fn stark_prove_and_verify_token_plus_negative_tamper_tests() {
         let mut kp = PqKeypair::from_seed([0x55u8; 32], 3).unwrap();
         let pk = kp.public_key();
-        let prior = AmmPoolState {
-            reserve_x: 1_000_000,
-            reserve_y: 2_000_000,
-            fee_bps: 30,
-            lp_shares: 100_000,
+        let prior = TokenState {
+            balance_a: 1_000_000,
+            balance_b: 2_000_000,
+            total_supply: 3_000_000,
         };
-        let next = AmmPoolState {
-            reserve_x: 1_100_000,
-            reserve_y: 1_818_678,
-            fee_bps: 30,
-            lp_shares: 100_000,
+        let next = TokenState {
+            balance_a: 900_000,
+            balance_b: 2_100_000,
+            total_supply: 3_000_000,
         };
         let obj = StateObject {
-            id: domain_hash(b"POOL", &[b"mote-usdc"]),
+            id: domain_hash(b"TOK", &[b"tamper-suite"]),
             owner: pk.key_hash(),
-            invariant_id: InvariantId::AmmConstantProduct.as_u32(),
-            ownership: OwnershipMode::Shared,
+            counterparty: None,
+            invariant_id: InvariantId::TokenConservation.as_u32(),
+            ownership: OwnershipMode::Owned,
             version: 0,
             payload: prior.encode(),
         };
@@ -728,25 +771,25 @@ mod tests {
         let nullifier = Nullifier::derive_for_object(&obj);
         let sig = sign_tx_for_test(
             &mut kp,
-            InvariantId::AmmConstantProduct,
-            OwnershipMode::Shared,
+            InvariantId::TokenConservation,
+            OwnershipMode::Owned,
             &obj.id,
             &obj.commitment(),
             &next_obj.commitment(),
             &nullifier,
             100,
         );
-        let payload = TransitionPayload::AmmSwap {
+        let payload = TransitionPayload::Token {
             prior,
             next,
-            dx_in: 100_000,
+            fee_burned: 0,
         };
 
         let tx = prove_transition(
             &witness,
             next_obj.clone(),
             payload,
-            OwnershipMode::Shared,
+            OwnershipMode::Owned,
             100,
             &pk,
             &sig,
@@ -755,6 +798,16 @@ mod tests {
 
         let backend = HashStarkBackend;
         assert!(verify_transition(&tx, &root, &backend).is_ok());
+
+        // Cross-chain replay must fail.
+        assert!(mote_kernel::verifier::verify_transition_with_context(
+            &tx,
+            &root,
+            &std::collections::BTreeSet::new(),
+            mote_kernel::verifier::VerifyContext::for_chain("mote-other-chain"),
+            &backend,
+        )
+        .is_err());
 
         // Negative 1: mutating a single byte of the FRI final constant must fail.
         let mut bad_fri = tx.clone();
@@ -773,20 +826,19 @@ mod tests {
             bad_query.stark_proof.queries[0].trace_pos[2].add(Fp::ONE);
         assert!(verify_transition(&bad_query, &root, &backend).is_err());
 
-        // Negative 4: violating x'*y' >= x*y must be rejected by prover AND verifier.
-        let bad_next = AmmPoolState {
-            reserve_x: 1_100_000,
-            reserve_y: 1_500_000,
-            fee_bps: 30,
-            lp_shares: 100_000,
+        // Negative 4: violating supply conservation must be rejected by prover.
+        let bad_next = TokenState {
+            balance_a: 900_000,
+            balance_b: 2_200_000,
+            total_supply: 3_100_000,
         };
         let mut bad_next_obj = obj.clone();
         bad_next_obj.version = 1;
         bad_next_obj.payload = bad_next.encode();
         let bad_sig = sign_tx_for_test(
             &mut kp,
-            InvariantId::AmmConstantProduct,
-            OwnershipMode::Shared,
+            InvariantId::TokenConservation,
+            OwnershipMode::Owned,
             &obj.id,
             &obj.commitment(),
             &bad_next_obj.commitment(),
@@ -796,12 +848,12 @@ mod tests {
         assert!(prove_transition(
             &witness,
             bad_next_obj,
-            TransitionPayload::AmmSwap {
+            TransitionPayload::Token {
                 prior,
                 next: bad_next,
-                dx_in: 100_000,
+                fee_burned: 0,
             },
-            OwnershipMode::Shared,
+            OwnershipMode::Owned,
             100,
             &pk,
             &bad_sig,
@@ -815,7 +867,7 @@ mod tests {
             &witness,
             next_obj,
             payload,
-            OwnershipMode::Shared,
+            OwnershipMode::Owned,
             100,
             &pk,
             &forged_sig,
@@ -845,7 +897,7 @@ mod tests {
     }
 
     #[test]
-    fn stark_prove_and_verify_token_transfer() {
+    fn stark_prove_and_verify_token_transfer_and_bilateral_pinning() {
         let mut kp = PqKeypair::from_seed([0x66u8; 32], 3).unwrap();
         let pk = kp.public_key();
         let prior = TokenState {
@@ -861,6 +913,7 @@ mod tests {
         let obj = StateObject {
             id: domain_hash(b"TOK", &[b"alice"]),
             owner: pk.key_hash(),
+            counterparty: None,
             invariant_id: InvariantId::TokenConservation.as_u32(),
             ownership: OwnershipMode::Owned,
             version: 0,
@@ -904,6 +957,7 @@ mod tests {
         let mut other_kp = PqKeypair::from_seed([0x99u8; 32], 3).unwrap();
         let mut bad_owner_tx = tx;
         let msg = TransitionProof::sign_message(
+            &chain_id_hash(DEFAULT_CHAIN_ID),
             bad_owner_tx.invariant_id,
             bad_owner_tx.ownership,
             &bad_owner_tx.object_id,
@@ -918,6 +972,68 @@ mod tests {
             .signature
             .commitment(&bad_owner_tx.signer_pk.key_hash(), &msg);
         assert!(verify_transition(&bad_owner_tx, &root, &HashStarkBackend).is_err());
+
+        // Bilateral pinning: only the pinned counterparty may co-sign.
+        let mut bob_kp = PqKeypair::from_seed([0x71u8; 32], 3).unwrap();
+        let mut mallory_kp = PqKeypair::from_seed([0x72u8; 32], 3).unwrap();
+        let bilat_prior = StateObject {
+            id: domain_hash(b"TOK", &[b"bilat"]),
+            owner: pk.key_hash(),
+            counterparty: Some(bob_kp.key_hash()),
+            invariant_id: InvariantId::TokenConservation.as_u32(),
+            ownership: OwnershipMode::Bilateral,
+            version: 0,
+            payload: prior.encode(),
+        };
+        let bilat_next = StateObject {
+            version: 1,
+            payload: next.encode(),
+            ..bilat_prior.clone()
+        };
+        let b_root = store.put_object(3, bilat_prior.clone()).unwrap();
+        let b_wit = store.build_witness(3).unwrap();
+        let b_null = Nullifier::derive_for_object(&bilat_prior);
+        let b_msg = TransitionProof::sign_message(
+            &chain_id_hash(DEFAULT_CHAIN_ID),
+            InvariantId::TokenConservation,
+            OwnershipMode::Bilateral,
+            &bilat_prior.id,
+            &bilat_prior.commitment(),
+            &bilat_next.commitment(),
+            &b_null,
+            0,
+        );
+        let owner_sig = kp.sign(&b_msg).unwrap();
+        let mallory_sig = mallory_kp.sign(&b_msg).unwrap();
+        let bob_sig = bob_kp.sign(&b_msg).unwrap();
+        let payload = TransitionPayload::Token {
+            prior,
+            next,
+            fee_burned: 70,
+        };
+        assert!(prove_transition_with_counterparty(
+            &b_wit,
+            bilat_next.clone(),
+            payload,
+            OwnershipMode::Bilateral,
+            0,
+            &pk,
+            &owner_sig,
+            Some((mallory_kp.public_key(), mallory_sig)),
+        )
+        .is_err());
+        let ok_bilat = prove_transition_with_counterparty(
+            &b_wit,
+            bilat_next,
+            payload,
+            OwnershipMode::Bilateral,
+            0,
+            &pk,
+            &owner_sig,
+            Some((bob_kp.public_key(), bob_sig)),
+        )
+        .unwrap();
+        assert!(verify_transition(&ok_bilat, &b_root, &HashStarkBackend).is_ok());
     }
 
     #[test]
@@ -941,6 +1057,7 @@ mod tests {
         let obj = StateObject {
             id: domain_hash(b"LP", &[b"1"]),
             owner: owner_pk.key_hash(),
+            counterparty: None,
             invariant_id: InvariantId::LpCooldownBond.as_u32(),
             ownership: OwnershipMode::Shared,
             version: 0,
@@ -988,6 +1105,7 @@ mod tests {
             &root,
             &spent,
             mote_kernel::verifier::VerifyContext {
+                chain_id_hash: chain_id_hash(DEFAULT_CHAIN_ID),
                 expected_epoch: Some(9),
                 allow_lp_slash: true,
             },
@@ -999,6 +1117,7 @@ mod tests {
             &root,
             &spent,
             mote_kernel::verifier::VerifyContext {
+                chain_id_hash: chain_id_hash(DEFAULT_CHAIN_ID),
                 expected_epoch: Some(2),
                 allow_lp_slash: true,
             },
@@ -1009,29 +1128,8 @@ mod tests {
 
     #[test]
     fn stark_nonzero_borrow_and_folding_step_roundtrip() {
-        // Construct an AMM swap where k_next - k_prior borrows across a 2^32 limb boundary.
         let mut kp = PqKeypair::from_seed([0x7Au8; 32], 2).unwrap();
         let pk = kp.public_key();
-        let prior = AmmPoolState {
-            reserve_x: 1_000_000,
-            reserve_y: 5_000_000,
-            fee_bps: 30,
-            lp_shares: 100_000,
-        };
-        let dx_in = 100_000u128;
-        let num = prior.reserve_x * prior.reserve_y * 10_000;
-        let den = prior.reserve_x * 10_000 + dx_in * (10_000 - u128::from(prior.fee_bps));
-        let next_y = num.div_ceil(den) + 1;
-        let next = AmmPoolState {
-            reserve_x: prior.reserve_x + dx_in,
-            reserve_y: next_y,
-            fee_bps: 30,
-            lp_shares: 100_000,
-        };
-        let diff = u256_checked_sub(next.k(), prior.k()).unwrap();
-        let (_, t3, _, _) = build_limb_subtraction_columns(next.k(), prior.k()).unwrap();
-        assert_ne!(diff.lo, 0);
-        // Verify borrow bit logic directly AND confirm an actual borrow occurs on this swap.
         let (_, forced_b, _, _) = build_limb_subtraction_columns(
             U256 {
                 lo: (1u128 << 32) + 5,
@@ -1042,13 +1140,23 @@ mod tests {
         .unwrap();
         assert_eq!(forced_b[0], Fp::ONE);
         assert_eq!(forced_b[7], Fp::ZERO);
-        let _ = t3;
 
+        let prior = TokenState {
+            balance_a: (1u128 << 32) + 50,
+            balance_b: 500,
+            total_supply: (1u128 << 32) + 550,
+        };
+        let next = TokenState {
+            balance_a: (1u128 << 32) + 40,
+            balance_b: 510,
+            total_supply: (1u128 << 32) + 550,
+        };
         let obj = StateObject {
-            id: domain_hash(b"POOL", &[b"borrow"]),
+            id: domain_hash(b"TOK", &[b"borrow"]),
             owner: pk.key_hash(),
-            invariant_id: InvariantId::AmmConstantProduct.as_u32(),
-            ownership: OwnershipMode::Shared,
+            counterparty: None,
+            invariant_id: InvariantId::TokenConservation.as_u32(),
+            ownership: OwnershipMode::Owned,
             version: 0,
             payload: prior.encode(),
         };
@@ -1062,8 +1170,8 @@ mod tests {
         let nullifier = Nullifier::derive_for_object(&obj);
         let sig = sign_tx_for_test(
             &mut kp,
-            InvariantId::AmmConstantProduct,
-            OwnershipMode::Shared,
+            InvariantId::TokenConservation,
+            OwnershipMode::Owned,
             &obj.id,
             &obj.commitment(),
             &next_obj.commitment(),
@@ -1073,12 +1181,12 @@ mod tests {
         let tx = prove_transition(
             &witness,
             next_obj.clone(),
-            TransitionPayload::AmmSwap {
+            TransitionPayload::Token {
                 prior,
                 next,
-                dx_in: 100_000,
+                fee_burned: 0,
             },
-            OwnershipMode::Shared,
+            OwnershipMode::Owned,
             50,
             &pk,
             &sig,
@@ -1099,5 +1207,71 @@ mod tests {
         )
         .unwrap();
         assert!(verify_stark_proof(&fold_proof).is_ok());
+    }
+
+    #[test]
+    fn item5_amm_swaps_are_disabled() {
+        let mut kp = PqKeypair::from_seed([0x77u8; 32], 3).unwrap();
+        let pk = kp.public_key();
+        let prior = AmmPoolState {
+            reserve_x: 1_000_000,
+            reserve_y: 2_000_000,
+            fee_bps: 30,
+            lp_shares: 100_000,
+        };
+        let next = AmmPoolState {
+            reserve_x: 1_100_000,
+            reserve_y: 1_818_678,
+            fee_bps: 30,
+            lp_shares: 100_000,
+        };
+        let obj = StateObject {
+            id: domain_hash(b"POOL", &[b"disabled"]),
+            owner: pk.key_hash(),
+            counterparty: None,
+            invariant_id: InvariantId::AmmConstantProduct.as_u32(),
+            ownership: OwnershipMode::Shared,
+            version: 0,
+            payload: prior.encode(),
+        };
+        let mut next_obj = obj.clone();
+        next_obj.version = 1;
+        next_obj.payload = next.encode();
+        let mut store = LocalStateStore::new(8).unwrap();
+        let root = store.put_object(0, obj.clone()).unwrap();
+        let witness = store.build_witness(0).unwrap();
+        let nullifier = Nullifier::derive_for_object(&obj);
+        let sig = sign_tx_for_test(
+            &mut kp,
+            InvariantId::AmmConstantProduct,
+            OwnershipMode::Shared,
+            &obj.id,
+            &obj.commitment(),
+            &next_obj.commitment(),
+            &nullifier,
+            100,
+        );
+        let payload = TransitionPayload::AmmSwap {
+            prior,
+            next,
+            dx_in: 100_000,
+        };
+        let proved = prove_transition(
+            &witness,
+            next_obj,
+            payload,
+            OwnershipMode::Shared,
+            100,
+            &pk,
+            &sig,
+        );
+        let rejected = match proved {
+            Err(_) => true,
+            Ok(tx) => verify_transition(&tx, &root, &HashStarkBackend).is_err(),
+        };
+        assert!(
+            rejected,
+            "AmmSwap was accepted despite non-atomic input/output assets!"
+        );
     }
 }

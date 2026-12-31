@@ -7,12 +7,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use mote_kernel::hash::{domain_hash, merkle_root_of_digests, Digest, Nullifier};
+use mote_kernel::hash::{
+    chain_id_hash, domain_hash, merkle_root_of_digests, Digest, Nullifier, DEFAULT_CHAIN_ID,
+};
 use mote_kernel::pq_sig::{PqError, PqSignature};
 use mote_kernel::verifier::{
-    committee_root, verify_block_proof, verify_quorum_cert, verify_transition_with_context,
-    vote_sign_message, BlockProof, CommitteeMember, FoldedQuorumCert, ProofBackend,
-    TransitionProof, VerifierError, VerifyContext,
+    committee_root, proposal_sign_message, verify_block_proof, verify_quorum_cert,
+    verify_transition_with_context, vote_sign_message, BlockProof, CommitteeMember,
+    FoldedQuorumCert, ProofBackend, TimeoutCert, TransitionProof, VerifierError, VerifyContext,
+    VotePhase,
 };
 
 use crate::stark::{prove_folding_step, ProverError};
@@ -21,30 +24,50 @@ use crate::witness::LocalStateStore;
 /// Active validator metadata used during post-quantum quorum aggregation.
 pub use mote_kernel::verifier::CommitteeMember as ValidatorEntry;
 
-/// A single Folder's post-quantum vote over a proposed block header.
+/// A single Folder's post-quantum v3 vote over `(chain_id_hash, height, view, phase)`.
 #[derive(Clone, Debug)]
 pub struct FolderVote {
+    /// Domain-separated hash of the chain ID.
+    pub chain_id_hash: Digest,
     /// Voting Folder identifier.
     pub folder_id: Digest,
     /// Height being voted on.
     pub block_height: u64,
+    /// View within `block_height`.
+    pub view: u64,
+    /// Voting phase (`Prepare` or `Commit`).
+    pub phase: VotePhase,
     /// Proposed block header hash.
     pub block_hash: Digest,
     /// Post-block global `StateRoot`.
     pub state_root: Digest,
-    /// Post-quantum WOTS+/MSS signature over the canonical vote digest.
+    /// Post-quantum WOTS+/MSS signature over the canonical v3 vote digest.
     pub signature: PqSignature,
 }
 
 impl FolderVote {
-    /// Canonical message signed by the Folder.
-    pub fn sign_message(block_height: u64, block_hash: &Digest, state_root: &Digest) -> Digest {
-        vote_sign_message(block_height, block_hash, state_root)
+    /// Canonical v3 message signed by the Folder.
+    pub fn sign_message(
+        chain_id_hash: &Digest,
+        block_height: u64,
+        view: u64,
+        phase: VotePhase,
+        block_hash: &Digest,
+        state_root: &Digest,
+    ) -> Digest {
+        vote_sign_message(chain_id_hash, block_height, view, phase, block_hash, state_root)
     }
 
     /// Returns the vote's canonical message digest.
     pub fn message(&self) -> Digest {
-        Self::sign_message(self.block_height, &self.block_hash, &self.state_root)
+        Self::sign_message(
+            &self.chain_id_hash,
+            self.block_height,
+            self.view,
+            self.phase,
+            &self.block_hash,
+            &self.state_root,
+        )
     }
 }
 
@@ -61,9 +84,9 @@ pub enum FolderError {
     UnknownValidator(Digest),
     /// Validator vote failed post-quantum signature verification.
     InvalidVoteSignature(PqError),
-    /// Equivocating vote detected for the same height and validator.
+    /// Equivocating vote detected for the same height/view/phase and validator.
     EquivocationDetected(Digest),
-    /// Vote did not match the target block header or state root.
+    /// Vote did not match the target block header, chain ID, view, phase, or state root.
     VoteTargetMismatch,
     /// Aggregated weight did not reach 2/3 supermajority.
     InsufficientQuorum {
@@ -87,7 +110,7 @@ impl fmt::Display for FolderError {
             Self::UnknownValidator(id) => write!(f, "unknown validator {id}"),
             Self::InvalidVoteSignature(e) => write!(f, "invalid PQ vote signature: {e}"),
             Self::EquivocationDetected(id) => write!(f, "equivocation detected for Folder {id}"),
-            Self::VoteTargetMismatch => write!(f, "vote header/root mismatch"),
+            Self::VoteTargetMismatch => write!(f, "vote header/root/chain/view/phase mismatch"),
             Self::InsufficientQuorum { signed, total } => {
                 write!(f, "insufficient quorum weight: {signed}/{total} (< 2/3)")
             }
@@ -110,12 +133,16 @@ pub fn validator_set_root(validators: &[ValidatorEntry]) -> Digest {
     committee_root(validators)
 }
 
-/// Verifies every individual Folder WOTS+/MSS signature and builds a v2 [`FoldedQuorumCert`]
+/// Verifies every individual Folder WOTS+/MSS signature and builds a v3 [`FoldedQuorumCert`]
 /// carrying verifiable `vote_sigs`.
+#[allow(clippy::too_many_arguments)]
 pub fn fold_quorum_cert(
     validators: &[ValidatorEntry],
     votes: &[FolderVote],
+    chain_id_hash: &Digest,
     block_height: u64,
+    view: u64,
+    phase: VotePhase,
     block_hash: Digest,
     state_root: Digest,
 ) -> Result<FoldedQuorumCert, FolderError> {
@@ -130,7 +157,7 @@ pub fn fold_quorum_cert(
             .ok_or(FolderError::StateUpdateFailed)?;
     }
 
-    let mut seen_signers: BTreeMap<Digest, (u64, Digest, Digest)> = BTreeMap::new();
+    let mut seen_signers: BTreeMap<Digest, (u64, u64, VotePhase, Digest, Digest)> = BTreeMap::new();
     let mut signer_ids: Vec<Digest> = Vec::new();
     let mut vote_sigs: Vec<(Digest, PqSignature)> = Vec::new();
     let mut sig_commitments: Vec<Digest> = Vec::new();
@@ -149,8 +176,19 @@ pub fn fold_quorum_cert(
             .verify(&msg, &vote.signature)
             .map_err(FolderError::InvalidVoteSignature)?;
 
-        if let Some((prev_h, prev_hash, prev_root)) = seen_signers.get(&vote.folder_id) {
+        if vote.chain_id_hash != *chain_id_hash
+            || vote.block_height != block_height
+            || vote.view != view
+            || vote.phase != phase
+            || vote.block_hash != block_hash
+            || vote.state_root != state_root
+        {
+            return Err(FolderError::VoteTargetMismatch);
+        }
+        if let Some((prev_h, prev_v, prev_p, prev_hash, prev_root)) = seen_signers.get(&vote.folder_id) {
             if *prev_h != vote.block_height
+                || *prev_v != vote.view
+                || *prev_p != vote.phase
                 || *prev_hash != vote.block_hash
                 || *prev_root != vote.state_root
             {
@@ -158,14 +196,11 @@ pub fn fold_quorum_cert(
             }
             continue;
         }
-        if vote.block_height != block_height
-            || vote.block_hash != block_hash
-            || vote.state_root != state_root
-        {
-            return Err(FolderError::VoteTargetMismatch);
-        }
 
-        seen_signers.insert(vote.folder_id, (vote.block_height, vote.block_hash, vote.state_root));
+        seen_signers.insert(
+            vote.folder_id,
+            (vote.block_height, vote.view, vote.phase, vote.block_hash, vote.state_root),
+        );
         signer_ids.push(vote.folder_id);
         vote_sigs.push((vote.folder_id, vote.signature.clone()));
         sig_commitments.push(vote.signature.commitment(&entry.public_key.key_hash(), &msg));
@@ -188,9 +223,12 @@ pub fn fold_quorum_cert(
     let signers_root = merkle_root_of_digests(&signer_ids);
     let sigs_root = merkle_root_of_digests(&sig_commitments);
     let fold_commitment = domain_hash(
-        b"MOTE:QC_FOLD:V2",
+        b"MOTE:QC_FOLD:V3",
         &[
+            chain_id_hash.as_bytes(),
             &block_height.to_le_bytes(),
+            &view.to_le_bytes(),
+            &[phase.to_u8()],
             block_hash.as_bytes(),
             state_root.as_bytes(),
             val_root.as_bytes(),
@@ -202,7 +240,10 @@ pub fn fold_quorum_cert(
     );
 
     Ok(FoldedQuorumCert {
+        chain_id_hash: *chain_id_hash,
         block_height,
+        view,
+        phase,
         block_hash,
         state_root,
         validator_set_root: val_root,
@@ -215,60 +256,41 @@ pub fn fold_quorum_cert(
     })
 }
 
-/// Folds `prev_block` and a batch of verified [`TransitionProof`]s into a new v2 [`BlockProof`].
+/// Folds `prev_block` and a batch of verified [`TransitionProof`]s into a v3 [`BlockProof`]
+/// carrying the leader's signed proposal, optional `TimeoutCert`, and `CommitQC`.
 #[allow(clippy::too_many_arguments)]
-pub fn fold_block<B: ProofBackend, F>(
+pub fn fold_block_v3<B: ProofBackend, F>(
+    chain_id_hash: Digest,
     genesis_root: Digest,
     prev_block: Option<&BlockProof>,
-    state_store: &mut LocalStateStore,
-    transitions: &[TransitionProof],
-    validators: &[ValidatorEntry],
-    backend: &B,
-    sign_votes: F,
-) -> Result<BlockProof, FolderError>
-where
-    F: FnMut(u64, Digest, Digest) -> Vec<FolderVote>,
-{
-    let empty_nullifiers = BTreeSet::new();
-    fold_block_with_context(
-        genesis_root,
-        prev_block,
-        state_store,
-        transitions,
-        &empty_nullifiers,
-        VerifyContext::default(),
-        validators,
-        backend,
-        sign_votes,
-    )
-}
-
-/// Folds `prev_block` and a batch of [`TransitionProof`]s enforcing historical spent nullifiers
-/// and trusted [`VerifyContext`].
-#[allow(clippy::too_many_arguments)]
-pub fn fold_block_with_context<B: ProofBackend, F>(
-    genesis_root: Digest,
-    prev_block: Option<&BlockProof>,
+    view: u64,
+    proposer_id: Digest,
+    justify_qc_digest: Digest,
+    justify_tc: Option<TimeoutCert>,
+    proposal_signature: PqSignature,
     state_store: &mut LocalStateStore,
     transitions: &[TransitionProof],
     spent_nullifiers: &BTreeSet<Nullifier>,
     ctx: VerifyContext,
     validators: &[ValidatorEntry],
     backend: &B,
-    mut sign_votes: F,
+    mut sign_commit_votes: F,
 ) -> Result<BlockProof, FolderError>
 where
-    F: FnMut(u64, Digest, Digest) -> Vec<FolderVote>,
+    F: FnMut(u64, u64, Digest, Digest) -> Vec<FolderVote>,
 {
     if let Some(prev) = prev_block {
-        if prev.genesis_root != genesis_root {
+        if prev.chain_id_hash != chain_id_hash || prev.genesis_root != genesis_root {
             return Err(FolderError::InvalidPrevBlock(
-                VerifierError::BlockLinkageInvalid("prev_block genesis mismatch"),
+                VerifierError::BlockLinkageInvalid("prev_block chain/genesis mismatch"),
             ));
         }
         verify_quorum_cert(
             &prev.quorum_cert,
+            &chain_id_hash,
             prev.height,
+            prev.view,
+            VotePhase::Commit,
             &prev.header_hash(),
             &prev.state_root,
             validators,
@@ -333,11 +355,19 @@ where
     let total_txs = prev_total_txs
         .checked_add(block_txs)
         .ok_or(FolderError::StateUpdateFailed)?;
+    let justify_tc_digest = justify_tc
+        .as_ref()
+        .map_or(Digest::ZERO, TimeoutCert::digest);
 
     let header_hash = domain_hash(
-        b"MOTE:BLK:V2",
+        b"MOTE:BLK:V3",
         &[
+            chain_id_hash.as_bytes(),
             &height.to_le_bytes(),
+            &view.to_le_bytes(),
+            proposer_id.as_bytes(),
+            justify_qc_digest.as_bytes(),
+            justify_tc_digest.as_bytes(),
             genesis_root.as_bytes(),
             prev_state_root.as_bytes(),
             next_state_root.as_bytes(),
@@ -349,8 +379,17 @@ where
         ],
     );
 
-    let votes = sign_votes(height, header_hash, next_state_root);
-    let quorum_cert = fold_quorum_cert(validators, &votes, height, header_hash, next_state_root)?;
+    let votes = sign_commit_votes(height, view, header_hash, next_state_root);
+    let quorum_cert = fold_quorum_cert(
+        validators,
+        &votes,
+        &chain_id_hash,
+        height,
+        view,
+        VotePhase::Commit,
+        header_hash,
+        next_state_root,
+    )?;
 
     let folding_proof = prove_folding_step(
         height,
@@ -364,7 +403,13 @@ where
     )?;
 
     let block = BlockProof {
+        chain_id_hash,
         height,
+        view,
+        proposer_id,
+        justify_qc_digest,
+        justify_tc,
+        proposal_signature,
         genesis_root,
         prev_state_root,
         state_root: next_state_root,
@@ -378,11 +423,122 @@ where
     };
 
     let expected_prev = prev_block.map(|p| (p.height, &p.state_root, &prev_block_proof_hash));
-    verify_block_proof(&block, &genesis_root, expected_prev, validators, backend)
-        .map_err(FolderError::InvalidPrevBlock)?;
+    verify_block_proof(
+        &block,
+        &chain_id_hash,
+        &genesis_root,
+        expected_prev,
+        validators,
+        backend,
+    )
+    .map_err(FolderError::InvalidPrevBlock)?;
 
     *state_store = working_store;
     Ok(block)
+}
+
+/// Convenience helper for computing the v3 proposal digest matching [`fold_block_v3`].
+#[allow(clippy::too_many_arguments)]
+pub fn compute_proposal_digest(
+    chain_id_hash: &Digest,
+    height: u64,
+    view: u64,
+    proposer_id: &Digest,
+    prev_state_root: &Digest,
+    prev_block_proof_hash: &Digest,
+    batch_merkle_root: &Digest,
+    next_state_root: &Digest,
+    nullifier_root: &Digest,
+    justify_qc_digest: &Digest,
+    justify_tc_digest: &Digest,
+) -> Digest {
+    proposal_sign_message(
+        chain_id_hash,
+        height,
+        view,
+        proposer_id,
+        prev_state_root,
+        prev_block_proof_hash,
+        batch_merkle_root,
+        next_state_root,
+        nullifier_root,
+        justify_qc_digest,
+        justify_tc_digest,
+    )
+}
+
+/// Convenience wrapper matching `DEFAULT_CHAIN_ID`, `view = 0`, and caller-supplied leader signature.
+#[allow(clippy::too_many_arguments)]
+pub fn fold_block<B: ProofBackend, F, P>(
+    genesis_root: Digest,
+    prev_block: Option<&BlockProof>,
+    state_store: &mut LocalStateStore,
+    transitions: &[TransitionProof],
+    validators: &[ValidatorEntry],
+    backend: &B,
+    mut sign_proposal: P,
+    sign_votes: F,
+) -> Result<BlockProof, FolderError>
+where
+    P: FnMut(Digest) -> Result<(Digest, PqSignature), FolderError>,
+    F: FnMut(u64, u64, Digest, Digest) -> Vec<FolderVote>,
+{
+    let ch = chain_id_hash(DEFAULT_CHAIN_ID);
+    let height = prev_block.map_or(0, |p| p.height.saturating_add(1));
+    let prev_state_root = state_store.state_root();
+    let prev_hash = prev_block.map_or(Digest::ZERO, BlockProof::proof_hash);
+    let prev_null = prev_block.map_or(
+        domain_hash(b"MOTE:NULL_ACC:GENESIS", &[]),
+        |p| p.nullifier_accumulator_root,
+    );
+    let mut work = state_store.clone();
+    let mut tx_hashes = Vec::with_capacity(transitions.len());
+    let mut null_hashes = Vec::with_capacity(transitions.len());
+    for tx in transitions {
+        work.put_object(tx.leaf_index, tx.next_object.clone())
+            .map_err(|_| FolderError::StateUpdateFailed)?;
+        tx_hashes.push(tx.tx_hash());
+        null_hashes.push(tx.nullifier.digest());
+    }
+    let next_root = work.state_root();
+    let batch_root = merkle_root_of_digests(&tx_hashes);
+    let next_null = domain_hash(
+        b"MOTE:NULL_ACC:STEP",
+        &[prev_null.as_bytes(), merkle_root_of_digests(&null_hashes).as_bytes()],
+    );
+    let leader_id = mote_kernel::verifier::leader_for_height_view(height, 0, validators)
+        .ok_or(FolderError::UnknownValidator(Digest::ZERO))?;
+    let prop_msg = proposal_sign_message(
+        &ch,
+        height,
+        0,
+        &leader_id,
+        &prev_state_root,
+        &prev_hash,
+        &batch_root,
+        &next_root,
+        &next_null,
+        &Digest::ZERO,
+        &Digest::ZERO,
+    );
+    let (proposer_id, proposal_sig) = sign_proposal(prop_msg)?;
+    fold_block_v3(
+        ch,
+        genesis_root,
+        prev_block,
+        0,
+        proposer_id,
+        Digest::ZERO,
+        None,
+        proposal_sig,
+        state_store,
+        transitions,
+        &BTreeSet::new(),
+        VerifyContext::default(),
+        validators,
+        backend,
+        sign_votes,
+    )
 }
 
 #[cfg(test)]
@@ -401,17 +557,20 @@ mod tests {
         let kp2 = PqKeypair::from_seed([0x22u8; 32], 2).unwrap();
         let id1 = domain_hash(b"V", &[b"1"]);
         let id2 = domain_hash(b"V", &[b"2"]);
+        let ch = chain_id_hash(DEFAULT_CHAIN_ID);
         let bh = domain_hash(b"BH", &[b"1"]);
         let sr = domain_hash(b"SR", &[b"1"]);
-        let msg = FolderVote::sign_message(0, &bh, &sr);
+        let msg = FolderVote::sign_message(&ch, 0, 0, VotePhase::Commit, &bh, &sr);
         let vote1 = FolderVote {
+            chain_id_hash: ch,
             folder_id: id1,
             block_height: 0,
+            view: 0,
+            phase: VotePhase::Commit,
             block_hash: bh,
             state_root: sr,
             signature: kp1.sign(&msg).unwrap(),
         };
-        // Duplicate entry for id1 must not inflate total_weight from 100 to 150.
         let validators = vec![
             ValidatorEntry {
                 id: id1,
@@ -429,10 +588,8 @@ mod tests {
                 weight: 50,
             },
         ];
-        // Duplicate entry for id1 must be strictly rejected so an attacker cannot overwrite
-        // an honest validator's public key/weight without updating total_weight.
         assert!(matches!(
-            fold_quorum_cert(&validators, &[vote1], 0, bh, sr),
+            fold_quorum_cert(&validators, &[vote1], &ch, 0, 0, VotePhase::Commit, bh, sr),
             Err(FolderError::UnknownValidator(dup_id)) if dup_id == id1
         ));
     }
@@ -449,6 +606,7 @@ mod tests {
         let obj = StateObject {
             id: domain_hash(b"OBJ", &[b"1"]),
             owner: user_kp.key_hash(),
+            counterparty: None,
             invariant_id: InvariantId::TokenConservation.as_u32(),
             ownership: OwnershipMode::Owned,
             version: 0,
@@ -467,7 +625,9 @@ mod tests {
         };
         let witness = store.build_witness(0).unwrap();
         let null = mote_kernel::hash::Nullifier::derive_for_object(&obj);
+        let ch = chain_id_hash(DEFAULT_CHAIN_ID);
         let msg = TransitionProof::sign_message(
+            &ch,
             InvariantId::TokenConservation,
             OwnershipMode::Owned,
             &obj.id,
@@ -492,9 +652,10 @@ mod tests {
         )
         .unwrap();
 
-        let kp_v = PqKeypair::from_seed([0x44u8; 32], 2).unwrap();
+        let mut kp_v = PqKeypair::from_seed([0x44u8; 32], 2).unwrap();
+        let vid = domain_hash(b"V", &[b"1"]);
         let vals = vec![ValidatorEntry {
-            id: domain_hash(b"V", &[b"1"]),
+            id: vid,
             public_key: kp_v.public_key(),
             weight: 100,
         }];
@@ -505,7 +666,8 @@ mod tests {
             &[tx],
             &vals,
             &HashStarkBackend,
-            |_, _, _| vec![], // Forces InsufficientQuorum after tx application on working_store.
+            |p_msg| Ok((vid, kp_v.sign(&p_msg).unwrap())),
+            |_, _, _, _| vec![], // Forces InsufficientQuorum after tx application on working_store.
         );
         assert!(res.is_err());
         assert_eq!(store.state_root(), genesis_root);

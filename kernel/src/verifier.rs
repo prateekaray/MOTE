@@ -4,7 +4,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-use crate::hash::{domain_hash, merkle_leaf_hash, merkle_node_hash, merkle_root_of_digests, Digest, MerkleProof, Nullifier, OwnershipMode, StateObject};
+use crate::hash::{
+    chain_id_hash, domain_hash, merkle_leaf_hash, merkle_node_hash, merkle_root_of_digests,
+    Digest, MerkleProof, Nullifier, OwnershipMode, StateObject, DEFAULT_CHAIN_ID,
+};
 use crate::pq_sig::{PqPublicKey, PqSignature};
 use crate::predicate::{InvariantId, LpBondAction, PredicateError, TransitionPayload};
 
@@ -1064,9 +1067,10 @@ pub struct TransitionProof {
 }
 
 impl TransitionProof {
-    /// Canonical v2 signing digest over all transition authorization & commitment fields.
+    /// Canonical v3 signing digest binding `chain_id_hash` and all transition authorization & commitment fields.
     #[allow(clippy::too_many_arguments)]
     pub fn sign_message(
+        chain_id_hash: &Digest,
         invariant_id: InvariantId,
         ownership: OwnershipMode,
         object_id: &Digest,
@@ -1076,8 +1080,9 @@ impl TransitionProof {
         fee: u64,
     ) -> Digest {
         domain_hash(
-            b"MOTE:SIGN_TX:V2",
+            b"MOTE:SIGN_TX:V3",
             &[
+                chain_id_hash.as_bytes(),
                 &invariant_id.as_u32().to_le_bytes(),
                 &[ownership.to_u8()],
                 object_id.as_bytes(),
@@ -1089,14 +1094,20 @@ impl TransitionProof {
         )
     }
 
-    /// Canonical digest identifying this transition inside a block batch Merkle tree.
+    /// Canonical v3 digest identifying this transition inside a block batch Merkle tree.
     pub fn tx_hash(&self) -> Digest {
+        let (cp_tag, cp_bytes): ([u8; 1], &[u8]) = match &self.prior_object.counterparty {
+            Some(cp) => ([1], cp.as_bytes()),
+            None => ([0], &[]),
+        };
         domain_hash(
-            b"MOTE:TX:V2",
+            b"MOTE:TX:V3",
             &[
                 &self.invariant_id.as_u32().to_le_bytes(),
                 &[self.ownership.to_u8()],
                 self.object_id.as_bytes(),
+                &cp_tag,
+                cp_bytes,
                 &self.leaf_index.to_le_bytes(),
                 self.prior_commitment.as_bytes(),
                 self.next_commitment.as_bytes(),
@@ -1111,12 +1122,35 @@ impl TransitionProof {
 }
 
 /// Consensus context enforced during transition verification.
-#[derive(Clone, Copy, PartialEq, Eq, Default, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct VerifyContext {
+    /// Domain-separated hash of the target `chain_id` bound into transaction signatures.
+    pub chain_id_hash: Digest,
     /// Trusted chain epoch enforced on epoch-sensitive predicates (`LpCooldownBond`).
     pub expected_epoch: Option<u64>,
     /// Whether `LpBondAction::Slash` is permitted (must be `false` for user transactions).
     pub allow_lp_slash: bool,
+}
+
+impl Default for VerifyContext {
+    fn default() -> Self {
+        Self {
+            chain_id_hash: chain_id_hash(DEFAULT_CHAIN_ID),
+            expected_epoch: None,
+            allow_lp_slash: false,
+        }
+    }
+}
+
+impl VerifyContext {
+    /// Builds a strict verification context pinned to `chain_id`.
+    pub fn for_chain(chain_id: &str) -> Self {
+        Self {
+            chain_id_hash: chain_id_hash(chain_id),
+            expected_epoch: None,
+            allow_lp_slash: false,
+        }
+    }
 }
 
 fn encode_payload_prior_next(payload: &TransitionPayload) -> (Vec<u8>, Vec<u8>) {
@@ -1145,6 +1179,17 @@ pub fn verify_transition_with_context<B: ProofBackend>(
     ctx: VerifyContext,
     backend: &B,
 ) -> Result<(), VerifierError> {
+    // 0. Item 5: Disable AMM swaps until atomic multi-object input/output asset settlement lands.
+    if matches!(tx.payload, TransitionPayload::AmmSwap { .. })
+        || tx.invariant_id == InvariantId::AmmConstantProduct
+    {
+        return Err(VerifierError::PredicateRejected(
+            PredicateError::AmmViolation(
+                "AMM swaps disabled until atomic multi-object asset settlement is implemented",
+            ),
+        ));
+    }
+
     // 1. Recompute full StateObject commitments and verify Merkle inclusion in `state_root`.
     let computed_prior = tx.prior_object.commitment();
     let computed_next = tx.next_object.commitment();
@@ -1159,7 +1204,7 @@ pub fn verify_transition_with_context<B: ProofBackend>(
         return Err(VerifierError::StateWitnessInvalid);
     }
 
-    // 2. Verify object identity, ownership mode, invariant id, owner immutability, and version + 1.
+    // 2. Verify object identity, ownership mode, invariant id, owner/counterparty immutability, and version + 1.
     if tx.prior_object.id != tx.object_id
         || tx.next_object.id != tx.object_id
         || tx.prior_object.ownership != tx.ownership
@@ -1167,11 +1212,35 @@ pub fn verify_transition_with_context<B: ProofBackend>(
         || tx.prior_object.invariant_id != tx.invariant_id.as_u32()
         || tx.next_object.invariant_id != tx.invariant_id.as_u32()
         || tx.next_object.owner != tx.prior_object.owner
+        || tx.next_object.counterparty != tx.prior_object.counterparty
         || tx.prior_object.version.checked_add(1) != Some(tx.next_object.version)
     {
         return Err(VerifierError::PublicInputMismatch(
             "object metadata mismatch across transition",
         ));
+    }
+
+    // Item 4: Bilateral objects must pin a distinct counterparty; Owned/Shared objects must not carry one.
+    match tx.ownership {
+        OwnershipMode::Bilateral => {
+            let Some(expected_cp) = tx.prior_object.counterparty else {
+                return Err(VerifierError::PublicInputMismatch(
+                    "Bilateral StateObject missing required counterparty",
+                ));
+            };
+            if expected_cp == tx.prior_object.owner {
+                return Err(VerifierError::PublicInputMismatch(
+                    "Bilateral StateObject counterparty cannot equal owner",
+                ));
+            }
+        }
+        OwnershipMode::Owned | OwnershipMode::Shared => {
+            if tx.prior_object.counterparty.is_some() {
+                return Err(VerifierError::PublicInputMismatch(
+                    "unexpected counterparty on non-Bilateral StateObject",
+                ));
+            }
+        }
     }
 
     // Reject zero-delta transitions to prevent identical-commitment nullifier replay.
@@ -1203,8 +1272,9 @@ pub fn verify_transition_with_context<B: ProofBackend>(
         ));
     }
 
-    // 5. Verify post-quantum signature and explicit ownership/authorization rules.
+    // 5. Verify post-quantum signature (bound to chain_id_hash) and explicit ownership/authorization rules.
     let sign_msg = TransitionProof::sign_message(
+        &ctx.chain_id_hash,
         tx.invariant_id,
         tx.ownership,
         &tx.object_id,
@@ -1243,14 +1313,19 @@ pub fn verify_transition_with_context<B: ProofBackend>(
                     "primary signer does not own Bilateral object",
                 ));
             }
+            let Some(expected_cp) = tx.prior_object.counterparty else {
+                return Err(VerifierError::PublicInputMismatch(
+                    "Bilateral StateObject missing required counterparty",
+                ));
+            };
             let Some((cp_pk, cp_sig)) = &tx.counterparty else {
                 return Err(VerifierError::PublicInputMismatch(
                     "Bilateral transition requires counterparty signature",
                 ));
             };
-            if cp_pk.key_hash() == signer_hash {
+            if cp_pk.key_hash() == signer_hash || cp_pk.key_hash() != expected_cp {
                 return Err(VerifierError::PublicInputMismatch(
-                    "Bilateral counterparty cannot equal primary owner",
+                    "Bilateral counterparty key does not match object counterparty",
                 ));
             }
             cp_pk
@@ -1264,9 +1339,13 @@ pub fn verify_transition_with_context<B: ProofBackend>(
                 ));
             }
             match &tx.payload {
-                // Any authenticated trader may execute a fee-paying swap satisfying k' >= k.
-                // (Fee/LP share mutations remain rejected inside check_amm_constant_product.)
-                TransitionPayload::AmmSwap { .. } => {}
+                TransitionPayload::AmmSwap { .. } => {
+                    return Err(VerifierError::PredicateRejected(
+                        PredicateError::AmmViolation(
+                            "AMM swaps disabled until atomic multi-object asset settlement is implemented",
+                        ),
+                    ));
+                }
                 TransitionPayload::Token { .. } => {
                     if signer_hash != tx.prior_object.owner {
                         return Err(VerifierError::PublicInputMismatch(
@@ -1404,14 +1483,121 @@ pub fn expected_public_columns(
     (c0, c1, c7)
 }
 
-/// Canonical vote signing digest for a committee member voting on a block header.
-pub fn vote_sign_message(block_height: u64, block_hash: &Digest, state_root: &Digest) -> Digest {
+/// Consensus voting phase for 2-phase Tendermint/HotStuff-style finality.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+#[repr(u8)]
+pub enum VotePhase {
+    /// Phase 1 vote (`Prepare` / prevote) forming a `PrepareQC` lock.
+    Prepare = 1,
+    /// Phase 2 vote (`Commit` / precommit) emitted after durably locking `PrepareQC`.
+    Commit = 2,
+}
+
+impl VotePhase {
+    /// Encodes phase as a single byte.
+    pub fn to_u8(self) -> u8 {
+        self as u8
+    }
+
+    /// Decodes phase from a single byte.
+    pub fn from_u8(v: u8) -> Option<Self> {
+        match v {
+            1 => Some(Self::Prepare),
+            2 => Some(Self::Commit),
+            _ => None,
+        }
+    }
+}
+
+/// Deterministic snapshot-pinned leader schedule: `(height + view) mod |active|` over
+/// committed committee members with `weight > 0` sorted by `id`.
+pub fn leader_for_height_view(
+    height: u64,
+    view: u64,
+    committee: &[CommitteeMember],
+) -> Option<Digest> {
+    let mut active: Vec<Digest> = committee
+        .iter()
+        .filter(|m| m.weight > 0)
+        .map(|m| m.id)
+        .collect();
+    if active.is_empty() {
+        return None;
+    }
+    active.sort();
+    let idx = (height.wrapping_add(view) as usize) % active.len();
+    Some(active[idx])
+}
+
+/// Canonical v3 signing digest for a committee member voting on `(height, view, phase)`.
+pub fn vote_sign_message(
+    chain_id_hash: &Digest,
+    block_height: u64,
+    view: u64,
+    phase: VotePhase,
+    block_hash: &Digest,
+    state_root: &Digest,
+) -> Digest {
     domain_hash(
-        b"MOTE:VOTE:V1",
+        b"MOTE:VOTE:V3",
         &[
+            chain_id_hash.as_bytes(),
             &block_height.to_le_bytes(),
+            &view.to_le_bytes(),
+            &[phase.to_u8()],
             block_hash.as_bytes(),
             state_root.as_bytes(),
+        ],
+    )
+}
+
+/// Canonical v3 signing digest for a leader-signed proposal.
+#[allow(clippy::too_many_arguments)]
+pub fn proposal_sign_message(
+    chain_id_hash: &Digest,
+    height: u64,
+    view: u64,
+    proposer_id: &Digest,
+    prev_state_root: &Digest,
+    prev_block_proof_hash: &Digest,
+    batch_merkle_root: &Digest,
+    next_state_root: &Digest,
+    nullifier_root: &Digest,
+    justify_qc_digest: &Digest,
+    justify_tc_digest: &Digest,
+) -> Digest {
+    domain_hash(
+        b"MOTE:PROPOSAL:V3",
+        &[
+            chain_id_hash.as_bytes(),
+            &height.to_le_bytes(),
+            &view.to_le_bytes(),
+            proposer_id.as_bytes(),
+            prev_state_root.as_bytes(),
+            prev_block_proof_hash.as_bytes(),
+            batch_merkle_root.as_bytes(),
+            next_state_root.as_bytes(),
+            nullifier_root.as_bytes(),
+            justify_qc_digest.as_bytes(),
+            justify_tc_digest.as_bytes(),
+        ],
+    )
+}
+
+/// Canonical v3 signing digest for a validator view-change `Timeout` message.
+pub fn timeout_sign_message(
+    chain_id_hash: &Digest,
+    height: u64,
+    view: u64,
+    high_prepare_qc_digest: &Digest,
+) -> Digest {
+    domain_hash(
+        b"MOTE:TIMEOUT:V3",
+        &[
+            chain_id_hash.as_bytes(),
+            &height.to_le_bytes(),
+            &view.to_le_bytes(),
+            high_prepare_qc_digest.as_bytes(),
         ],
     )
 }
@@ -1447,14 +1633,17 @@ pub fn committee_root(committee: &[CommitteeMember]) -> Digest {
     merkle_root_of_digests(&leaves)
 }
 
-/// Quorum certificate (v2) carrying verifiable WOTS+/MSS vote signatures alongside commitments.
-///
-/// NOTE: Signatures are verified explicitly against the committed validator set until an audited
-/// recursive/in-circuit signature verifier replaces raw `vote_sigs`.
+/// Quorum certificate (v3) binding `chain_id_hash`, `view`, `phase`, and verifiable WOTS+/MSS vote signatures.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct FoldedQuorumCert {
-    /// Finalized block height.
+    /// Domain-separated hash of the chain ID.
+    pub chain_id_hash: Digest,
+    /// Block height.
     pub block_height: u64,
+    /// Consensus view in which this QC was formed.
+    pub view: u64,
+    /// Voting phase (`Prepare` or `Commit`).
+    pub phase: VotePhase,
     /// Block header hash signed by the quorum.
     pub block_hash: Digest,
     /// Post-block global 32-byte `StateRoot`.
@@ -1476,13 +1665,16 @@ pub struct FoldedQuorumCert {
 }
 
 impl FoldedQuorumCert {
-    /// Computes the canonical v2 quorum certificate digest.
+    /// Computes the canonical v3 quorum certificate digest.
     pub fn digest(&self) -> Digest {
         let signers_root = merkle_root_of_digests(&self.signer_ids);
         domain_hash(
-            b"MOTE:FQC:V2",
+            b"MOTE:FQC:V3",
             &[
+                self.chain_id_hash.as_bytes(),
                 &self.block_height.to_le_bytes(),
+                &self.view.to_le_bytes(),
+                &[self.phase.to_u8()],
                 self.block_hash.as_bytes(),
                 self.state_root.as_bytes(),
                 self.validator_set_root.as_bytes(),
@@ -1502,27 +1694,31 @@ impl FoldedQuorumCert {
             .iter()
             .map(|(_, s)| 32 + s.serialized_size())
             .sum();
-        8 + 32 * 5 + 16 * 2 + self.signer_ids.len() * 32 + sigs_bytes
+        32 + 8 + 8 + 1 + 32 * 5 + 16 * 2 + self.signer_ids.len() * 32 + sigs_bytes
     }
 }
 
-/// Verifies quorum certificate against the committed `committee` validator set:
-/// - checks `committee_root(committee) == qc.validator_set_root`
-/// - recomputes `total_weight` and `signed_weight` strictly from `committee`
-/// - verifies every individual WOTS+/MSS vote signature against `committee` public keys
-/// - checks `3 * signed_weight >= 2 * total_weight`, `sigs_merkle_root`, and `fold_commitment`.
+/// Verifies a v3 quorum certificate strictly against `expected_chain_id_hash`, `expected_height`,
+/// `expected_view`, `expected_phase`, header/root, and committed `committee`.
+#[allow(clippy::too_many_arguments)]
 pub fn verify_quorum_cert(
     qc: &FoldedQuorumCert,
+    expected_chain_id_hash: &Digest,
     expected_height: u64,
+    expected_view: u64,
+    expected_phase: VotePhase,
     expected_block_hash: &Digest,
     expected_state_root: &Digest,
     committee: &[CommitteeMember],
 ) -> Result<(), VerifierError> {
-    if qc.block_height != expected_height
+    if qc.chain_id_hash != *expected_chain_id_hash
+        || qc.block_height != expected_height
+        || qc.view != expected_view
+        || qc.phase != expected_phase
         || qc.block_hash != *expected_block_hash
         || qc.state_root != *expected_state_root
     {
-        return Err(VerifierError::QuorumFailed("QC header mismatch"));
+        return Err(VerifierError::QuorumFailed("QC header/chain/view/phase mismatch"));
     }
     if committee.is_empty() {
         return Err(VerifierError::QuorumFailed("empty validator committee"));
@@ -1551,7 +1747,14 @@ pub fn verify_quorum_cert(
         return Err(VerifierError::QuorumFailed("missing or misaligned vote signatures"));
     }
 
-    let vote_msg = vote_sign_message(expected_height, expected_block_hash, expected_state_root);
+    let vote_msg = vote_sign_message(
+        expected_chain_id_hash,
+        expected_height,
+        expected_view,
+        expected_phase,
+        expected_block_hash,
+        expected_state_root,
+    );
     let mut seen_signers = BTreeSet::new();
     let mut recomputed_signed: u128 = 0;
     let mut sig_commitments = Vec::with_capacity(qc.vote_sigs.len());
@@ -1598,9 +1801,12 @@ pub fn verify_quorum_cert(
     }
     let signers_root = merkle_root_of_digests(&qc.signer_ids);
     let expected_fold = domain_hash(
-        b"MOTE:QC_FOLD:V2",
+        b"MOTE:QC_FOLD:V3",
         &[
+            qc.chain_id_hash.as_bytes(),
             &qc.block_height.to_le_bytes(),
+            &qc.view.to_le_bytes(),
+            &[qc.phase.to_u8()],
             qc.block_hash.as_bytes(),
             qc.state_root.as_bytes(),
             qc.validator_set_root.as_bytes(),
@@ -1616,11 +1822,208 @@ pub fn verify_quorum_cert(
     Ok(())
 }
 
-/// Constant-size header + folding proof envelope (carrying verifiable QC signatures in v2).
+/// Signed validator timeout message justifying view change from `view` to `view + 1`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct SignedTimeout {
+    /// Domain-separated hash of `chain_id`.
+    pub chain_id_hash: Digest,
+    /// Block height that timed out.
+    pub height: u64,
+    /// View that timed out.
+    pub view: u64,
+    /// Signing validator identifier.
+    pub folder_id: Digest,
+    /// Highest valid `PrepareQC` observed by this validator at `height` (`<= view`).
+    pub high_prepare_qc: Option<FoldedQuorumCert>,
+    /// Post-quantum signature over [`timeout_sign_message`].
+    pub signature: PqSignature,
+}
+
+impl SignedTimeout {
+    /// Digest of the attached `high_prepare_qc` (or `Digest::ZERO` if none).
+    pub fn high_qc_digest(&self) -> Digest {
+        self.high_prepare_qc
+            .as_ref()
+            .map_or(Digest::ZERO, FoldedQuorumCert::digest)
+    }
+
+    /// Canonical v3 digest signed by the validator.
+    pub fn message(&self) -> Digest {
+        timeout_sign_message(&self.chain_id_hash, self.height, self.view, &self.high_qc_digest())
+    }
+}
+
+/// Certificate aggregating `2/3+` committee weight of signed timeouts for `(height, view)`.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct TimeoutCert {
+    /// Domain-separated hash of `chain_id`.
+    pub chain_id_hash: Digest,
+    /// Block height.
+    pub height: u64,
+    /// View that timed out (justifies advancing to `view + 1`).
+    pub view: u64,
+    /// Distinct committee timeout signatures summing to `>= 2/3` weight.
+    pub timeouts: Vec<SignedTimeout>,
+}
+
+impl TimeoutCert {
+    /// Canonical v3 digest over the timeout certificate.
+    pub fn digest(&self) -> Digest {
+        let mut leaves = Vec::with_capacity(self.timeouts.len());
+        for t in &self.timeouts {
+            leaves.push(domain_hash(
+                b"MOTE:TC_ENTRY:V3",
+                &[
+                    t.folder_id.as_bytes(),
+                    t.high_qc_digest().as_bytes(),
+                    &t.signature.leaf_index.to_le_bytes(),
+                ],
+            ));
+        }
+        domain_hash(
+            b"MOTE:TC:V3",
+            &[
+                self.chain_id_hash.as_bytes(),
+                &self.height.to_le_bytes(),
+                &self.view.to_le_bytes(),
+                merkle_root_of_digests(&leaves).as_bytes(),
+            ],
+        )
+    }
+
+    /// Approximate serialized byte size.
+    pub fn serialized_size(&self) -> usize {
+        32 + 8 + 8
+            + self
+                .timeouts
+                .iter()
+                .map(|t| {
+                    32 * 2
+                        + t.signature.serialized_size()
+                        + t.high_prepare_qc
+                            .as_ref()
+                            .map_or(1, |q| 1 + q.serialized_size())
+                })
+                .sum::<usize>()
+    }
+}
+
+/// Verifies a [`TimeoutCert`] strictly against `committee` and returns the highest-view
+/// verified `PrepareQC` carried inside its timeout entries (if any).
+pub fn verify_timeout_cert<'a>(
+    tc: &'a TimeoutCert,
+    expected_chain_id_hash: &Digest,
+    expected_height: u64,
+    expected_view: u64,
+    committee: &[CommitteeMember],
+) -> Result<Option<&'a FoldedQuorumCert>, VerifierError> {
+    if tc.chain_id_hash != *expected_chain_id_hash
+        || tc.height != expected_height
+        || tc.view != expected_view
+    {
+        return Err(VerifierError::QuorumFailed("TimeoutCert header/chain/view mismatch"));
+    }
+    if committee.is_empty() || tc.timeouts.is_empty() {
+        return Err(VerifierError::QuorumFailed("empty committee or timeout cert"));
+    }
+    let mut val_map: BTreeMap<Digest, &CommitteeMember> = BTreeMap::new();
+    let mut total_weight: u128 = 0;
+    for member in committee {
+        if val_map.insert(member.id, member).is_some() {
+            return Err(VerifierError::QuorumFailed("duplicate member in committee"));
+        }
+        total_weight = total_weight
+            .checked_add(member.weight)
+            .ok_or(VerifierError::QuorumFailed("committee weight overflow"))?;
+    }
+    if total_weight == 0 {
+        return Err(VerifierError::QuorumFailed("zero total committee weight"));
+    }
+
+    let mut seen = BTreeSet::new();
+    let mut signed_weight: u128 = 0;
+    let mut highest_qc: Option<&'a FoldedQuorumCert> = None;
+
+    for t in &tc.timeouts {
+        if t.chain_id_hash != *expected_chain_id_hash
+            || t.height != expected_height
+            || t.view != expected_view
+        {
+            return Err(VerifierError::QuorumFailed("timeout entry mismatch"));
+        }
+        if !seen.insert(t.folder_id) {
+            return Err(VerifierError::QuorumFailed("duplicate signer in TimeoutCert"));
+        }
+        let member = val_map
+            .get(&t.folder_id)
+            .ok_or(VerifierError::QuorumFailed("unknown signer in TimeoutCert"))?;
+        if member.weight == 0 {
+            return Err(VerifierError::QuorumFailed("zero-weight signer in TimeoutCert"));
+        }
+        let msg = t.message();
+        member
+            .public_key
+            .verify(&msg, &t.signature)
+            .map_err(|_| VerifierError::QuorumFailed("invalid timeout PQ signature"))?;
+
+        if let Some(qc) = &t.high_prepare_qc {
+            if qc.view > expected_view {
+                return Err(VerifierError::QuorumFailed(
+                    "timeout high_prepare_qc view exceeds timeout view",
+                ));
+            }
+            verify_quorum_cert(
+                qc,
+                expected_chain_id_hash,
+                expected_height,
+                qc.view,
+                VotePhase::Prepare,
+                &qc.block_hash,
+                &qc.state_root,
+                committee,
+            )?;
+            match highest_qc {
+                None => highest_qc = Some(qc),
+                Some(cur) if qc.view > cur.view => highest_qc = Some(qc),
+                Some(cur) if qc.view == cur.view && qc.block_hash != cur.block_hash => {
+                    return Err(VerifierError::QuorumFailed(
+                        "conflicting PrepareQCs at identical view in TimeoutCert",
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        signed_weight = signed_weight
+            .checked_add(member.weight)
+            .ok_or(VerifierError::QuorumFailed("timeout weight overflow"))?;
+    }
+
+    if crate::predicate::u256_mul(signed_weight, 3) < crate::predicate::u256_mul(total_weight, 2) {
+        return Err(VerifierError::QuorumFailed(
+            "insufficient timeout quorum weight (< 2/3 supermajority)",
+        ));
+    }
+    Ok(highest_qc)
+}
+
+/// Constant-size header + folding proof envelope (v3: binds `chain_id_hash`, `view`,
+/// signed leader proposal, optional `TimeoutCert` for `view > 0`, and `CommitQC`).
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct BlockProof {
+    /// Domain-separated hash of `chain_id`.
+    pub chain_id_hash: Digest,
     /// Block height (`0` = genesis).
     pub height: u64,
+    /// Consensus view in which this block finalized.
+    pub view: u64,
+    /// Committed leader identifier for `(height, view)`.
+    pub proposer_id: Digest,
+    /// Digest of the justifying `PrepareQC` carried on proposal (`Digest::ZERO` if none).
+    pub justify_qc_digest: Digest,
+    /// Timeout certificate proving `view - 1` timed out (required iff `view > 0`).
+    pub justify_tc: Option<TimeoutCert>,
+    /// Leader's WOTS+/MSS signature over [`proposal_sign_message`].
+    pub proposal_signature: PqSignature,
     /// Genesis 32-byte `StateRoot`.
     pub genesis_root: Digest,
     /// Previous block's 32-byte `StateRoot`.
@@ -1637,19 +2040,31 @@ pub struct BlockProof {
     pub total_txs: u64,
     /// Rolling nullifier accumulator root.
     pub nullifier_accumulator_root: Digest,
-    /// Post-quantum quorum certificate finalizing this block.
+    /// Post-quantum `Commit` quorum certificate finalizing this block.
     pub quorum_cert: FoldedQuorumCert,
     /// Toy STARK/FRI proof committing `prev_block_proof_hash` and `batch_merkle_root`.
     pub folding_proof: StarkProof,
 }
 
 impl BlockProof {
-    /// Canonical v2 header hash signed by Folders in `quorum_cert`.
+    /// Digest of the attached `justify_tc` (or `Digest::ZERO` if `view == 0`).
+    pub fn justify_tc_digest(&self) -> Digest {
+        self.justify_tc
+            .as_ref()
+            .map_or(Digest::ZERO, TimeoutCert::digest)
+    }
+
+    /// Canonical v3 header hash signed by Folders in `quorum_cert`.
     pub fn header_hash(&self) -> Digest {
         domain_hash(
-            b"MOTE:BLK:V2",
+            b"MOTE:BLK:V3",
             &[
+                self.chain_id_hash.as_bytes(),
                 &self.height.to_le_bytes(),
+                &self.view.to_le_bytes(),
+                self.proposer_id.as_bytes(),
+                self.justify_qc_digest.as_bytes(),
+                self.justify_tc_digest().as_bytes(),
                 self.genesis_root.as_bytes(),
                 self.prev_state_root.as_bytes(),
                 self.state_root.as_bytes(),
@@ -1662,10 +2077,27 @@ impl BlockProof {
         )
     }
 
-    /// Canonical v2 digest identifying this `BlockProof` for the next fold step.
+    /// Canonical v3 proposal message signed by the leader.
+    pub fn proposal_message(&self) -> Digest {
+        proposal_sign_message(
+            &self.chain_id_hash,
+            self.height,
+            self.view,
+            &self.proposer_id,
+            &self.prev_state_root,
+            &self.prev_block_proof_hash,
+            &self.batch_merkle_root,
+            &self.state_root,
+            &self.nullifier_accumulator_root,
+            &self.justify_qc_digest,
+            &self.justify_tc_digest(),
+        )
+    }
+
+    /// Canonical v3 digest identifying this `BlockProof` for the next fold step.
     pub fn proof_hash(&self) -> Digest {
         domain_hash(
-            b"MOTE:BLK_PROOF:V2",
+            b"MOTE:BLK_PROOF:V3",
             &[
                 self.header_hash().as_bytes(),
                 self.quorum_cert.digest().as_bytes(),
@@ -1674,27 +2106,40 @@ impl BlockProof {
         )
     }
 
-    /// Serialized wire size in bytes of the tip envelope (includes QC vote signatures in v2).
+    /// Serialized wire size in bytes of the tip envelope.
     pub fn tip_size_bytes(&self) -> usize {
-        8 * 3 + 32 * 6 + self.quorum_cert.serialized_size() + self.folding_proof.folded_envelope_size()
+        32 * 9
+            + 8 * 4
+            + self.proposal_signature.serialized_size()
+            + self.justify_tc.as_ref().map_or(1, |t| 1 + t.serialized_size())
+            + self.quorum_cert.serialized_size()
+            + self.folding_proof.folded_envelope_size()
     }
 
     /// Serialized size including all full FRI query openings inside `folding_proof`.
     pub fn full_proof_size_bytes(&self) -> usize {
-        8 * 3 + 32 * 6 + self.quorum_cert.serialized_size() + self.folding_proof.serialized_size()
+        32 * 9
+            + 8 * 4
+            + self.proposal_signature.serialized_size()
+            + self.justify_tc.as_ref().map_or(1, |t| 1 + t.serialized_size())
+            + self.quorum_cert.serialized_size()
+            + self.folding_proof.serialized_size()
     }
 }
 
-/// Verifies a [`BlockProof`] strictly against `expected_genesis`, `expected_prev`, and `committee`.
-///
-/// Non-genesis blocks (`height > 0`) MUST supply `expected_prev = Some((prev_h, prev_state, prev_hash))`.
+/// Verifies a v3 [`BlockProof`] strictly against `expected_chain_id_hash`, `expected_genesis`,
+/// `expected_prev`, leader schedule, optional `TimeoutCert`, `CommitQC`, and `committee`.
 pub fn verify_block_proof<B: ProofBackend>(
     block: &BlockProof,
+    expected_chain_id_hash: &Digest,
     expected_genesis: &Digest,
     expected_prev: Option<(u64, &Digest, &Digest)>,
     committee: &[CommitteeMember],
     backend: &B,
 ) -> Result<(), VerifierError> {
+    if block.chain_id_hash != *expected_chain_id_hash {
+        return Err(VerifierError::BlockLinkageInvalid("chain_id_hash mismatch"));
+    }
     if block.genesis_root != *expected_genesis {
         return Err(VerifierError::BlockLinkageInvalid("genesis root mismatch"));
     }
@@ -1727,8 +2172,74 @@ pub fn verify_block_proof<B: ProofBackend>(
         ));
     }
 
+    // Verify leader schedule and leader's signed proposal.
+    let expected_leader = leader_for_height_view(block.height, block.view, committee)
+        .ok_or(VerifierError::QuorumFailed("no active leader in committee"))?;
+    if block.proposer_id != expected_leader {
+        return Err(VerifierError::QuorumFailed("proposal signed by unexpected leader"));
+    }
+    let leader_member = committee
+        .iter()
+        .find(|m| m.id == expected_leader)
+        .ok_or(VerifierError::QuorumFailed("leader not found in committee"))?;
+    leader_member
+        .public_key
+        .verify(&block.proposal_message(), &block.proposal_signature)
+        .map_err(|_| VerifierError::QuorumFailed("invalid leader proposal PQ signature"))?;
+
+    // Verify TimeoutCert requirement for view > 0.
+    if block.view == 0 {
+        if block.justify_tc.is_some() {
+            return Err(VerifierError::QuorumFailed("unexpected TimeoutCert at view 0"));
+        }
+        if block.justify_qc_digest != Digest::ZERO {
+            return Err(VerifierError::QuorumFailed("unexpected justify_qc_digest at view 0"));
+        }
+    } else {
+        let Some(tc) = &block.justify_tc else {
+            return Err(VerifierError::QuorumFailed("view > 0 block requires TimeoutCert"));
+        };
+        let high_qc = verify_timeout_cert(
+            tc,
+            expected_chain_id_hash,
+            block.height,
+            block.view - 1,
+            committee,
+        )?;
+        match high_qc {
+            Some(qc) => {
+                if block.justify_qc_digest != qc.digest() {
+                    return Err(VerifierError::QuorumFailed(
+                        "block justify_qc_digest does not match TimeoutCert high_prepare_qc",
+                    ));
+                }
+                if qc.state_root != block.state_root {
+                    return Err(VerifierError::QuorumFailed(
+                        "block state_root does not match locked TimeoutCert high_prepare_qc",
+                    ));
+                }
+            }
+            None => {
+                if block.justify_qc_digest != Digest::ZERO {
+                    return Err(VerifierError::QuorumFailed(
+                        "unexpected justify_qc_digest with empty TimeoutCert high_prepare_qc",
+                    ));
+                }
+            }
+        }
+    }
+
     let header = block.header_hash();
-    verify_quorum_cert(&block.quorum_cert, block.height, &header, &block.state_root, committee)?;
+    verify_quorum_cert(
+        &block.quorum_cert,
+        expected_chain_id_hash,
+        block.height,
+        block.view,
+        VotePhase::Commit,
+        &header,
+        &block.state_root,
+        committee,
+    )?;
 
     let pi = &block.folding_proof.public_inputs;
     if pi.invariant_id != InvariantId::FoldingStep {
@@ -1785,8 +2296,12 @@ mod tests {
     use super::*;
     use crate::pq_sig::PqKeypair;
 
+    #[allow(clippy::too_many_arguments)]
     fn make_signed_qc(
+        chain_id_hash: Digest,
         height: u64,
+        view: u64,
+        phase: VotePhase,
         header: Digest,
         root: Digest,
         committee: &[CommitteeMember],
@@ -1794,7 +2309,7 @@ mod tests {
     ) -> FoldedQuorumCert {
         let val_root = committee_root(committee);
         let total_weight: u128 = committee.iter().map(|m| m.weight).sum();
-        let vote_msg = vote_sign_message(height, &header, &root);
+        let vote_msg = vote_sign_message(&chain_id_hash, height, view, phase, &header, &root);
         let mut signer_ids = Vec::new();
         let mut vote_sigs = Vec::new();
         let mut sig_comms = Vec::new();
@@ -1810,9 +2325,12 @@ mod tests {
         let signers_root = merkle_root_of_digests(&signer_ids);
         let sigs_root = merkle_root_of_digests(&sig_comms);
         let fold_commitment = domain_hash(
-            b"MOTE:QC_FOLD:V2",
+            b"MOTE:QC_FOLD:V3",
             &[
+                chain_id_hash.as_bytes(),
                 &height.to_le_bytes(),
+                &view.to_le_bytes(),
+                &[phase.to_u8()],
                 header.as_bytes(),
                 root.as_bytes(),
                 val_root.as_bytes(),
@@ -1823,7 +2341,10 @@ mod tests {
             ],
         );
         FoldedQuorumCert {
+            chain_id_hash,
             block_height: height,
+            view,
+            phase,
             block_hash: header,
             state_root: root,
             validator_set_root: val_root,
@@ -1874,10 +2395,10 @@ mod tests {
     }
 
     #[test]
-    fn quorum_cert_verifies_committee_weights_and_pq_signatures() {
-        let mut kp1 = PqKeypair::from_seed([0x11u8; 32], 3).unwrap();
-        let mut kp2 = PqKeypair::from_seed([0x22u8; 32], 3).unwrap();
-        let mut kp3 = PqKeypair::from_seed([0x33u8; 32], 3).unwrap();
+    fn quorum_cert_verifies_committee_weights_chain_id_view_phase_and_timeout() {
+        let mut kp1 = PqKeypair::from_seed([0x11u8; 32], 4).unwrap();
+        let mut kp2 = PqKeypair::from_seed([0x22u8; 32], 4).unwrap();
+        let mut kp3 = PqKeypair::from_seed([0x33u8; 32], 4).unwrap();
         let committee = vec![
             CommitteeMember {
                 id: domain_hash(b"F", &[b"1"]),
@@ -1895,36 +2416,135 @@ mod tests {
                 weight: 33,
             },
         ];
+        let chain_a = chain_id_hash("mote-chain-a");
+        let chain_b = chain_id_hash("mote-chain-b");
         let header = domain_hash(b"H", &[b"1"]);
         let root = domain_hash(b"R", &[b"1"]);
 
         // 66 / 100 (< 2/3) must fail.
-        let qc_low = make_signed_qc(1, header, root, &committee, &mut [(1, &mut kp2), (2, &mut kp3)]);
-        assert!(verify_quorum_cert(&qc_low, 1, &header, &root, &committee).is_err());
+        let qc_low = make_signed_qc(
+            chain_a, 1, 0, VotePhase::Commit, header, root, &committee,
+            &mut [(1, &mut kp2), (2, &mut kp3)],
+        );
+        assert!(verify_quorum_cert(
+            &qc_low, &chain_a, 1, 0, VotePhase::Commit, &header, &root, &committee
+        )
+        .is_err());
 
-        // 67 / 100 (>= 2/3) with real signatures passes.
-        let qc_ok = make_signed_qc(1, header, root, &committee, &mut [(0, &mut kp1), (1, &mut kp2)]);
-        assert!(verify_quorum_cert(&qc_ok, 1, &header, &root, &committee).is_ok());
+        // 67 / 100 (>= 2/3) with real signatures passes on chain_a, view 0, Commit.
+        let qc_ok = make_signed_qc(
+            chain_a, 1, 0, VotePhase::Commit, header, root, &committee,
+            &mut [(0, &mut kp1), (1, &mut kp2)],
+        );
+        assert!(verify_quorum_cert(
+            &qc_ok, &chain_a, 1, 0, VotePhase::Commit, &header, &root, &committee
+        )
+        .is_ok());
 
-        // Tampered signature must fail.
+        // Cross-chain replay, wrong view, and wrong phase must all fail.
+        assert!(verify_quorum_cert(
+            &qc_ok, &chain_b, 1, 0, VotePhase::Commit, &header, &root, &committee
+        )
+        .is_err());
+        assert!(verify_quorum_cert(
+            &qc_ok, &chain_a, 1, 1, VotePhase::Commit, &header, &root, &committee
+        )
+        .is_err());
+        assert!(verify_quorum_cert(
+            &qc_ok, &chain_a, 1, 0, VotePhase::Prepare, &header, &root, &committee
+        )
+        .is_err());
+
+        // Tampered signature, inflated weight, wrong committee, duplicate signer fail.
         let mut qc_bad_sig = qc_ok.clone();
         qc_bad_sig.vote_sigs[0].1.wots_sig[0][0] ^= 0xFF;
-        assert!(verify_quorum_cert(&qc_bad_sig, 1, &header, &root, &committee).is_err());
-
-        // Self-declared inflated weights must fail.
+        assert!(verify_quorum_cert(
+            &qc_bad_sig, &chain_a, 1, 0, VotePhase::Commit, &header, &root, &committee
+        )
+        .is_err());
         let mut qc_fake_w = qc_ok.clone();
         qc_fake_w.signed_weight = 100;
-        assert!(verify_quorum_cert(&qc_fake_w, 1, &header, &root, &committee).is_err());
-
-        // Wrong committee must fail.
+        assert!(verify_quorum_cert(
+            &qc_fake_w, &chain_a, 1, 0, VotePhase::Commit, &header, &root, &committee
+        )
+        .is_err());
         let mut other_committee = committee.clone();
         other_committee[2].weight = 50;
-        assert!(verify_quorum_cert(&qc_ok, 1, &header, &root, &other_committee).is_err());
-
-        // Duplicate signer_ids must fail.
+        assert!(verify_quorum_cert(
+            &qc_ok, &chain_a, 1, 0, VotePhase::Commit, &header, &root, &other_committee
+        )
+        .is_err());
         let mut qc_dup = qc_ok;
         qc_dup.signer_ids.push(committee[0].id);
         qc_dup.vote_sigs.push(qc_dup.vote_sigs[0].clone());
-        assert!(verify_quorum_cert(&qc_dup, 1, &header, &root, &committee).is_err());
+        assert!(verify_quorum_cert(
+            &qc_dup, &chain_a, 1, 0, VotePhase::Commit, &header, &root, &committee
+        )
+        .is_err());
+
+        // TimeoutCert carries highest verified PrepareQC and rejects cross-chain replay.
+        let prep_qc = make_signed_qc(
+            chain_a, 1, 0, VotePhase::Prepare, header, root, &committee,
+            &mut [(0, &mut kp1), (2, &mut kp3)],
+        );
+        let t1_msg = timeout_sign_message(&chain_a, 1, 0, &prep_qc.digest());
+        let t2_msg = timeout_sign_message(&chain_a, 1, 0, &Digest::ZERO);
+        let tc = TimeoutCert {
+            chain_id_hash: chain_a,
+            height: 1,
+            view: 0,
+            timeouts: vec![
+                SignedTimeout {
+                    chain_id_hash: chain_a,
+                    height: 1,
+                    view: 0,
+                    folder_id: committee[0].id,
+                    high_prepare_qc: Some(prep_qc.clone()),
+                    signature: kp1.sign(&t1_msg).unwrap(),
+                },
+                SignedTimeout {
+                    chain_id_hash: chain_a,
+                    height: 1,
+                    view: 0,
+                    folder_id: committee[1].id,
+                    high_prepare_qc: None,
+                    signature: kp2.sign(&t2_msg).unwrap(),
+                },
+            ],
+        };
+        assert_eq!(
+            verify_timeout_cert(&tc, &chain_a, 1, 0, &committee).unwrap(),
+            Some(&prep_qc)
+        );
+        assert!(verify_timeout_cert(&tc, &chain_b, 1, 0, &committee).is_err());
+    }
+
+    #[test]
+    fn tx_sign_message_binds_chain_id() {
+        let obj_id = domain_hash(b"O", &[b"1"]);
+        let p = domain_hash(b"P", &[b"1"]);
+        let n = domain_hash(b"N", &[b"1"]);
+        let null = Nullifier(domain_hash(b"U", &[b"1"]));
+        let m_a = TransitionProof::sign_message(
+            &chain_id_hash("mote-chain-a"),
+            InvariantId::TokenConservation,
+            OwnershipMode::Owned,
+            &obj_id,
+            &p,
+            &n,
+            &null,
+            10,
+        );
+        let m_b = TransitionProof::sign_message(
+            &chain_id_hash("mote-chain-b"),
+            InvariantId::TokenConservation,
+            OwnershipMode::Owned,
+            &obj_id,
+            &p,
+            &n,
+            &null,
+            10,
+        );
+        assert_ne!(m_a, m_b);
     }
 }

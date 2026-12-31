@@ -1,7 +1,7 @@
 {
   "chain_id": "mote-testnet-0",
   "version": "0.2.0-testnet",
-  "genesis_state_root": "7933e4875e6e2d3d91d06ed81f1c0ca83fa7eef966b2dd57ef204802f3869602",
+  "genesis_state_root": "d7da7e005e33f34c49f627e0f20eb4156b9231d9bdb621f22eeca53137b09721",
   "pool_owner_pk_hash": "c6821f95c057f52b277ce90ce7b79d822164ee6508ea3fa6feba10475d122847",
   "amm_reserve_x": 10000000,
   "amm_reserve_y": 20000000,

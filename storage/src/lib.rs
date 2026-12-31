@@ -25,12 +25,13 @@ use mote_consensus::weights::FolderState;
 use mote_kernel::codec::{CodecError, Decoder, Encoder, MAX_CODEC_VEC_LEN};
 use mote_kernel::hash::{blake3_hash, ct_eq, Digest, Nullifier, StateObject};
 use mote_kernel::pq_sig::{os_random_seed_32, PqKeypair, PqPublicKey, PqSignature};
-use mote_kernel::verifier::{BlockProof, TransitionProof};
+use mote_kernel::verifier::{BlockProof, FoldedQuorumCert, TransitionProof, VotePhase};
 
-const SNAPSHOT_MAGIC: &[u8; 8] = b"MOTE_DB3";
-const SNAPSHOT_VERSION: u32 = 3;
+const SNAPSHOT_MAGIC: &[u8; 8] = b"MOTE_DB4";
+const SNAPSHOT_VERSION: u32 = 4;
 const KEY_MAGIC: &[u8; 8] = b"MOTE_KY1";
 const MAX_STORAGE_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_CONSENSUS_RECORDS: usize = 256;
 const WAL_TAG_META: u8 = 1;
 const WAL_TAG_BLOCK: u8 = 2;
 const WAL_TAG_NULLIFIER: u8 = 3;
@@ -40,6 +41,56 @@ const WAL_TAG_FAUCET: u8 = 6;
 const WAL_TAG_SUMMARY: u8 = 7;
 const WAL_TAG_EQUIVOCATION: u8 = 8;
 const WAL_TAG_RECENT_BLOCK: u8 = 9;
+const WAL_TAG_CONSENSUS: u8 = 10;
+const WAL_TAG_COMMIT_BATCH: u8 = 11;
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Failpoint {
+    WalWrite,
+    WalSync,
+    SnapTmpWrite,
+    SnapTmpSync,
+    SnapRename,
+    DirSync,
+    WalTruncate,
+}
+
+#[cfg(test)]
+thread_local! {
+    static NEXT_FAILPOINT: std::cell::Cell<Option<Failpoint>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+fn take_failpoint(target: Failpoint) -> Result<(), std::io::Error> {
+    let hit = NEXT_FAILPOINT.with(|c| {
+        if c.get() == Some(target) {
+            c.set(None);
+            true
+        } else {
+            false
+        }
+    });
+    if hit {
+        Err(std::io::Error::other(format!("injected failpoint {target:?}")))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+macro_rules! maybe_fail {
+    ($fp:expr) => {
+        take_failpoint($fp)
+    };
+}
+
+#[cfg(not(test))]
+macro_rules! maybe_fail {
+    ($fp:expr) => {
+        Ok::<(), std::io::Error>(())
+    };
+}
 
 /// Maximum number of recent slot proof summaries retained for `GET /proof/:slot`.
 pub const MAX_RETAINED_SUMMARIES: usize = 64;
@@ -219,6 +270,237 @@ pub struct FaucetRecord {
     pub last_claim_unix: u64,
 }
 
+/// Durably persisted consensus safety state written **before** releasing any proposal,
+/// vote, or timeout signature (Item 2).
+#[derive(Clone, PartialEq, Eq, Debug, Default)]
+pub struct PersistedConsensusState {
+    /// Highest block height for which consensus state is tracked.
+    pub highest_height: u64,
+    /// Current consensus view at `highest_height`.
+    pub current_view: u64,
+    /// Highest `(height, view)` for which this validator signed a `Timeout` message.
+    pub highest_timeout: Option<(u64, u64)>,
+    /// Recorded `(height, view, phase_u8) -> block_hash` vote commitments (refuse double-voting).
+    pub last_votes: BTreeMap<(u64, u64, u8), Digest>,
+    /// Recorded `(height, view) -> proposal_digest` proposal commitments.
+    pub last_proposals: BTreeMap<(u64, u64), Digest>,
+    /// Highest durably locked `PrepareQC` for the current uncommitted height.
+    pub locked_qc: Option<FoldedQuorumCert>,
+}
+
+impl PersistedConsensusState {
+    fn encode(&self, enc: &mut Encoder) {
+        enc.write_u64(self.highest_height);
+        enc.write_u64(self.current_view);
+        match self.highest_timeout {
+            Some((h, v)) => {
+                enc.write_bool(true);
+                enc.write_u64(h);
+                enc.write_u64(v);
+            }
+            None => enc.write_bool(false),
+        }
+        enc.write_u32(self.last_votes.len() as u32);
+        for (&(h, v, p), bh) in &self.last_votes {
+            enc.write_u64(h);
+            enc.write_u64(v);
+            enc.write_u8(p);
+            enc.write_digest(bh);
+        }
+        enc.write_u32(self.last_proposals.len() as u32);
+        for (&(h, v), pd) in &self.last_proposals {
+            enc.write_u64(h);
+            enc.write_u64(v);
+            enc.write_digest(pd);
+        }
+        match &self.locked_qc {
+            Some(qc) => {
+                enc.write_bool(true);
+                enc.write_quorum_cert(qc);
+            }
+            None => enc.write_bool(false),
+        }
+    }
+
+    fn decode(dec: &mut Decoder<'_>) -> Result<Self, CodecError> {
+        let highest_height = dec.read_u64()?;
+        let current_view = dec.read_u64()?;
+        let highest_timeout = if dec.read_bool()? {
+            Some((dec.read_u64()?, dec.read_u64()?))
+        } else {
+            None
+        };
+        let lv_len = dec.read_u32()? as usize;
+        if lv_len > MAX_CONSENSUS_RECORDS {
+            return Err(CodecError::LengthLimitExceeded("last_votes", lv_len));
+        }
+        let mut last_votes = BTreeMap::new();
+        for _ in 0..lv_len {
+            let h = dec.read_u64()?;
+            let v = dec.read_u64()?;
+            let p = dec.read_u8()?;
+            let _ = VotePhase::from_u8(p)
+                .ok_or(CodecError::InvalidTag("VotePhase", u32::from(p)))?;
+            let bh = dec.read_digest()?;
+            last_votes.insert((h, v, p), bh);
+        }
+        let lp_len = dec.read_u32()? as usize;
+        if lp_len > MAX_CONSENSUS_RECORDS {
+            return Err(CodecError::LengthLimitExceeded("last_proposals", lp_len));
+        }
+        let mut last_proposals = BTreeMap::new();
+        for _ in 0..lp_len {
+            let h = dec.read_u64()?;
+            let v = dec.read_u64()?;
+            let pd = dec.read_digest()?;
+            last_proposals.insert((h, v), pd);
+        }
+        let locked_qc = if dec.read_bool()? {
+            Some(dec.read_quorum_cert()?)
+        } else {
+            None
+        };
+        Ok(Self {
+            highest_height,
+            current_view,
+            highest_timeout,
+            last_votes,
+            last_proposals,
+            locked_qc,
+        })
+    }
+
+    fn prune_committed(&mut self, committed_height: u64) {
+        self.last_votes.retain(|&(h, _, _), _| h > committed_height);
+        self.last_proposals.retain(|&(h, _), _| h > committed_height);
+        if self
+            .highest_timeout
+            .is_some_and(|(th, _)| th <= committed_height)
+        {
+            self.highest_timeout = None;
+        }
+        if self
+            .locked_qc
+            .as_ref()
+            .is_some_and(|qc| qc.block_height <= committed_height)
+        {
+            self.locked_qc = None;
+        }
+        let next_h = committed_height.saturating_add(1);
+        if next_h > self.highest_height {
+            self.highest_height = next_h;
+            self.current_view = 0;
+        }
+    }
+}
+
+/// Complete finalized block mutation bundle committed in **one** atomic WAL record (Item 3).
+#[derive(Clone, Debug)]
+pub struct BlockCommitBatch {
+    /// Updated chain metadata (`slot`, `epoch`, `state_root`, `total_txs`, `finality_ms`).
+    pub meta: ChainMeta,
+    /// Finalized v3 block proof.
+    pub block_proof: BlockProof,
+    /// Verified transactions belonging to this block (retained for catch-up sync).
+    pub transactions: Vec<TransitionProof>,
+    /// Compact slot proof summary for `GET /proof/:slot`.
+    pub summary: SlotProofSummary,
+    /// Updated client witness objects (`(leaf_index, next_object)`).
+    pub witnesses: Vec<(u64, StateObject)>,
+    /// Nullifiers spent by transitions in this block.
+    pub nullifiers: Vec<Nullifier>,
+    /// Updated Folder economic records (fee burns, missed epochs, slashing).
+    pub folders: Vec<PersistedFolderRecord>,
+    /// Newly processed `(height, folder_id)` equivocation markers.
+    pub equivocations: Vec<(u64, Digest)>,
+}
+
+impl BlockCommitBatch {
+    fn encode(&self, enc: &mut Encoder) {
+        self.meta.encode(enc);
+        enc.write_block_proof(&self.block_proof);
+        enc.write_u32(self.transactions.len() as u32);
+        for tx in &self.transactions {
+            enc.write_transition_proof(tx);
+        }
+        self.summary.encode(enc);
+        enc.write_u32(self.witnesses.len() as u32);
+        for (idx, obj) in &self.witnesses {
+            enc.write_u64(*idx);
+            enc.write_state_object(obj);
+        }
+        enc.write_u32(self.nullifiers.len() as u32);
+        for n in &self.nullifiers {
+            enc.write_nullifier(n);
+        }
+        enc.write_u32(self.folders.len() as u32);
+        for f in &self.folders {
+            f.encode(enc);
+        }
+        enc.write_u32(self.equivocations.len() as u32);
+        for (h, fid) in &self.equivocations {
+            enc.write_u64(*h);
+            enc.write_digest(fid);
+        }
+    }
+
+    fn decode(dec: &mut Decoder<'_>) -> Result<Self, CodecError> {
+        let meta = ChainMeta::decode(dec)?;
+        let block_proof = dec.read_block_proof()?;
+        let tx_len = dec.read_u32()? as usize;
+        if tx_len > 64 {
+            return Err(CodecError::LengthLimitExceeded("commit_batch_txs", tx_len));
+        }
+        let mut transactions = Vec::with_capacity(tx_len);
+        for _ in 0..tx_len {
+            transactions.push(dec.read_transition_proof()?);
+        }
+        let summary = SlotProofSummary::decode(dec)?;
+        let wit_len = dec.read_u32()? as usize;
+        if wit_len > MAX_CODEC_VEC_LEN {
+            return Err(CodecError::LengthLimitExceeded("commit_batch_witnesses", wit_len));
+        }
+        let mut witnesses = Vec::with_capacity(wit_len.min(64));
+        for _ in 0..wit_len {
+            witnesses.push((dec.read_u64()?, dec.read_state_object()?));
+        }
+        let null_len = dec.read_u32()? as usize;
+        if null_len > MAX_CODEC_VEC_LEN {
+            return Err(CodecError::LengthLimitExceeded("commit_batch_nullifiers", null_len));
+        }
+        let mut nullifiers = Vec::with_capacity(null_len.min(64));
+        for _ in 0..null_len {
+            nullifiers.push(dec.read_nullifier()?);
+        }
+        let f_len = dec.read_u32()? as usize;
+        if f_len > MAX_CODEC_VEC_LEN {
+            return Err(CodecError::LengthLimitExceeded("commit_batch_folders", f_len));
+        }
+        let mut folders = Vec::with_capacity(f_len.min(64));
+        for _ in 0..f_len {
+            folders.push(PersistedFolderRecord::decode(dec)?);
+        }
+        let eq_len = dec.read_u32()? as usize;
+        if eq_len > MAX_CODEC_VEC_LEN {
+            return Err(CodecError::LengthLimitExceeded("commit_batch_equivocations", eq_len));
+        }
+        let mut equivocations = Vec::with_capacity(eq_len.min(64));
+        for _ in 0..eq_len {
+            equivocations.push((dec.read_u64()?, dec.read_digest()?));
+        }
+        Ok(Self {
+            meta,
+            block_proof,
+            transactions,
+            summary,
+            witnesses,
+            nullifiers,
+            folders,
+            equivocations,
+        })
+    }
+}
+
 /// Errors produced by embedded storage operations or integrity checks.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StorageError {
@@ -228,6 +510,8 @@ pub enum StorageError {
     Codec(CodecError),
     /// Snapshot header magic or BLAKE3 integrity checksum did not match.
     CorruptedSnapshot(&'static str),
+    /// Consensus safety rule refused to persist a conflicting/stale vote, proposal, or timeout.
+    ConsensusViolation(&'static str),
 }
 
 impl fmt::Display for StorageError {
@@ -236,6 +520,7 @@ impl fmt::Display for StorageError {
             Self::Io(m) => write!(f, "storage I/O error: {m}"),
             Self::Codec(e) => write!(f, "storage codec error: {e}"),
             Self::CorruptedSnapshot(m) => write!(f, "corrupted storage snapshot: {m}"),
+            Self::ConsensusViolation(m) => write!(f, "consensus persistence violation: {m}"),
         }
     }
 }
@@ -280,6 +565,7 @@ struct DbState {
     faucet: BTreeMap<String, FaucetRecord>,
     seen_equivocations: BTreeSet<(u64, Digest)>,
     recent_blocks: BTreeMap<u64, (BlockProof, Vec<TransitionProof>)>,
+    consensus: PersistedConsensusState,
 }
 
 impl DbState {
@@ -294,7 +580,40 @@ impl DbState {
             faucet: BTreeMap::new(),
             seen_equivocations: BTreeSet::new(),
             recent_blocks: BTreeMap::new(),
+            consensus: PersistedConsensusState::default(),
         }
+    }
+
+    fn apply_commit_batch(&mut self, batch: BlockCommitBatch) {
+        let committed_height = batch.block_proof.height;
+        self.meta = batch.meta;
+        self.latest_block_proof = Some(batch.block_proof.clone());
+        self.summaries.insert(batch.summary.slot, batch.summary);
+        while self.summaries.len() > MAX_RETAINED_SUMMARIES {
+            if let Some(&oldest) = self.summaries.keys().next() {
+                self.summaries.remove(&oldest);
+            }
+        }
+        for (idx, obj) in batch.witnesses {
+            self.witnesses.insert(idx, obj);
+        }
+        for n in batch.nullifiers {
+            self.nullifiers.insert(n);
+        }
+        for f in batch.folders {
+            self.folders.insert(f.state.id, f);
+        }
+        for (h, fid) in batch.equivocations {
+            self.seen_equivocations.insert((h, fid));
+        }
+        self.recent_blocks
+            .insert(committed_height, (batch.block_proof, batch.transactions));
+        while self.recent_blocks.len() > MAX_RETAINED_BLOCKS {
+            if let Some(&oldest) = self.recent_blocks.keys().next() {
+                self.recent_blocks.remove(&oldest);
+            }
+        }
+        self.consensus.prune_committed(committed_height);
     }
 
     fn encode_snapshot(&self) -> Vec<u8> {
@@ -344,6 +663,7 @@ impl DbState {
                 enc.write_transition_proof(tx);
             }
         }
+        self.consensus.encode(&mut enc);
         let body = enc.finish();
         let checksum = blake3_hash(&body);
         let mut file_bytes = Vec::with_capacity(8 + 4 + body.len() + 32);
@@ -445,6 +765,7 @@ impl DbState {
             }
             recent_blocks.insert(bp.height, (bp, txs));
         }
+        let consensus = PersistedConsensusState::decode(&mut dec)?;
         dec.ensure_finished()?;
         Ok(Self {
             meta,
@@ -456,6 +777,7 @@ impl DbState {
             faucet,
             seen_equivocations,
             recent_blocks,
+            consensus,
         })
     }
 
@@ -522,6 +844,15 @@ impl DbState {
                         self.recent_blocks.remove(&oldest);
                     }
                 }
+            }
+            WAL_TAG_CONSENSUS => {
+                self.consensus = PersistedConsensusState::decode(&mut dec)?;
+            }
+            WAL_TAG_COMMIT_BATCH => {
+                let batch = BlockCommitBatch::decode(&mut dec)?;
+                dec.ensure_finished()?;
+                self.apply_commit_batch(batch);
+                return Ok(());
             }
             other => {
                 return Err(StorageError::Codec(CodecError::InvalidTag(
@@ -714,11 +1045,13 @@ impl MoteStore {
             .metadata()
             .map_err(|e| StorageError::Io(e.to_string()))?
             .len();
-        if let Err(e) = self
-            .wal_file
-            .write_all(&frame)
-            .and_then(|()| self.wal_file.sync_all())
-        {
+        let res = (|| -> std::io::Result<()> {
+            maybe_fail!(Failpoint::WalWrite)?;
+            self.wal_file.write_all(&frame)?;
+            maybe_fail!(Failpoint::WalSync)?;
+            self.wal_file.sync_all()
+        })();
+        if let Err(e) = res {
             let _ = self.wal_file.set_len(pre_len);
             let _ = self.wal_file.seek(SeekFrom::Start(pre_len));
             let _ = self.wal_file.sync_all();
@@ -733,6 +1066,195 @@ impl MoteStore {
         if self.wal_entries_since_checkpoint >= 64 {
             self.checkpoint()?;
         }
+        Ok(())
+    }
+
+    /// Returns the durably persisted consensus safety state.
+    pub fn consensus_state(&self) -> &PersistedConsensusState {
+        &self.state.consensus
+    }
+
+    /// Persists an updated [`PersistedConsensusState`] via an fsynced WAL entry.
+    pub fn persist_consensus_state(
+        &mut self,
+        next: PersistedConsensusState,
+    ) -> Result<(), StorageError> {
+        if next.last_votes.len() > MAX_CONSENSUS_RECORDS
+            || next.last_proposals.len() > MAX_CONSENSUS_RECORDS
+        {
+            return Err(StorageError::ConsensusViolation("consensus record cap reached"));
+        }
+        let mut enc = Encoder::new();
+        next.encode(&mut enc);
+        self.append_wal(WAL_TAG_CONSENSUS, &enc.finish())?;
+        self.state.consensus = next;
+        self.maybe_checkpoint()?;
+        Ok(())
+    }
+
+    /// Durably records a leader proposal **before** the signer releases its PQ signature.
+    pub fn record_proposal_before_sign(
+        &mut self,
+        height: u64,
+        view: u64,
+        proposal_digest: Digest,
+    ) -> Result<(), StorageError> {
+        let mut next = self.state.consensus.clone();
+        if let Some(prev) = next.last_proposals.get(&(height, view)) {
+            if *prev != proposal_digest {
+                return Err(StorageError::ConsensusViolation(
+                    "conflicting proposal already persisted for (height, view)",
+                ));
+            }
+            return Err(StorageError::ConsensusViolation(
+                "proposal already persisted for (height, view)",
+            ));
+        }
+        if next
+            .highest_timeout
+            .is_some_and(|(th, tv)| th > height || (th == height && view <= tv))
+        {
+            return Err(StorageError::ConsensusViolation(
+                "refusing to propose at or below timed-out view",
+            ));
+        }
+        if height > next.highest_height {
+            next.highest_height = height;
+            next.current_view = view;
+        } else if height == next.highest_height && view > next.current_view {
+            next.current_view = view;
+        }
+        next.last_proposals.insert((height, view), proposal_digest);
+        self.persist_consensus_state(next)
+    }
+
+    /// Durably records a vote (and optional `PrepareQC` lock) **before** releasing the vote signature.
+    pub fn record_vote_before_sign(
+        &mut self,
+        height: u64,
+        view: u64,
+        phase: VotePhase,
+        block_hash: Digest,
+        lock_qc: Option<FoldedQuorumCert>,
+    ) -> Result<(), StorageError> {
+        let mut next = self.state.consensus.clone();
+        if next
+            .highest_timeout
+            .is_some_and(|(th, tv)| th > height || (th == height && view <= tv))
+        {
+            return Err(StorageError::ConsensusViolation(
+                "refusing to vote at or below timed-out view",
+            ));
+        }
+        if next.last_votes.contains_key(&(height, view, phase.to_u8())) {
+            return Err(StorageError::ConsensusViolation(
+                "vote already persisted for (height, view, phase)",
+            ));
+        }
+        if let Some(lqc) = &lock_qc {
+            if lqc.phase != VotePhase::Prepare
+                || lqc.block_height != height
+                || lqc.view > view
+                || (lqc.view == view && phase == VotePhase::Commit && lqc.block_hash != block_hash)
+            {
+                return Err(StorageError::ConsensusViolation(
+                    "invalid PrepareQC lock attached to vote",
+                ));
+            }
+            if phase == VotePhase::Prepare && lqc.view == view {
+                return Err(StorageError::ConsensusViolation(
+                    "Prepare justification must come from a strictly prior view",
+                ));
+            }
+            if phase == VotePhase::Commit && lqc.view != view {
+                return Err(StorageError::ConsensusViolation(
+                    "Commit vote must lock the PrepareQC for the same view",
+                ));
+            }
+            if lqc.block_hash == block_hash {
+                let can_update = next
+                    .locked_qc
+                    .as_ref()
+                    .is_none_or(|cur| cur.block_height < height || lqc.view > cur.view);
+                if can_update {
+                    next.locked_qc = Some(lqc.clone());
+                }
+            }
+        } else if phase == VotePhase::Commit {
+            return Err(StorageError::ConsensusViolation(
+                "Commit vote requires a persisted PrepareQC lock",
+            ));
+        }
+        if let Some(cur_lock) = &next.locked_qc {
+            if cur_lock.block_height == height && cur_lock.block_hash != block_hash {
+                return Err(StorageError::ConsensusViolation(
+                    "vote conflicts with durably locked PrepareQC",
+                ));
+            }
+        }
+        if height > next.highest_height {
+            next.highest_height = height;
+            next.current_view = view;
+        } else if height == next.highest_height && view > next.current_view {
+            next.current_view = view;
+        }
+        next.last_votes.insert((height, view, phase.to_u8()), block_hash);
+        self.persist_consensus_state(next)
+    }
+
+    /// Durably records a view-change timeout **before** releasing the timeout signature.
+    pub fn record_timeout_before_sign(
+        &mut self,
+        height: u64,
+        view: u64,
+        high_prepare_qc: Option<FoldedQuorumCert>,
+    ) -> Result<(), StorageError> {
+        let mut next = self.state.consensus.clone();
+        if next
+            .highest_timeout
+            .is_some_and(|(th, tv)| th > height || (th == height && view <= tv))
+        {
+            return Err(StorageError::ConsensusViolation(
+                "timeout already persisted for this or higher (height, view)",
+            ));
+        }
+        if let Some(hqc) = high_prepare_qc {
+            if hqc.phase != VotePhase::Prepare || hqc.block_height != height || hqc.view > view {
+                return Err(StorageError::ConsensusViolation(
+                    "invalid high_prepare_qc attached to timeout",
+                ));
+            }
+            let can_update = next
+                .locked_qc
+                .as_ref()
+                .is_none_or(|cur| cur.block_height < height || hqc.view >= cur.view);
+            if can_update {
+                next.locked_qc = Some(hqc);
+            }
+        }
+        next.highest_timeout = Some((height, view));
+        next.highest_height = next.highest_height.max(height);
+        if height == next.highest_height {
+            next.current_view = next.current_view.max(view.saturating_add(1));
+        }
+        self.persist_consensus_state(next)
+    }
+
+    /// Commits all mutations of a finalized block in **one** length-prefixed, BLAKE3-checksummed,
+    /// fsynced `WAL_TAG_COMMIT_BATCH` record so a crash at any step recovers either entirely at
+    /// `height - 1` or entirely at `height` (Item 3).
+    pub fn commit_block_atomic(&mut self, batch: BlockCommitBatch) -> Result<(), StorageError> {
+        if batch.transactions.len() > 64 {
+            return Err(StorageError::Codec(CodecError::LengthLimitExceeded(
+                "commit_batch_txs",
+                batch.transactions.len(),
+            )));
+        }
+        let mut enc = Encoder::new();
+        batch.encode(&mut enc);
+        self.append_wal(WAL_TAG_COMMIT_BATCH, &enc.finish())?;
+        self.state.apply_commit_batch(batch);
+        self.maybe_checkpoint()?;
         Ok(())
     }
 
@@ -1189,16 +1711,25 @@ impl StorageBackend for MoteStore {
                 use std::os::unix::fs::PermissionsExt;
                 let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
             }
-            if let Err(e) = f.write_all(&snap).and_then(|()| f.sync_all()) {
+            let write_res = (|| -> std::io::Result<()> {
+                maybe_fail!(Failpoint::SnapTmpWrite)?;
+                f.write_all(&snap)?;
+                maybe_fail!(Failpoint::SnapTmpSync)?;
+                f.sync_all()
+            })();
+            if let Err(e) = write_res {
                 let _ = fs::remove_file(&tmp);
                 return Err(StorageError::Io(e.to_string()));
             }
         }
-        fs::rename(&tmp, &self.snapshot_path).map_err(|e| {
-            let _ = fs::remove_file(&tmp);
-            StorageError::Io(e.to_string())
-        })?;
-        File::open(&self.dir)
+        maybe_fail!(Failpoint::SnapRename)
+            .and_then(|()| fs::rename(&tmp, &self.snapshot_path))
+            .map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                StorageError::Io(e.to_string())
+            })?;
+        maybe_fail!(Failpoint::DirSync)
+            .and_then(|()| File::open(&self.dir))
             .and_then(|dir_file| dir_file.sync_all())
             .map_err(|e| StorageError::Io(e.to_string()))?;
         let mut wal_opts = OpenOptions::new();
@@ -1224,8 +1755,8 @@ impl StorageBackend for MoteStore {
                 "wal.log is not a regular file",
             ));
         }
-        wal_file
-            .set_len(0)
+        maybe_fail!(Failpoint::WalTruncate)
+            .and_then(|()| wal_file.set_len(0))
             .and_then(|()| wal_file.seek(SeekFrom::Start(0)))
             .map_err(|e| StorageError::Io(e.to_string()))?;
         #[cfg(unix)]
@@ -1446,6 +1977,345 @@ mod tests {
         assert!(reopened.has_equivocation(3, &fid));
         assert!(!reopened.has_equivocation(4, &fid));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn make_dummy_sig(kp: &mut PqKeypair, tag: &[u8]) -> PqSignature {
+        kp.sign(&domain_hash(b"ST_TEST", &[tag])).unwrap()
+    }
+
+    fn make_dummy_qc(
+        cid: Digest,
+        height: u64,
+        view: u64,
+        phase: VotePhase,
+        block_hash: Digest,
+        state_root: Digest,
+        kp: &mut PqKeypair,
+    ) -> FoldedQuorumCert {
+        let sig = make_dummy_sig(kp, &[phase.to_u8()]);
+        FoldedQuorumCert {
+            chain_id_hash: cid,
+            block_height: height,
+            view,
+            phase,
+            block_hash,
+            state_root,
+            validator_set_root: domain_hash(b"VS", &[b"1"]),
+            signer_ids: vec![kp.key_hash()],
+            vote_sigs: vec![(kp.key_hash(), sig)],
+            total_weight: 100,
+            signed_weight: 100,
+            sigs_merkle_root: Digest::ZERO,
+            fold_commitment: Digest::ZERO,
+        }
+    }
+
+    fn make_dummy_block_proof(
+        cid: Digest,
+        gen: Digest,
+        height: u64,
+        prev_sr: Digest,
+        sr: Digest,
+        kp: &mut PqKeypair,
+    ) -> BlockProof {
+        use mote_kernel::hash::OwnershipMode;
+        use mote_kernel::predicate::InvariantId;
+        use mote_kernel::verifier::{
+            Fp, FriLayerOpening, StarkProof, StarkPublicInputs, StarkQueryOpening, FRI_ROUNDS,
+            NUM_QUERIES, TRACE_COLS, TRACE_LEN,
+        };
+        let qc = make_dummy_qc(cid, height, 0, VotePhase::Commit, domain_hash(b"BH", &[&height.to_le_bytes()]), sr, kp);
+        let prop_sig = make_dummy_sig(kp, b"prop");
+        let empty_fl = FriLayerOpening {
+            value: Fp::ZERO,
+            twin_value: Fp::ZERO,
+            path: Vec::new(),
+            twin_path: Vec::new(),
+        };
+        let empty_q = StarkQueryOpening {
+            index: 0,
+            trace_pos: [Fp::ZERO; TRACE_COLS],
+            trace_neg: [Fp::ZERO; TRACE_COLS],
+            quotient_pos: Fp::ZERO,
+            quotient_neg: Fp::ZERO,
+            trace_path_pos: Vec::new(),
+            trace_path_neg: Vec::new(),
+            quotient_path_pos: Vec::new(),
+            quotient_path_neg: Vec::new(),
+            fri_layers: vec![empty_fl; FRI_ROUNDS - 1],
+        };
+        let _ = OwnershipMode::Owned;
+        let stark = StarkProof {
+            public_inputs: StarkPublicInputs {
+                invariant_id: InvariantId::TokenConservation,
+                prior_commitment: prev_sr,
+                next_commitment: sr,
+                nullifier: Nullifier(Digest::ZERO),
+                sig_commitment: Digest::ZERO,
+                fee: 0,
+                pub_col0: [Fp::ZERO; TRACE_LEN],
+                pub_col1: [Fp::ZERO; TRACE_LEN],
+                pub_col7: [Fp::ZERO; TRACE_LEN],
+            },
+            trace_root: Digest::ZERO,
+            quotient_root: Digest::ZERO,
+            ood_trace: [Fp::ZERO; TRACE_COLS],
+            ood_t3_prev: Fp::ZERO,
+            ood_quotient: Fp::ZERO,
+            fri_roots: vec![Digest::ZERO; FRI_ROUNDS - 1],
+            fri_final_constant: Fp::ZERO,
+            queries: vec![empty_q; NUM_QUERIES],
+        };
+        BlockProof {
+            chain_id_hash: cid,
+            height,
+            view: 0,
+            proposer_id: kp.key_hash(),
+            justify_qc_digest: Digest::ZERO,
+            justify_tc: None,
+            proposal_signature: prop_sig,
+            genesis_root: gen,
+            prev_state_root: prev_sr,
+            state_root: sr,
+            prev_block_proof_hash: Digest::ZERO,
+            batch_merkle_root: Digest::ZERO,
+            block_txs: 0,
+            total_txs: 0,
+            nullifier_accumulator_root: Digest::ZERO,
+            quorum_cert: qc,
+            folding_proof: stark,
+        }
+    }
+
+    fn make_batch(
+        gen: Digest,
+        cid: Digest,
+        height: u64,
+        prev_sr: Digest,
+        sr: Digest,
+        kp: &mut PqKeypair,
+    ) -> BlockCommitBatch {
+        use mote_kernel::hash::OwnershipMode;
+        let slot = height + 1;
+        let mut meta = ChainMeta::genesis("mote-testnet-0", gen);
+        meta.slot = slot;
+        meta.epoch = slot / 10;
+        meta.state_root = sr;
+        let bp = make_dummy_block_proof(cid, gen, height, prev_sr, sr, kp);
+        let obj = StateObject {
+            id: domain_hash(b"OBJ", &[&height.to_le_bytes()]),
+            owner: kp.key_hash(),
+            counterparty: None,
+            invariant_id: 1,
+            ownership: OwnershipMode::Owned,
+            version: height,
+            payload: vec![height as u8; 4],
+        };
+        BlockCommitBatch {
+            meta,
+            block_proof: bp,
+            transactions: Vec::new(),
+            summary: SlotProofSummary {
+                slot,
+                epoch: slot / 10,
+                prev_state_root: prev_sr,
+                state_root: sr,
+                batch_merkle_root: Digest::ZERO,
+                nullifier_root: Digest::ZERO,
+                quorum_cert_digest: Digest::ZERO,
+                tx_count: 0,
+                fee_burned: slot as u128 * 10,
+                tip_proof_bytes: 1024,
+                finality_ms: 5,
+            },
+            witnesses: vec![(height, obj)],
+            nullifiers: vec![Nullifier(domain_hash(b"NULL_BLK", &[&height.to_le_bytes()]))],
+            folders: vec![PersistedFolderRecord {
+                state: FolderState::new(kp.key_hash(), 1_000_000 + slot as u128, slot as u128 * 7),
+                unbonding_amount: 0,
+                unlock_epoch: 0,
+            }],
+            equivocations: vec![(height, domain_hash(b"EQ", &[&height.to_le_bytes()]))],
+        }
+    }
+
+    #[test]
+    fn item2_vote_timeout_proposal_persisted_before_sign_and_blocks_restart_double_sign() {
+        let dir = temp_dir("item2_consensus");
+        let gen = domain_hash(b"G", &[b"item2"]);
+        let cid = domain_hash(b"CID", &[b"mote-testnet-0"]);
+        let meta0 = ChainMeta::genesis("mote-testnet-0", gen);
+        let mut kp = PqKeypair::from_seed([0x55u8; 32], 5).unwrap();
+        let bh1 = domain_hash(b"BH", &[b"1"]);
+        let bh2 = domain_hash(b"BH", &[b"2"]);
+        let sr1 = domain_hash(b"SR", &[b"1"]);
+
+        let pqc_v0 = make_dummy_qc(cid, 5, 0, VotePhase::Prepare, bh1, sr1, &mut kp);
+        let pqc_v1_bh2 = make_dummy_qc(cid, 5, 1, VotePhase::Prepare, bh2, sr1, &mut kp);
+        let pd1 = domain_hash(b"PD", &[b"1"]);
+
+        {
+            let mut store = MoteStore::open(&dir, meta0.clone()).unwrap();
+            // Failpoints on WalWrite/WalSync must reject BEFORE persisting so signer won't sign.
+            NEXT_FAILPOINT.with(|c| c.set(Some(Failpoint::WalWrite)));
+            assert!(store
+                .record_vote_before_sign(5, 0, VotePhase::Prepare, bh1, None)
+                .is_err());
+            assert!(store.consensus_state().last_votes.is_empty());
+
+            NEXT_FAILPOINT.with(|c| c.set(Some(Failpoint::WalSync)));
+            assert!(store
+                .record_vote_before_sign(5, 0, VotePhase::Prepare, bh1, None)
+                .is_err());
+            assert!(store.consensus_state().last_votes.is_empty());
+
+            // Commit without PrepareQC lock must be rejected.
+            assert!(matches!(
+                store.record_vote_before_sign(5, 0, VotePhase::Commit, bh1, None),
+                Err(StorageError::ConsensusViolation(_))
+            ));
+
+            // Persist proposal, Prepare, and Commit(with PrepareQC lock).
+            store.record_proposal_before_sign(5, 0, pd1).unwrap();
+            store
+                .record_vote_before_sign(5, 0, VotePhase::Prepare, bh1, None)
+                .unwrap();
+            store
+                .record_vote_before_sign(5, 0, VotePhase::Commit, bh1, Some(pqc_v0.clone()))
+                .unwrap();
+        }
+
+        // Reopen across simulated crash/restart: safety records MUST survive.
+        let mut reopened = MoteStore::open(&dir, meta0).unwrap();
+        assert_eq!(reopened.consensus_state().locked_qc, Some(pqc_v0.clone()));
+        assert!(matches!(
+            reopened.record_proposal_before_sign(5, 0, pd1),
+            Err(StorageError::ConsensusViolation(_))
+        ));
+        assert!(matches!(
+            reopened.record_vote_before_sign(5, 0, VotePhase::Prepare, bh1, None),
+            Err(StorageError::ConsensusViolation(_))
+        ));
+        // Conflicting block at higher view WITHOUT higher PrepareQC must be refused!
+        assert!(matches!(
+            reopened.record_vote_before_sign(5, 2, VotePhase::Prepare, bh2, None),
+            Err(StorageError::ConsensusViolation(_))
+        ));
+        // Conflicting block at higher view WITH strictly higher PrepareQC (v1 > v0) IS allowed!
+        reopened
+            .record_vote_before_sign(5, 2, VotePhase::Prepare, bh2, Some(pqc_v1_bh2.clone()))
+            .unwrap();
+        assert_eq!(reopened.consensus_state().locked_qc, Some(pqc_v1_bh2.clone()));
+
+        // Record timeout at (5, 2) -> voting at (5, 2) or (5, 1) must be refused, and dup timeout refused.
+        reopened
+            .record_timeout_before_sign(5, 2, Some(pqc_v1_bh2))
+            .unwrap();
+        assert!(matches!(
+            reopened.record_vote_before_sign(5, 2, VotePhase::Commit, bh2, None),
+            Err(StorageError::ConsensusViolation(_))
+        ));
+        assert!(matches!(
+            reopened.record_timeout_before_sign(5, 2, None),
+            Err(StorageError::ConsensusViolation(_))
+        ));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn item3_atomic_block_commit_survives_crash_at_every_step() {
+        let dir = temp_dir("item3_atomic");
+        let gen = domain_hash(b"G", &[b"item3"]);
+        let cid = domain_hash(b"CID", &[b"mote-testnet-0"]);
+        let meta0 = ChainMeta::genesis("mote-testnet-0", gen);
+        let mut kp = PqKeypair::from_seed([0x66u8; 32], 5).unwrap();
+        let sr0 = domain_hash(b"SR", &[b"0"]);
+        let sr1 = domain_hash(b"SR", &[b"1"]);
+        let sr2 = domain_hash(b"SR", &[b"2"]);
+
+        let b0 = make_batch(gen, cid, 0, gen, sr0, &mut kp);
+        let n0 = b0.nullifiers[0];
+        let b1 = make_batch(gen, cid, 1, sr0, sr1, &mut kp);
+        let n1 = b1.nullifiers[0];
+        let b2 = make_batch(gen, cid, 2, sr1, sr2, &mut kp);
+        let n2 = b2.nullifiers[0];
+
+        // First commit block 0 normally, plus consensus state at height 0 that must be pruned.
+        {
+            let mut store = MoteStore::open(&dir, meta0.clone()).unwrap();
+            store
+                .record_vote_before_sign(0, 0, VotePhase::Prepare, domain_hash(b"BH", &[b"0"]), None)
+                .unwrap();
+            store.commit_block_atomic(b0).unwrap();
+            assert!(store.consensus_state().last_votes.is_empty());
+            assert_eq!(store.meta().slot, 1);
+            assert!(store.has_nullifier(&n0));
+            assert!(store.get_witness(0).is_some());
+        }
+
+        // Crash on WalWrite and WalSync during commit_block_atomic(b1): DB must stay entirely at slot 1!
+        for fp in [Failpoint::WalWrite, Failpoint::WalSync] {
+            let mut store = MoteStore::open(&dir, meta0.clone()).unwrap();
+            NEXT_FAILPOINT.with(|c| c.set(Some(fp)));
+            assert!(store.commit_block_atomic(b1.clone()).is_err());
+            drop(store);
+
+            let reopened = MoteStore::open(&dir, meta0.clone()).unwrap();
+            assert_eq!(reopened.meta().slot, 1, "{fp:?} leaked slot!");
+            assert_eq!(reopened.meta().state_root, sr0, "{fp:?} leaked state_root!");
+            assert!(!reopened.has_nullifier(&n1), "{fp:?} leaked nullifier!");
+            assert!(reopened.get_witness(1).is_none(), "{fp:?} leaked witness!");
+            assert!(reopened.get_slot_summary(2).is_none(), "{fp:?} leaked summary!");
+            assert!(!reopened.has_equivocation(1, &b1.equivocations[0].1), "{fp:?} leaked eq!");
+        }
+
+        // Commit b1 cleanly, then fail EVERY step of checkpoint(): DB must recover entirely at slot 2!
+        {
+            let mut store = MoteStore::open(&dir, meta0.clone()).unwrap();
+            store.commit_block_atomic(b1.clone()).unwrap();
+        }
+        for fp in [
+            Failpoint::SnapTmpWrite,
+            Failpoint::SnapTmpSync,
+            Failpoint::SnapRename,
+            Failpoint::DirSync,
+            Failpoint::WalTruncate,
+        ] {
+            let mut store = MoteStore::open(&dir, meta0.clone()).unwrap();
+            NEXT_FAILPOINT.with(|c| c.set(Some(fp)));
+            assert!(store.checkpoint().is_err(), "{fp:?} should fail checkpoint");
+            drop(store);
+
+            let reopened = MoteStore::open(&dir, meta0.clone()).unwrap();
+            assert_eq!(reopened.meta().slot, 2, "{fp:?} broke slot!");
+            assert_eq!(reopened.meta().state_root, sr1, "{fp:?} broke state_root!");
+            assert!(reopened.has_nullifier(&n1), "{fp:?} lost nullifier!");
+            assert!(reopened.get_witness(1).is_some(), "{fp:?} lost witness!");
+            assert!(reopened.get_slot_summary(2).is_some(), "{fp:?} lost summary!");
+            assert!(reopened.has_equivocation(1, &b1.equivocations[0].1), "{fp:?} lost eq!");
+        }
+
+        // Simulate hard mid-write crash: append a truncated WAL_TAG_COMMIT_BATCH frame for b2 directly.
+        {
+            let mut enc = Encoder::new();
+            b2.encode(&mut enc);
+            let payload = enc.finish();
+            let mut wal = OpenOptions::new()
+                .append(true)
+                .open(dir.join("wal.log"))
+                .unwrap();
+            wal.write_all(&(payload.len() as u32).to_le_bytes()).unwrap();
+            wal.write_all(&[WAL_TAG_COMMIT_BATCH]).unwrap();
+            wal.write_all(&payload[..payload.len() / 2]).unwrap();
+            wal.sync_all().unwrap();
+        }
+        let reopened = MoteStore::open(&dir, meta0).unwrap();
+        assert_eq!(reopened.meta().slot, 2, "torn commit batch leaked slot 3!");
+        assert_eq!(reopened.meta().state_root, sr1);
+        assert!(!reopened.has_nullifier(&n2), "torn commit batch leaked nullifier 2!");
+        assert!(reopened.get_witness(2).is_none(), "torn commit batch leaked witness 2!");
+        assert!(reopened.get_slot_summary(3).is_none(), "torn commit batch leaked summary 3!");
         let _ = fs::remove_dir_all(&dir);
     }
 }

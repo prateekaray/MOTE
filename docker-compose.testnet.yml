@@ -1,19 +1,21 @@
-# Mote Testnet-0 — 5-Node Adversarial Local Devnet
+# Mote Testnet-0 — Multi-Node Adversarial Local Devnet
 #
-# Launch the honest 3-Folder committee + stateless light node:
-#   docker compose -f docker-compose.testnet.yml up --build
+# 1. Generate validator keys, light-node key, and devnet genesis (writes to ./.mote/docker-devnet):
+#      ./scripts/init-docker-devnet.sh
 #
-# Launch WITH the adversarial chaos node (triggers live equivocation slashing):
-#   docker compose -f docker-compose.testnet.yml --profile chaos up --build
+# 2. Launch the honest 3-Folder committee + stateless light node (bridge networking enabled):
+#      set -a && source ./.mote/docker-devnet/.env && set +a
+#      MOTE_P2P_HOST=0.0.0.0 MOTE_RPC_HOST=0.0.0.0 docker compose -f docker-compose.testnet.yml up --build
 #
-# Trigger live Omission Fraud Proof censorship slashing:
-#   docker compose -f docker-compose.testnet.yml --profile censorship up --build
-
+#    Or run the automated end-to-end block-production test:
+#      cargo test -p mote-cli --test docker_e2e -- --ignored --nocapture
+#
 # Default binds inside containers are localhost (127.0.0.1) for safety.
-# To allow multi-container bridge traffic / host port-forwarding explicitly:
-#   MOTE_P2P_HOST=0.0.0.0 MOTE_RPC_HOST=0.0.0.0 docker compose -f docker-compose.testnet.yml up --build
+# Published host ports remain strictly bound to 127.0.0.1.
+# Run at most one chaos profile at a time (`--profile chaos` OR `--profile censorship`).
 
 x-hardening: &hardening
+  user: "${MOTE_UID:-10001}:${MOTE_GID:-10001}"
   cap_drop:
     - ALL
   security_opt:
@@ -38,7 +40,11 @@ services:
     command:
       - node
       - --genesis
-      - /etc/mote/genesis.json
+      - /etc/mote/devnet-genesis.json
+      - --key-file
+      - /data/validator_key.bin
+      - --allow-peers
+      - ${MOTE_LIGHT_PEER_ID:-}
       - --folder-id
       - folder-1
       - --listen
@@ -48,22 +54,22 @@ services:
       - --rpc-port
       - "8545"
       - --slot-ms
-      - "2000"
+      - ${MOTE_SLOT_MS:-500}
       - --data-dir
       - /data
     ports:
-      - "127.0.0.1:9000:9000/udp"
       - "127.0.0.1:9000:9000/tcp"
       - "127.0.0.1:8545:8545"
     volumes:
-      - folder1-data:/data
+      - ${MOTE_DEVNET_DIR:-./.mote/docker-devnet}/genesis.json:/etc/mote/devnet-genesis.json:ro
+      - ${MOTE_DEVNET_DIR:-./.mote/docker-devnet}/folder-1:/data
     networks:
       - mote-testnet
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://127.0.0.1:8545/health"]
-      interval: 3s
+      interval: 2s
       timeout: 2s
-      retries: 10
+      retries: 15
 
   folder-2:
     <<: *hardening
@@ -75,10 +81,13 @@ services:
     command:
       - node
       - --genesis
-      - /etc/mote/genesis.json
+      - /etc/mote/devnet-genesis.json
+      - --key-file
+      - /data/validator_key.bin
+      - --allow-peers
+      - ${MOTE_LIGHT_PEER_ID:-}
       - --folder-id
       - folder-2
-      - --no-produce
       - --listen
       - /ip4/${MOTE_P2P_HOST:-127.0.0.1}/tcp/9001
       - --bootnodes
@@ -87,21 +96,23 @@ services:
       - ${MOTE_RPC_HOST:-127.0.0.1}
       - --rpc-port
       - "8546"
+      - --slot-ms
+      - ${MOTE_SLOT_MS:-500}
       - --data-dir
       - /data
     ports:
-      - "127.0.0.1:9001:9001/udp"
       - "127.0.0.1:9001:9001/tcp"
       - "127.0.0.1:8546:8546"
     volumes:
-      - folder2-data:/data
+      - ${MOTE_DEVNET_DIR:-./.mote/docker-devnet}/genesis.json:/etc/mote/devnet-genesis.json:ro
+      - ${MOTE_DEVNET_DIR:-./.mote/docker-devnet}/folder-2:/data
     networks:
       - mote-testnet
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://127.0.0.1:8546/health"]
-      interval: 3s
+      interval: 2s
       timeout: 2s
-      retries: 10
+      retries: 15
 
   folder-3:
     <<: *hardening
@@ -113,10 +124,13 @@ services:
     command:
       - node
       - --genesis
-      - /etc/mote/genesis.json
+      - /etc/mote/devnet-genesis.json
+      - --key-file
+      - /data/validator_key.bin
+      - --allow-peers
+      - ${MOTE_LIGHT_PEER_ID:-}
       - --folder-id
       - folder-3
-      - --no-produce
       - --listen
       - /ip4/${MOTE_P2P_HOST:-127.0.0.1}/tcp/9002
       - --bootnodes
@@ -125,21 +139,23 @@ services:
       - ${MOTE_RPC_HOST:-127.0.0.1}
       - --rpc-port
       - "8547"
+      - --slot-ms
+      - ${MOTE_SLOT_MS:-500}
       - --data-dir
       - /data
     ports:
-      - "127.0.0.1:9002:9002/udp"
       - "127.0.0.1:9002:9002/tcp"
       - "127.0.0.1:8547:8547"
     volumes:
-      - folder3-data:/data
+      - ${MOTE_DEVNET_DIR:-./.mote/docker-devnet}/genesis.json:/etc/mote/devnet-genesis.json:ro
+      - ${MOTE_DEVNET_DIR:-./.mote/docker-devnet}/folder-3:/data
     networks:
       - mote-testnet
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://127.0.0.1:8547/health"]
-      interval: 3s
+      interval: 2s
       timeout: 2s
-      retries: 10
+      retries: 15
 
   light-node:
     <<: *hardening
@@ -148,15 +164,21 @@ services:
     depends_on:
       folder-1:
         condition: service_healthy
+      folder-2:
+        condition: service_healthy
+      folder-3:
+        condition: service_healthy
     command:
       - node
       - --light
       - --genesis
-      - /etc/mote/genesis.json
+      - /etc/mote/devnet-genesis.json
+      - --key-file
+      - /data/validator_key.bin
       - --listen
       - /ip4/${MOTE_P2P_HOST:-127.0.0.1}/tcp/9003
       - --bootnodes
-      - /dns4/folder-1/tcp/9000
+      - /dns4/folder-1/tcp/9000,/dns4/folder-2/tcp/9001,/dns4/folder-3/tcp/9002
       - --rpc-host
       - ${MOTE_RPC_HOST:-127.0.0.1}
       - --rpc-port
@@ -166,17 +188,17 @@ services:
     ports:
       - "127.0.0.1:8548:8548"
     volumes:
-      - light-data:/data
+      - ${MOTE_DEVNET_DIR:-./.mote/docker-devnet}/genesis.json:/etc/mote/devnet-genesis.json:ro
+      - ${MOTE_DEVNET_DIR:-./.mote/docker-devnet}/light:/data
     networks:
       - mote-testnet
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://127.0.0.1:8548/health"]
-      interval: 5s
+      interval: 2s
       timeout: 2s
-      retries: 10
+      retries: 15
 
-  # Note: Run only one chaos profile at a time (`--profile chaos` OR `--profile censorship`),
-  # because both simulate offences on the single Testnet-0 `chaos` committee seat.
+  # Chaos profile: equivocation test requires the chaos seat key to be registered in devnet-genesis.json.
   chaos-node:
     <<: *hardening
     build: .
@@ -188,7 +210,9 @@ services:
     command:
       - node
       - --genesis
-      - /etc/mote/genesis.json
+      - /etc/mote/devnet-genesis.json
+      - --key-file
+      - /data/validator_key.bin
       - --folder-id
       - chaos
       - --chaos-equivocate
@@ -197,14 +221,16 @@ services:
       - --bootnodes
       - /dns4/folder-1/tcp/9000,/dns4/folder-2/tcp/9001,/dns4/folder-3/tcp/9002
       - --slot-ms
-      - "1000"
+      - ${MOTE_SLOT_MS:-1000}
       - --data-dir
       - /data
     volumes:
-      - chaos-data:/data
+      - ${MOTE_DEVNET_DIR:-./.mote/docker-devnet}/genesis.json:/etc/mote/devnet-genesis.json:ro
+      - ${MOTE_DEVNET_DIR:-./.mote/docker-devnet}/chaos:/data
     networks:
       - mote-testnet
 
+  # Censorship slashing is disabled pending provable receipt and timing (see docs/OMISSION_PROOFS.md).
   chaos-censor:
     <<: *hardening
     build: .
@@ -216,7 +242,9 @@ services:
     command:
       - node
       - --genesis
-      - /etc/mote/genesis.json
+      - /etc/mote/devnet-genesis.json
+      - --key-file
+      - /data/validator_key.bin
       - --folder-id
       - chaos
       - --chaos-censor
@@ -225,22 +253,15 @@ services:
       - --bootnodes
       - /dns4/folder-1/tcp/9000,/dns4/folder-2/tcp/9001,/dns4/folder-3/tcp/9002
       - --slot-ms
-      - "1000"
+      - ${MOTE_SLOT_MS:-1000}
       - --data-dir
       - /data
     volumes:
-      - chaos-censor-data:/data
+      - ${MOTE_DEVNET_DIR:-./.mote/docker-devnet}/genesis.json:/etc/mote/devnet-genesis.json:ro
+      - ${MOTE_DEVNET_DIR:-./.mote/docker-devnet}/chaos-censor:/data
     networks:
       - mote-testnet
 
 networks:
   mote-testnet:
     driver: bridge
-
-volumes:
-  folder1-data:
-  folder2-data:
-  folder3-data:
-  light-data:
-  chaos-data:
-  chaos-censor-data:
