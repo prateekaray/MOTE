@@ -72,8 +72,7 @@ fn format_mote_address(pk_hash: &Digest) -> String {
 /// Builds the canonical `mote-testnet-0` genesis state matching `testnet/genesis.json`.
 fn build_canonical_genesis() -> Result<(LocalStateStore, Digest, StateObject, AmmPoolState), String> {
     let mut store = LocalStateStore::new_default().map_err(|e| e.to_string())?;
-    let pool_owner_seed = domain_hash(b"MOTE:TESTNET0:POOL_OWNER", &[b"mote-testnet-0"]).0;
-    let pool_owner_kp = PqKeypair::from_seed(pool_owner_seed, 3).map_err(|e| e.to_string())?;
+    let pool_owner_pk_hash = domain_hash(b"MOTE:TESTNET0:POOL_OWNER_PUB", &[b"mote-testnet-0"]);
     let amm_state = AmmPoolState {
         reserve_x: 10_000_000,
         reserve_y: 20_000_000,
@@ -82,7 +81,7 @@ fn build_canonical_genesis() -> Result<(LocalStateStore, Digest, StateObject, Am
     };
     let amm_obj = StateObject {
         id: domain_hash(b"MOTE:TESTNET0:POOL", &[b"tMOTE-tUSDC"]),
-        owner: pool_owner_kp.key_hash(),
+        owner: pool_owner_pk_hash,
         invariant_id: InvariantId::AmmConstantProduct.as_u32(),
         ownership: OwnershipMode::Shared,
         version: 0,
@@ -953,7 +952,7 @@ mod tests {
     fn wasm_genesis_matches_canonical_testnet0_root() {
         let genesis_json = include_str!("../../testnet/genesis.json");
         let out = init_genesis_impl(genesis_json).unwrap();
-        assert!(out.contains("501d9fefd996c6fa30accc63e5726f6d40544162a7f8f9eb817ecebf398f8ce5"));
+        assert!(out.contains("7933e4875e6e2d3d91d06ed81f1c0ca83fa7eef966b2dd57ef204802f3869602"));
         assert!(out.contains("\"chain_id\":\"mote-testnet-0\""));
     }
 

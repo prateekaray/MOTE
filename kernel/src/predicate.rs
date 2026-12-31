@@ -44,15 +44,20 @@ impl InvariantId {
         }
     }
 
-    /// Canonical 32-byte digest identifying this invariant and its Lean 4 module.
+    /// Canonical 32-byte digest binding this invariant to its Lean 4 source bytes (`MOTE:INV:V2`).
+    ///
+    /// Changing any byte of the corresponding `invariants/Mote/*.lean` file changes this digest.
+    /// `FoldingStep` has no standalone Lean 4 spec and hashes its versioned protocol label.
     pub fn digest(self) -> Digest {
-        let label: &[u8] = match self {
-            Self::TokenConservation => b"Mote.TokenConservation.v1",
-            Self::AmmConstantProduct => b"Mote.AmmConstantProduct.v1",
-            Self::LpCooldownBond => b"Mote.LpCooldownBond.v1",
-            Self::FoldingStep => b"Mote.FoldingStep.v1",
+        let source_bytes: &[u8] = match self {
+            Self::TokenConservation => include_bytes!("../../invariants/Mote/TokenConservation.lean"),
+            Self::AmmConstantProduct => {
+                include_bytes!("../../invariants/Mote/AmmConstantProduct.lean")
+            }
+            Self::LpCooldownBond => include_bytes!("../../invariants/Mote/LpCooldownBond.lean"),
+            Self::FoldingStep => b"Mote.FoldingStep.v2",
         };
-        domain_hash(b"MOTE:INV:V1", &[&self.as_u32().to_le_bytes(), label])
+        domain_hash(b"MOTE:INV:V2", &[&self.as_u32().to_le_bytes(), source_bytes])
     }
 
     /// Human-readable invariant name.
@@ -953,5 +958,219 @@ mod tests {
             is_slashed: false,
         };
         assert!(check_lp_cooldown_bond(&lp_max, &lp_max, LpBondAction::RequestUnbond(0)).is_ok());
+    }
+
+    fn next_rand(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
+    #[test]
+    fn invariant_id_digest_is_bound_to_lean_source() {
+        let tok_src = include_bytes!("../../invariants/Mote/TokenConservation.lean");
+        let amm_src = include_bytes!("../../invariants/Mote/AmmConstantProduct.lean");
+        let lp_src = include_bytes!("../../invariants/Mote/LpCooldownBond.lean");
+        assert_eq!(
+            InvariantId::TokenConservation.digest(),
+            domain_hash(
+                b"MOTE:INV:V2",
+                &[&InvariantId::TokenConservation.as_u32().to_le_bytes(), tok_src]
+            )
+        );
+        assert_eq!(
+            InvariantId::AmmConstantProduct.digest(),
+            domain_hash(
+                b"MOTE:INV:V2",
+                &[&InvariantId::AmmConstantProduct.as_u32().to_le_bytes(), amm_src]
+            )
+        );
+        assert_eq!(
+            InvariantId::LpCooldownBond.digest(),
+            domain_hash(
+                b"MOTE:INV:V2",
+                &[&InvariantId::LpCooldownBond.as_u32().to_le_bytes(), lp_src]
+            )
+        );
+        // Must differ from the legacy name-only V1 hash.
+        let legacy_tok = domain_hash(
+            b"MOTE:INV:V1",
+            &[
+                &InvariantId::TokenConservation.as_u32().to_le_bytes(),
+                b"Mote.TokenConservation.v1",
+            ],
+        );
+        assert_ne!(InvariantId::TokenConservation.digest(), legacy_tok);
+    }
+
+    #[test]
+    fn differential_token_conservation_matches_lean_spec() {
+        let mut rng = 0x5EED_CAFE_1234_5678u64;
+        for _ in 0..500 {
+            let a = u128::from(next_rand(&mut rng) % 100_000);
+            let b = u128::from(next_rand(&mut rng) % 100_000);
+            let supply = a + b;
+            let prior = TokenState {
+                balance_a: a,
+                balance_b: b,
+                total_supply: supply,
+            };
+            let amount = u128::from(next_rand(&mut rng) % 120_000);
+            let fee_burned = u128::from(next_rand(&mut rng) % 2_000);
+            // Construct candidate next state (valid when amount + fee_burned <= a).
+            let next_a = a.saturating_sub(amount).saturating_sub(fee_burned);
+            let next_b = b + amount;
+            let next_supply = supply.saturating_sub(fee_burned);
+            let next = TokenState {
+                balance_a: next_a,
+                balance_b: next_b,
+                total_supply: next_supply,
+            };
+            // Reference Lean `validTokenTransferWithBurn` predicate:
+            let lean_ok = prior.balance_a + prior.balance_b == prior.total_supply
+                && amount + fee_burned <= prior.balance_a
+                && next.balance_a == prior.balance_a - amount - fee_burned
+                && next.balance_b == prior.balance_b + amount
+                && next.total_supply == prior.total_supply - fee_burned;
+            assert_eq!(
+                check_token_conservation(&prior, &next, fee_burned).is_ok(),
+                lean_ok,
+                "token mismatch: prior={prior:?} next={next:?} amount={amount} fee={fee_burned}"
+            );
+        }
+    }
+
+    #[test]
+    fn differential_amm_constant_product_matches_lean_spec() {
+        let mut rng = 0xA110_C0DE_DEAD_BEEFu64;
+        for i in 0..500 {
+            let rx = u128::from(next_rand(&mut rng) % 50_000);
+            let ry = u128::from(next_rand(&mut rng) % 50_000);
+            let fee_bps = (next_rand(&mut rng) % 10_200) as u16;
+            let lp_shares = u128::from(next_rand(&mut rng) % 10_000);
+            let prior = AmmPoolState {
+                reserve_x: rx,
+                reserve_y: ry,
+                fee_bps,
+                lp_shares,
+            };
+            let delta = u128::from(next_rand(&mut rng) % 5_000 + 1);
+            let swap_xy = i % 2 == 0;
+            let (next_x, next_y, declared_dx) = if swap_xy {
+                let ny = u128::from(next_rand(&mut rng) % (ry.max(1) + 5) as u64);
+                (rx + delta, ny, if i % 4 == 0 { delta } else { 0 })
+            } else {
+                let nx = u128::from(next_rand(&mut rng) % (rx.max(1) + 5) as u64);
+                (nx, ry + delta, 0)
+            };
+            let next = AmmPoolState {
+                reserve_x: next_x,
+                reserve_y: next_y,
+                fee_bps,
+                lp_shares,
+            };
+            // Reference Lean `validFeeSwapXToY` / `validFeeSwapYToX` / `validAmmSwap` (no overflow at u64 scale):
+            let wf = rx > 0 && ry > 0 && next_x > 0 && next_y > 0 && u128::from(fee_bps) < BPS_DENOM;
+            let lean_k_ok = rx * ry <= next_x * next_y;
+            let lean_fee_ok = if !wf || (declared_dx > 0 && next_y > ry) {
+                false
+            } else if swap_xy && next_y <= ry {
+                rx * ry * BPS_DENOM
+                    <= (rx * BPS_DENOM + delta * (BPS_DENOM - u128::from(fee_bps))) * next_y
+            } else if !swap_xy && next_x <= rx {
+                ry * rx * BPS_DENOM
+                    <= (ry * BPS_DENOM + delta * (BPS_DENOM - u128::from(fee_bps))) * next_x
+            } else {
+                true
+            };
+            let expected = wf && lean_k_ok && lean_fee_ok;
+            assert_eq!(
+                check_amm_constant_product(&prior, &next, declared_dx).is_ok(),
+                expected,
+                "amm mismatch: i={i} prior={prior:?} next={next:?} dx={declared_dx}"
+            );
+        }
+    }
+
+    #[test]
+    fn differential_lp_cooldown_bond_matches_lean_spec() {
+        let mut rng = 0xB0AD_CAFE_F00D_1234u64;
+        for i in 0..400 {
+            let active = u128::from(next_rand(&mut rng) % 10_000);
+            let unbonding = u128::from(next_rand(&mut rng) % 10_000);
+            let unlock = next_rand(&mut rng) % 10;
+            let cur = next_rand(&mut rng) % 10;
+            let next_cur = cur.saturating_add(next_rand(&mut rng) % 3);
+            let is_slashed = (next_rand(&mut rng) & 7) == 0;
+            let prior = LpBondState {
+                active_bond: active,
+                unbonding_amount: unbonding,
+                unlock_epoch: unlock,
+                current_epoch: cur,
+                is_slashed,
+            };
+            let amt = u128::from(next_rand(&mut rng) % 12_000);
+            let action = match i % 4 {
+                0 => LpBondAction::Deposit(amt),
+                1 => LpBondAction::RequestUnbond(amt),
+                2 => LpBondAction::FinalizeUnbond(amt),
+                _ => LpBondAction::Slash(amt),
+            };
+            let next = match action {
+                LpBondAction::Deposit(a) => LpBondState {
+                    active_bond: active + a,
+                    current_epoch: next_cur,
+                    ..prior
+                },
+                LpBondAction::RequestUnbond(a) => {
+                    let req_unlock = if a == 0 {
+                        unlock
+                    } else {
+                        unlock.max(cur + COOLDOWN_EPOCHS)
+                    };
+                    LpBondState {
+                        active_bond: active.saturating_sub(a),
+                        unbonding_amount: unbonding + a,
+                        unlock_epoch: req_unlock,
+                        current_epoch: next_cur,
+                        is_slashed,
+                    }
+                }
+                LpBondAction::FinalizeUnbond(a) => LpBondState {
+                    unbonding_amount: unbonding.saturating_sub(a),
+                    current_epoch: next_cur,
+                    ..prior
+                },
+                LpBondAction::Slash(a) => {
+                    let from_active = a.min(active);
+                    let from_unb = a.saturating_sub(from_active).min(unbonding);
+                    LpBondState {
+                        active_bond: active - from_active,
+                        unbonding_amount: unbonding - from_unb,
+                        unlock_epoch: unlock,
+                        current_epoch: next_cur,
+                        is_slashed: true,
+                    }
+                }
+            };
+            let expected = match action {
+                LpBondAction::Deposit(_) => next_cur >= cur,
+                LpBondAction::RequestUnbond(a) => a <= active && next_cur >= cur,
+                LpBondAction::FinalizeUnbond(a) => {
+                    !is_slashed && cur >= unlock && a <= unbonding && next_cur >= cur
+                }
+                LpBondAction::Slash(a) => {
+                    a > 0 && a <= active + unbonding && next_cur >= cur
+                }
+            };
+            assert_eq!(
+                check_lp_cooldown_bond(&prior, &next, action).is_ok(),
+                expected,
+                "lp mismatch: prior={prior:?} next={next:?} action={action:?}"
+            );
+        }
     }
 }

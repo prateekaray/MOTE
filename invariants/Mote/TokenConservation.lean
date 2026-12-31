@@ -76,6 +76,25 @@ theorem fee_split_conserves_total (totalFee : Nat) :
   simp only [computeFeeSplit]
   omega
 
+/-- Authorized zero-inflation transfer requiring signer to match the object owner. -/
+def authorizedTokenTransfer
+    (signer owner : Digest) (prior next : TokenState) (amount : Nat) : Prop :=
+  signer = owner ∧ validTokenTransfer prior next amount
+
+/-- Authorized transfers preserve exact total supply. -/
+theorem authorized_transfer_preserves_supply
+    (signer owner : Digest) (prior next : TokenState) (amount : Nat)
+    (h : authorizedTokenTransfer signer owner prior next amount) :
+    next.supplyBalanced ∧ next.balanceA + next.balanceB = prior.balanceA + prior.balanceB :=
+  conservation_of_supply prior next amount h.2
+
+/-- A transfer signed by any non-owner is rejected. -/
+theorem unauthorized_transfer_rejected
+    (signer owner : Digest) (prior next : TokenState) (amount : Nat)
+    (hNe : signer ≠ owner) :
+    ¬ authorizedTokenTransfer signer owner prior next amount :=
+  fun h => hNe h.1
+
 /-- Declared invariant specification for `TokenConservation`. -/
 def tokenConservationSpec : InvariantSpec TokenState where
   id := .tokenConservation

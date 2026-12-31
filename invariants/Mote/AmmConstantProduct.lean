@@ -101,6 +101,74 @@ theorem multi_swap_preserves_k
   | refl _ => exact Nat.le_refl _
   | step hSwap _ ih => exact Nat.le_trans (swap_preserves_k _ _ hSwap) ih
 
+/-- Fee-adjusted Y-to-X swap rule mirroring symmetric fee enforcement in Rust. -/
+def validFeeSwapYToX (prior next : AmmPool) (dyIn : Nat) : Prop :=
+  prior.wellFormed
+  ∧ next.wellFormed
+  ∧ next.feeBps = prior.feeBps
+  ∧ next.lpShares = prior.lpShares
+  ∧ next.reserveY = prior.reserveY + dyIn
+  ∧ next.reserveX ≤ prior.reserveX
+  ∧ prior.reserveY * prior.reserveX * 10000
+      ≤ (prior.reserveY * 10000 + dyIn * (10000 - prior.feeBps)) * next.reserveX
+
+/-- Theorem: any fee-adjusted Y-to-X swap strictly satisfies the constant-product invariant. -/
+theorem fee_swap_y_to_x_preserves_k
+    (prior next : AmmPool) (dyIn : Nat)
+    (h : validFeeSwapYToX prior next dyIn) :
+    validAmmSwap prior next := by
+  rcases h with ⟨hPriorWf, hNextWf, hFeeEq, hLpEq, hNextY, _hNextXLe, hFeeIneq⟩
+  refine ⟨hPriorWf, hNextWf, hFeeEq, hLpEq, ?_⟩
+  unfold AmmPool.k
+  have hFeeFactorLe : 10000 - prior.feeBps ≤ 10000 := Nat.sub_le 10000 prior.feeBps
+  have hTermLe : dyIn * (10000 - prior.feeBps) ≤ dyIn * 10000 :=
+    Nat.mul_le_mul_left dyIn hFeeFactorLe
+  have hEffLe :
+      prior.reserveY * 10000 + dyIn * (10000 - prior.feeBps)
+        ≤ (prior.reserveY + dyIn) * 10000 := by
+    rw [Nat.add_mul]
+    exact Nat.add_le_add_left hTermLe (prior.reserveY * 10000)
+  have hRhsLe :
+      (prior.reserveY * 10000 + dyIn * (10000 - prior.feeBps)) * next.reserveX
+        ≤ next.reserveY * next.reserveX * 10000 := by
+    have hStep :
+        (prior.reserveY * 10000 + dyIn * (10000 - prior.feeBps)) * next.reserveX
+          ≤ next.reserveY * 10000 * next.reserveX := by
+      rw [hNextY]
+      exact Nat.mul_le_mul_right next.reserveX hEffLe
+    have hComm : next.reserveY * 10000 * next.reserveX = next.reserveY * next.reserveX * 10000 := by
+      rw [Nat.mul_right_comm]
+    rw [hComm] at hStep
+    exact hStep
+  have hScaled : prior.reserveY * prior.reserveX * 10000 ≤ next.reserveY * next.reserveX * 10000 :=
+    Nat.le_trans hFeeIneq hRhsLe
+  have hUnscaled : prior.reserveY * prior.reserveX ≤ next.reserveY * next.reserveX :=
+    Nat.le_of_mul_le_mul_right hScaled (by decide)
+  rw [Nat.mul_comm prior.reserveX prior.reserveY, Nat.mul_comm next.reserveX next.reserveY]
+  exact hUnscaled
+
+/-- Authorization rule for AMM transitions: shared pools permit any signer; owned pools require the owner. -/
+def authorizedAmmTransition
+    (ownership : OwnershipMode) (signer owner : Digest) (prior next : AmmPool) : Prop :=
+  (ownership = .shared ∨ signer = owner) ∧ validAmmSwap prior next
+
+/-- Any authorized AMM transition preserves or increases `k`. -/
+theorem authorized_amm_preserves_k
+    (ownership : OwnershipMode) (signer owner : Digest) (prior next : AmmPool)
+    (h : authorizedAmmTransition ownership signer owner prior next) :
+    prior.k ≤ next.k :=
+  swap_preserves_k prior next h.2
+
+/-- Non-shared AMM pools reject transitions signed by a non-owner. -/
+theorem owned_amm_rejects_non_owner
+    (signer owner : Digest) (prior next : AmmPool)
+    (hNe : signer ≠ owner) :
+    ¬ authorizedAmmTransition .owned signer owner prior next := by
+  intro h
+  rcases h.1 with hShared | hEq
+  · cases hShared
+  · exact hNe hEq
+
 /-- Declared invariant specification for `AmmConstantProduct`. -/
 def ammConstantProductSpec : InvariantSpec AmmPool where
   id := .ammConstantProduct

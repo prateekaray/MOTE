@@ -103,6 +103,34 @@ theorem slash_exact_accounting
     next.totalSlashable + slashAmount = prior.totalSlashable ∧ next.isSlashed = true := by
   exact ⟨h.2.1, h.2.2.2.2⟩
 
+/-- Authorization and trusted-epoch precondition matching `mote_kernel::verifier`.
+    Slashing requires protocol-level authorization (`allowSlash = true`);
+    non-slash transitions require the bond owner's signature (`signer = owner`). -/
+def authorizedLpBondTransition
+    (signer owner : Digest) (trustedEpoch : Nat) (allowSlash : Bool)
+    (prior next : LpBondState) (action : LpBondAction) : Prop :=
+  prior.currentEpoch = trustedEpoch
+  ∧ (match action with
+     | .slash _ => allowSlash = true
+     | _ => signer = owner)
+  ∧ validLpBondTransition prior next action
+
+/-- Unauthorized callers cannot slash an LP bond when `allowSlash = false`. -/
+theorem unauthorized_slash_rejected
+    (signer owner : Digest) (trustedEpoch slashAmount : Nat) (prior next : LpBondState) :
+    ¬ authorizedLpBondTransition signer owner trustedEpoch false prior next (.slash slashAmount) := by
+  intro h
+  have hAllow : false = true := h.2.1
+  cases hAllow
+
+/-- Spoofed `prior.currentEpoch` is rejected against `trustedEpoch`. -/
+theorem spoofed_epoch_rejected
+    (signer owner : Digest) (trustedEpoch : Nat) (allowSlash : Bool)
+    (prior next : LpBondState) (action : LpBondAction)
+    (hNe : prior.currentEpoch ≠ trustedEpoch) :
+    ¬ authorizedLpBondTransition signer owner trustedEpoch allowSlash prior next action :=
+  fun h => hNe h.1
+
 /-- Declared invariant specification for `LpCooldownBond`. -/
 def lpCooldownBondSpec : InvariantSpec LpBondState where
   id := .lpCooldownBond

@@ -13,6 +13,7 @@ COPY storage ./storage
 COPY rpc ./rpc
 COPY cli ./cli
 COPY wasm ./wasm
+COPY invariants ./invariants
 
 RUN cargo build --locked --release --bin mote
 
