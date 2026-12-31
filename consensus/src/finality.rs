@@ -99,6 +99,48 @@ impl FinalityEngine {
             .fold(0u128, |acc, r| acc.saturating_add(r.state.weight(self.kappa)))
     }
 
+    /// Restores the last finalized height across restarts.
+    pub fn set_last_finalized_height(&mut self, height: u64) {
+        self.last_finalized_height = Some(height);
+    }
+
+    /// Credits verified burned base fees `F_i` to a non-slashed Folder.
+    pub fn credit_burned_fee(&mut self, folder_id: &Digest, fee_burned: u128) {
+        if let Some(rec) = self.folders.get_mut(folder_id) {
+            if !rec.state.slashed {
+                rec.state.burned_fee_f = rec.state.burned_fee_f.saturating_add(fee_burned);
+            }
+        }
+    }
+
+    /// Verifies and applies external equivocation evidence against pre-slash total weight.
+    pub fn apply_external_equivocation(
+        &mut self,
+        ev: &EquivocationEvidence,
+    ) -> Result<Option<SlashReport>, FinalityError> {
+        let Some(rec) = self.folders.get(&ev.folder_id) else {
+            return Err(FinalityError::UnknownFolder(ev.folder_id));
+        };
+        let eq_w = rec.state.weight(self.kappa);
+        if eq_w == 0 {
+            return Ok(None);
+        }
+        if ev.verify(&rec.public_key).is_err() {
+            return Ok(None);
+        }
+        let total_w = self.total_weight();
+        if total_w == 0 {
+            return Ok(None);
+        }
+        let Some(rec_mut) = self.folders.get_mut(&ev.folder_id) else {
+            return Err(FinalityError::UnknownFolder(ev.folder_id));
+        };
+        match apply_equivocation_slash(&mut rec_mut.state, eq_w, total_w) {
+            Ok(rep) => Ok(Some(rep)),
+            Err(_) => Ok(None),
+        }
+    }
+
     /// Exports active validator entries for block folding.
     pub fn validator_entries(&self) -> Vec<ValidatorEntry> {
         self.folders
@@ -109,6 +151,11 @@ impl FinalityEngine {
                 weight: r.state.weight(self.kappa),
             })
             .collect()
+    }
+
+    /// Exports a snapshot of all registered folder economic states.
+    pub fn folder_states(&self) -> Vec<FolderState> {
+        self.folders.values().map(|r| r.state).collect()
     }
 
     /// Runs 1-round PQ vote aggregation, automatically detecting & slashing equivocation,

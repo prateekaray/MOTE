@@ -50,6 +50,7 @@ fn main() -> ExitCode {
 
     let result = match args[0].as_str() {
         "init" => cmd_init(&args[1..]),
+        "keygen" => cmd_keygen(&args[1..]),
         "check" => cmd_check(&args[1..]),
         "prove" => cmd_prove(&args[1..]),
         "fold" => cmd_fold(&args[1..]),
@@ -77,11 +78,12 @@ fn print_usage() {
     println!();
     println!("USAGE:");
     println!("  mote init [--out <dir>]");
+    println!("  mote keygen --out <path> [--height <H>]");
     println!("  mote check <file.lean>");
     println!("  mote prove --invariant <token|amm|lp> --witness <json>");
     println!("  mote fold [--blocks <n>] [--txs-per-block <m>]");
     println!("  mote node --help");
-    println!("  mote node --genesis testnet/genesis.json --listen /ip4/127.0.0.1/tcp/9000 --bootnodes <csv> --rpc-port 8545");
+    println!("  mote node --genesis testnet/genesis.json --key-file <path> --listen /ip4/127.0.0.1/tcp/9000 --bootnodes <csv> --rpc-port 8545");
     println!("  mote node --light --bootnodes <multiaddr> [--rpc-port 8546]");
     println!("  mote node --verify-from-genesis [--slots <n>]");
     println!("  mote faucet --rpc http://127.0.0.1:8545 --to <pubkey>");
@@ -95,23 +97,24 @@ fn print_node_help() {
     println!();
     println!("MODES:");
     println!("  --genesis <path>           Load canonical genesis JSON and run a live P2P Folder node");
-    println!("  --light                    Join mid-chain and sync via /mote/sync/v1 (stateless)");
+    println!("  --light                    Join mid-chain and sync sequentially via /mote/sync/v1");
     println!("  --verify-from-genesis      Run the fast in-process multi-slot genesis-to-tip verifier");
     println!();
     println!("NETWORK & RPC FLAGS:");
     println!("  --listen <multiaddr>       Listen address (default: /ip4/127.0.0.1/tcp/9000)");
     println!("  --bootnodes <csv>          Comma-separated bootnode multiaddresses");
+    println!("  --key-file <path>          Persistent 0o600 MSS validator key file (from `mote keygen`)");
     println!("  --rpc-port <port>          Enable HTTP/1.1 + CORS + WebSocket RPC server");
     println!("  --rpc-host <host>          RPC bind host (default: 127.0.0.1)");
     println!("  --data-dir <dir>           Persistent storage directory (default: .mote/testnet-0)");
-    println!("  --folder-id <name>         Folder identity label (folder-1|folder-2|folder-3|chaos)");
+    println!("  --folder-id <name>         Human-readable log label for this node");
     println!("  --slot-ms <ms>             Slot duration in ms (default: 2000)");
     println!("  --slots <n>                Slot count for --verify-from-genesis (or max live slots)");
     println!("  --no-produce               Run as a validating/relaying peer without proposing blocks");
     println!();
     println!("ADVERSARIAL / CHAOS FLAGS:");
-    println!("  --chaos-equivocate         Double-sign height 1 over P2P (triggers correlated slash)");
-    println!("  --chaos-censor             Emit/omit high-fee intent proof (triggers 5% omission slash)");
+    println!("  --chaos-equivocate         Double-sign height 1 with --key-file (triggers correlated slash)");
+    println!("  --chaos-censor             Disabled pending provable receipt/timing (see docs/OMISSION_PROOFS.md)");
 }
 
 fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
@@ -138,6 +141,8 @@ fn has_flag(args: &[String], flag: &str) -> bool {
         "--genesis",
         "--listen",
         "--bootnodes",
+        "--key-file",
+        "--height",
         "--rpc-port",
         "--rpc-host",
         "--data-dir",
@@ -257,6 +262,28 @@ fn http_post_json(rpc_url: &str, path: &str, body: &str) -> Result<(u16, String)
     Ok((status, resp_body.to_string()))
 }
 
+fn cmd_keygen(args: &[String]) -> Result<(), String> {
+    let out_path = PathBuf::from(
+        flag_value(args, "--out").ok_or_else(|| "missing required --out <path>".to_string())?,
+    );
+    let height = flag_value(args, "--height")
+        .unwrap_or("6")
+        .parse::<u8>()
+        .map_err(|_| "invalid --height integer".to_string())?;
+    if height == 0 || height > 12 {
+        return Err("--height must be between 1 and 12".to_string());
+    }
+    let signer = mote_storage::PersistentSigner::create_random(&out_path, height)
+        .map_err(|e| format!("keygen failed: {e}"))?;
+    let pk = signer.public_key();
+    println!("Generated persistent MSS validator keypair (0o600, no secret printed)");
+    println!("  key_file       : {}", out_path.display());
+    println!("  id             : {}", signer.key_hash());
+    println!("  tree_height    : {height} ({} OTS leaves)", signer.remaining_signatures());
+    println!("  public_key_hex : {}", node_runtime::encode_pubkey_hex(&pk));
+    Ok(())
+}
+
 fn cmd_genesis_export(args: &[String]) -> Result<(), String> {
     let out_path = PathBuf::from(flag_value(args, "--out").unwrap_or("testnet/genesis.json"));
     if let Some(parent) = out_path.parent() {
@@ -265,21 +292,7 @@ fn cmd_genesis_export(args: &[String]) -> Result<(), String> {
         }
     }
     let gen = GenesisConfig::default_testnet()?;
-    let json = format!(
-        "{{\n  \"chain_id\": \"{}\",\n  \"version\": \"{}\",\n  \"genesis_state_root\": \"{}\",\n  \"kappa\": {},\n  \"epoch_length_slots\": {},\n  \"lp_cooldown_epochs\": {},\n  \"faucet_tmote_amount\": {},\n  \"faucet_lp_amount\": {},\n  \"faucet_cooldown_secs\": {},\n  \"whitelisted_invariants\": {{\n    \"TokenConservation\": \"{}\",\n    \"AmmConstantProduct\": \"{}\",\n    \"LpCooldownBond\": \"{}\"\n  }},\n  \"bootnodes\": [\n    \"/dns4/folder-1/tcp/9000\",\n    \"/dns4/folder-2/tcp/9001\",\n    \"/dns4/folder-3/tcp/9002\"\n  ]\n}}\n",
-        escape_json(&gen.chain_id),
-        escape_json(&gen.version),
-        gen.genesis_state_root,
-        gen.kappa,
-        gen.epoch_length_slots,
-        gen.lp_cooldown_epochs,
-        gen.faucet_tmote_amount,
-        gen.faucet_lp_amount,
-        gen.faucet_cooldown_secs,
-        InvariantId::TokenConservation.digest(),
-        InvariantId::AmmConstantProduct.digest(),
-        InvariantId::LpCooldownBond.digest(),
-    );
+    let json = gen.to_json();
     fs::write(&out_path, json).map_err(|e| format!("failed writing {}: {e}", out_path.display()))?;
     println!("Wrote canonical genesis config to {}", out_path.display());
     println!("  chain_id           : {}", gen.chain_id);
@@ -1244,6 +1257,7 @@ fn cmd_node(args: &[String]) -> Result<(), String> {
     };
     let rpc_host = flag_value(args, "--rpc-host").unwrap_or("127.0.0.1").to_string();
     let data_dir = PathBuf::from(flag_value(args, "--data-dir").unwrap_or(".mote/testnet-0"));
+    let key_file = flag_value(args, "--key-file").map(PathBuf::from);
     let folder_name = flag_value(args, "--folder-id")
         .unwrap_or(if light_mode { "light-node" } else { "folder-1" })
         .to_string();
@@ -1266,6 +1280,7 @@ fn cmd_node(args: &[String]) -> Result<(), String> {
         rpc_port,
         rpc_host,
         data_dir,
+        key_file,
         light_mode,
         folder_name: folder_name.clone(),
         slot_interval_ms,

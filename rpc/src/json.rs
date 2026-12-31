@@ -42,6 +42,25 @@ impl JsonValue {
         }
     }
 
+    /// Reads a required `u64` field.
+    pub fn get_u64(&self, key: &str) -> Result<u64, String> {
+        let obj = self.as_object()?;
+        match obj.get(key) {
+            Some(Self::Number(s)) | Some(Self::Str(s)) if is_strict_uint(s) => s
+                .parse::<u64>()
+                .map_err(|_| format!("field '{key}' must be a u64")),
+            _ => Err(format!("field '{key}' must be an unsigned integer")),
+        }
+    }
+
+    /// Extracts a string slice from a JSON string value.
+    pub fn as_str(&self) -> Result<&str, String> {
+        match self {
+            Self::Str(s) => Ok(s.as_str()),
+            _ => Err("expected JSON string".to_string()),
+        }
+    }
+
     /// Reads an optional `u128` field with a default.
     pub fn get_u128_or(&self, key: &str, default: u128) -> Result<u128, String> {
         let obj = self.as_object()?;

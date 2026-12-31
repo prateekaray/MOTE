@@ -940,15 +940,19 @@ impl P2pNode {
             .unwrap_or_default()
     }
 
-    /// Performs a direct `/mote/sync/v1` request-response handshake against `peer_addr`,
+    /// Performs a direct `/mote/sync/v1` (v2) request-response handshake against `peer_addr`,
     /// returning `(SyncResponse, verify_time_ms)`.
     ///
-    /// Authenticates the remote peer using PQ WOTS+/MSS handshake signatures and verifies
-    /// any returned `BlockProof` against `genesis_hash` and `committee` before returning.
+    /// Authenticates the remote peer using PQ WOTS+/MSS handshake signatures and sequentially
+    /// verifies every returned `BlockProof` against `genesis_hash`, exact `expected_prev`
+    /// linkage, and `committee` before returning. Callers must additionally re-verify every
+    /// transaction inside each block against local state before applying atomically.
     pub fn sync_from_peer<B: ProofBackend>(
         &self,
         peer_addr: &Multiaddr,
         genesis_hash: Digest,
+        from_height: u64,
+        expected_prev: Option<(u64, Digest, Digest)>,
         committee: &[CommitteeMember],
         backend: &B,
     ) -> Result<(SyncResponse, f64), NetworkError> {
@@ -1011,14 +1015,15 @@ impl P2pNode {
             .map_err(|e| NetworkError::HandshakeRejected(format!("sync sign failed: {e}")))?;
         write_raw_frame(&mut stream, CH_HANDSHAKE_ACK, &encode_handshake_ack(&init_sig))?;
 
-        // Send /mote/sync/v1 request.
+        // Send v2 /mote/sync/v1 request.
         let req = SyncRequest {
             chain_id: self.shared.chain_id.clone(),
             genesis_hash,
+            from_height,
         };
         write_raw_frame(&mut stream, CH_SYNC_REQ, &req.encode())?;
 
-        // Read /mote/sync/v1 response (skipping any interleaved CH_GOSSIP broadcasts).
+        // Read v2 /mote/sync/v1 response (skipping any interleaved CH_GOSSIP broadcasts).
         let sync_deadline = Instant::now() + Duration::from_secs(5);
         let resp_payload = loop {
             let now = Instant::now();
@@ -1053,22 +1058,42 @@ impl P2pNode {
         }
 
         let verify_start = Instant::now();
-        if let Some(bp) = &resp.latest_block_proof {
-            verify_block_proof(bp, &genesis_hash, None, committee, backend)
+        let mut link = expected_prev;
+        let mut next_h = from_height;
+        for (bp, txs) in &resp.blocks {
+            if bp.height != next_h {
+                return Err(NetworkError::SyncVerificationFailed(format!(
+                    "expected block height {next_h}, got {}",
+                    bp.height
+                )));
+            }
+            let prev_ref = link.as_ref().map(|(h, sr, ph)| (*h, sr, ph));
+            verify_block_proof(bp, &genesis_hash, prev_ref, committee, backend)
                 .map_err(|e| NetworkError::SyncVerificationFailed(e.to_string()))?;
-            if bp.state_root != resp.state_root {
+            if bp.block_txs != txs.len() as u64 {
                 return Err(NetworkError::SyncVerificationFailed(
-                    "block_proof state_root != response state_root".to_string(),
+                    "block_txs does not match supplied transaction count".to_string(),
                 ));
             }
-            if bp.height.checked_add(1) != Some(resp.slot) {
+            link = Some((bp.height, bp.state_root, bp.proof_hash()));
+            next_h = next_h
+                .checked_add(1)
+                .ok_or_else(|| NetworkError::SyncVerificationFailed("height overflow".to_string()))?;
+        }
+        if let Some((last_bp, _)) = resp.blocks.last() {
+            if last_bp.state_root != resp.state_root {
                 return Err(NetworkError::SyncVerificationFailed(
-                    "block_proof height + 1 != response slot".to_string(),
+                    "tip block state_root != response state_root".to_string(),
                 ));
             }
-        } else if resp.slot != 0 || resp.epoch != 0 || resp.state_root != genesis_hash {
+            if last_bp.height.checked_add(1) != Some(resp.slot) {
+                return Err(NetworkError::SyncVerificationFailed(
+                    "tip block height + 1 != response slot".to_string(),
+                ));
+            }
+        } else if from_height == 0 && (resp.slot != 0 || resp.epoch != 0 || resp.state_root != genesis_hash) {
             return Err(NetworkError::SyncVerificationFailed(
-                "non-genesis sync response missing BlockProof".to_string(),
+                "non-genesis sync response missing sequential blocks".to_string(),
             ));
         }
         let verify_ms = verify_start.elapsed().as_secs_f64() * 1000.0;
@@ -1290,7 +1315,7 @@ mod tests {
             genesis_root,
             None,
             &mut store,
-            &[tx],
+            std::slice::from_ref(&tx),
             &validators,
             &backend,
             |h, bh, sr| {
@@ -1321,7 +1346,7 @@ mod tests {
                 slot: 1,
                 epoch: 0,
                 state_root: block.state_root,
-                latest_block_proof: Some(block.clone()),
+                blocks: vec![(block.clone(), vec![tx])],
                 peer_count: 1,
                 finality_ms: 12,
             },
@@ -1337,27 +1362,59 @@ mod tests {
         .unwrap();
 
         let (resp, verify_ms) = light
-            .sync_from_peer(folder.listen_multiaddr(), genesis_root, &validators, &backend)
+            .sync_from_peer(
+                folder.listen_multiaddr(),
+                genesis_root,
+                0,
+                None,
+                &validators,
+                &backend,
+            )
             .unwrap();
         assert_eq!(resp.slot, 1);
         assert_eq!(resp.state_root, block.state_root);
-        assert!(resp.latest_block_proof.is_some());
+        assert_eq!(resp.blocks.len(), 1);
         assert!(verify_ms < 1000.0);
 
         // Wrong genesis hash must be rejected!
         let bad_gen = domain_hash(b"BAD", &[b"genesis"]);
         assert!(light
-            .sync_from_peer(folder.listen_multiaddr(), bad_gen, &validators, &backend)
+            .sync_from_peer(
+                folder.listen_multiaddr(),
+                bad_gen,
+                0,
+                None,
+                &validators,
+                &backend
+            )
             .is_err());
         // Wrong committee must be rejected!
         assert!(light
-            .sync_from_peer(folder.listen_multiaddr(), genesis_root, &[], &backend)
+            .sync_from_peer(
+                folder.listen_multiaddr(),
+                genesis_root,
+                0,
+                None,
+                &[],
+                &backend
+            )
+            .is_err());
+        // Wrong expected_prev height/parent must be rejected!
+        assert!(light
+            .sync_from_peer(
+                folder.listen_multiaddr(),
+                genesis_root,
+                0,
+                Some((0, domain_hash(b"WRONG", &[b"p"]), Digest::ZERO)),
+                &validators,
+                &backend
+            )
             .is_err());
         // Wrong pinned /p2p/ id must be rejected!
         let mut wrong_pin = folder.listen_multiaddr().clone();
         wrong_pin.peer_id = Some(domain_hash(b"WRONG", &[b"pin"]).to_hex());
         assert!(light
-            .sync_from_peer(&wrong_pin, genesis_root, &validators, &backend)
+            .sync_from_peer(&wrong_pin, genesis_root, 0, None, &validators, &backend)
             .is_err());
 
         folder.shutdown();

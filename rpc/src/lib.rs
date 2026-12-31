@@ -615,11 +615,24 @@ fn handle_http_client(
                 }
             }
         }
-        ("POST", "/intent") | ("POST", "/bond") => {
+        ("POST", "/intent") => match parse_json(&body) {
+            Ok(val) => {
+                let (code, resp) = handler.submit_intent(&val);
+                send_http_response(&mut stream, code, &resp);
+            }
+            Err(e) => {
+                send_http_response(
+                    &mut stream,
+                    400,
+                    &format!("{{\"error\":\"{}\"}}", escape_json(&e)),
+                );
+            }
+        },
+        ("POST", "/bond") => {
             send_http_response(
                 &mut stream,
                 501,
-                "{\"error\":\"endpoint disabled: authentication not yet implemented\"}",
+                "{\"error\":\"endpoint disabled: bonding requires a locked owned asset\"}",
             );
         }
         ("POST", "/faucet") => match parse_json(&body) {
@@ -699,8 +712,11 @@ mod tests {
             }
         }
 
-        fn submit_intent(&self, _body: &JsonValue) -> (u16, String) {
-            (200, "{\"accepted\":true,\"path\":\"causal\"}".to_string())
+        fn submit_intent(&self, body: &JsonValue) -> (u16, String) {
+            match body.get_str("transition_hex") {
+                Ok(h) if !h.trim().is_empty() => (200, "{\"accepted\":true}".to_string()),
+                _ => (400, "{\"error\":\"missing v2 transition_hex\"}".to_string()),
+            }
         }
 
         fn request_faucet(&self, recipient: &str) -> (u16, String) {
@@ -851,8 +867,8 @@ mod tests {
         );
         let r_intent = raw_http(addr, &intent_req);
         assert!(
-            r_intent.contains("501 Not Implemented"),
-            "expected /intent to be disabled with 501, got: {r_intent}"
+            r_intent.contains("400 Bad Request"),
+            "expected sender-only /intent to be rejected with 400, got: {r_intent}"
         );
 
         let bond_body = "{\"amount\":999999,\"folder\":\"folder-1\"}";

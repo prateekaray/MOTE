@@ -24,9 +24,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use mote_consensus::weights::FolderState;
 use mote_kernel::codec::{CodecError, Decoder, Encoder, MAX_CODEC_VEC_LEN};
 use mote_kernel::hash::{blake3_hash, ct_eq, Digest, Nullifier, StateObject};
-use mote_kernel::verifier::BlockProof;
+use mote_kernel::pq_sig::{os_random_seed_32, PqKeypair, PqPublicKey, PqSignature};
+use mote_kernel::verifier::{BlockProof, TransitionProof};
 
-const SNAPSHOT_MAGIC: &[u8; 8] = b"MOTE_DB2";
+const SNAPSHOT_MAGIC: &[u8; 8] = b"MOTE_DB3";
+const SNAPSHOT_VERSION: u32 = 3;
+const KEY_MAGIC: &[u8; 8] = b"MOTE_KY1";
 const MAX_STORAGE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 const WAL_TAG_META: u8 = 1;
 const WAL_TAG_BLOCK: u8 = 2;
@@ -35,9 +38,13 @@ const WAL_TAG_WITNESS: u8 = 4;
 const WAL_TAG_FOLDER: u8 = 5;
 const WAL_TAG_FAUCET: u8 = 6;
 const WAL_TAG_SUMMARY: u8 = 7;
+const WAL_TAG_EQUIVOCATION: u8 = 8;
+const WAL_TAG_RECENT_BLOCK: u8 = 9;
 
 /// Maximum number of recent slot proof summaries retained for `GET /proof/:slot`.
 pub const MAX_RETAINED_SUMMARIES: usize = 64;
+/// Maximum number of recent finalized `(BlockProof, Vec<TransitionProof>)` retained for catch-up sync.
+pub const MAX_RETAINED_BLOCKS: usize = 64;
 
 /// Core persisted node metadata.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -271,6 +278,8 @@ struct DbState {
     witnesses: BTreeMap<u64, StateObject>,
     folders: BTreeMap<Digest, PersistedFolderRecord>,
     faucet: BTreeMap<String, FaucetRecord>,
+    seen_equivocations: BTreeSet<(u64, Digest)>,
+    recent_blocks: BTreeMap<u64, (BlockProof, Vec<TransitionProof>)>,
 }
 
 impl DbState {
@@ -283,6 +292,8 @@ impl DbState {
             witnesses: BTreeMap::new(),
             folders: BTreeMap::new(),
             faucet: BTreeMap::new(),
+            seen_equivocations: BTreeSet::new(),
+            recent_blocks: BTreeMap::new(),
         }
     }
 
@@ -320,11 +331,24 @@ impl DbState {
             enc.write_u128(rec.lp_bond_balance);
             enc.write_u64(rec.last_claim_unix);
         }
+        enc.write_u32(self.seen_equivocations.len() as u32);
+        for &(h, fid) in &self.seen_equivocations {
+            enc.write_u64(h);
+            enc.write_digest(&fid);
+        }
+        enc.write_u32(self.recent_blocks.len() as u32);
+        for (bp, txs) in self.recent_blocks.values() {
+            enc.write_block_proof(bp);
+            enc.write_u32(txs.len() as u32);
+            for tx in txs {
+                enc.write_transition_proof(tx);
+            }
+        }
         let body = enc.finish();
         let checksum = blake3_hash(&body);
         let mut file_bytes = Vec::with_capacity(8 + 4 + body.len() + 32);
         file_bytes.extend_from_slice(SNAPSHOT_MAGIC);
-        file_bytes.extend_from_slice(&2u32.to_le_bytes());
+        file_bytes.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
         file_bytes.extend_from_slice(&body);
         file_bytes.extend_from_slice(checksum.as_bytes());
         file_bytes
@@ -338,7 +362,7 @@ impl DbState {
             return Err(StorageError::CorruptedSnapshot("invalid magic header"));
         }
         let version = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
-        if version != 2 {
+        if version != SNAPSHOT_VERSION {
             return Err(StorageError::CorruptedSnapshot("unsupported schema version"));
         }
         let body_end = bytes.len() - 32;
@@ -391,6 +415,36 @@ impl DbState {
             };
             faucet.insert(addr, rec);
         }
+        let eq_len = read_bounded_len(&mut dec, "equivocations")?;
+        let mut seen_equivocations = BTreeSet::new();
+        for _ in 0..eq_len {
+            let h = dec.read_u64()?;
+            let fid = dec.read_digest()?;
+            seen_equivocations.insert((h, fid));
+        }
+        let rb_len = dec.read_u32()? as usize;
+        if rb_len > MAX_RETAINED_BLOCKS {
+            return Err(StorageError::Codec(CodecError::LengthLimitExceeded(
+                "recent_blocks",
+                rb_len,
+            )));
+        }
+        let mut recent_blocks = BTreeMap::new();
+        for _ in 0..rb_len {
+            let bp = dec.read_block_proof()?;
+            let tx_len = dec.read_u32()? as usize;
+            if tx_len > 64 {
+                return Err(StorageError::Codec(CodecError::LengthLimitExceeded(
+                    "recent_block_txs",
+                    tx_len,
+                )));
+            }
+            let mut txs = Vec::with_capacity(tx_len);
+            for _ in 0..tx_len {
+                txs.push(dec.read_transition_proof()?);
+            }
+            recent_blocks.insert(bp.height, (bp, txs));
+        }
         dec.ensure_finished()?;
         Ok(Self {
             meta,
@@ -400,6 +454,8 @@ impl DbState {
             witnesses,
             folders,
             faucet,
+            seen_equivocations,
+            recent_blocks,
         })
     }
 
@@ -439,6 +495,31 @@ impl DbState {
                 while self.summaries.len() > MAX_RETAINED_SUMMARIES {
                     if let Some(&oldest) = self.summaries.keys().next() {
                         self.summaries.remove(&oldest);
+                    }
+                }
+            }
+            WAL_TAG_EQUIVOCATION => {
+                let h = dec.read_u64()?;
+                let fid = dec.read_digest()?;
+                self.seen_equivocations.insert((h, fid));
+            }
+            WAL_TAG_RECENT_BLOCK => {
+                let bp = dec.read_block_proof()?;
+                let tx_len = dec.read_u32()? as usize;
+                if tx_len > 64 {
+                    return Err(StorageError::Codec(CodecError::LengthLimitExceeded(
+                        "recent_block_txs",
+                        tx_len,
+                    )));
+                }
+                let mut txs = Vec::with_capacity(tx_len);
+                for _ in 0..tx_len {
+                    txs.push(dec.read_transition_proof()?);
+                }
+                self.recent_blocks.insert(bp.height, (bp, txs));
+                while self.recent_blocks.len() > MAX_RETAINED_BLOCKS {
+                    if let Some(&oldest) = self.recent_blocks.keys().next() {
+                        self.recent_blocks.remove(&oldest);
                     }
                 }
             }
@@ -737,6 +818,82 @@ impl MoteStore {
         Ok(())
     }
 
+    /// Records an `(height, folder_id)` equivocation event durably for replay-safe slashing.
+    /// Returns `true` if newly inserted or `false` if already recorded.
+    pub fn put_equivocation(&mut self, height: u64, folder_id: Digest) -> Result<bool, StorageError> {
+        if self.state.seen_equivocations.contains(&(height, folder_id)) {
+            return Ok(false);
+        }
+        if self.state.seen_equivocations.len() >= MAX_CODEC_VEC_LEN * 4 {
+            return Err(StorageError::CorruptedSnapshot("equivocation table limit reached"));
+        }
+        let mut enc = Encoder::new();
+        enc.write_u64(height);
+        enc.write_digest(&folder_id);
+        self.append_wal(WAL_TAG_EQUIVOCATION, &enc.finish())?;
+        self.state.seen_equivocations.insert((height, folder_id));
+        self.maybe_checkpoint()?;
+        Ok(true)
+    }
+
+    /// Checks whether an equivocation for `(height, folder_id)` has already been slashed.
+    pub fn has_equivocation(&self, height: u64, folder_id: &Digest) -> bool {
+        self.state.seen_equivocations.contains(&(height, *folder_id))
+    }
+
+    /// Returns all persisted `(height, folder_id)` equivocation records.
+    pub fn seen_equivocations(&self) -> &BTreeSet<(u64, Digest)> {
+        &self.state.seen_equivocations
+    }
+
+    /// Retains a finalized block and its full v2 transactions in the bounded catch-up ring buffer.
+    pub fn put_recent_block(
+        &mut self,
+        proof: BlockProof,
+        txs: Vec<TransitionProof>,
+    ) -> Result<(), StorageError> {
+        if txs.len() > 64 {
+            return Err(StorageError::Codec(CodecError::LengthLimitExceeded(
+                "recent_block_txs",
+                txs.len(),
+            )));
+        }
+        let mut enc = Encoder::new();
+        enc.write_block_proof(&proof);
+        enc.write_u32(txs.len() as u32);
+        for tx in &txs {
+            enc.write_transition_proof(tx);
+        }
+        self.append_wal(WAL_TAG_RECENT_BLOCK, &enc.finish())?;
+        self.state.recent_blocks.insert(proof.height, (proof, txs));
+        while self.state.recent_blocks.len() > MAX_RETAINED_BLOCKS {
+            if let Some(&oldest) = self.state.recent_blocks.keys().next() {
+                self.state.recent_blocks.remove(&oldest);
+            }
+        }
+        self.maybe_checkpoint()?;
+        Ok(())
+    }
+
+    /// Returns sequential `(BlockProof, Vec<TransitionProof>)` starting at `from_height`.
+    pub fn recent_blocks_from(&self, from_height: u64) -> Vec<(BlockProof, Vec<TransitionProof>)> {
+        self.state
+            .recent_blocks
+            .range(from_height..)
+            .map(|(_, v)| v.clone())
+            .collect()
+    }
+
+    /// Returns all cached `StateObject` entries (`leaf_index -> StateObject`).
+    pub fn witnesses(&self) -> &BTreeMap<u64, StateObject> {
+        &self.state.witnesses
+    }
+
+    /// Returns all recorded spent nullifiers.
+    pub fn nullifiers(&self) -> &BTreeSet<Nullifier> {
+        &self.state.nullifiers
+    }
+
     /// Total number of recorded causal nullifiers.
     pub fn nullifier_count(&self) -> usize {
         self.state.nullifiers.len()
@@ -747,6 +904,187 @@ impl MoteStore {
         let s = fs::metadata(&self.snapshot_path).map(|m| m.len()).unwrap_or(0);
         let w = fs::metadata(&self.wal_path).map(|m| m.len()).unwrap_or(0);
         s + w
+    }
+}
+
+/// Crash-safe persistent MSS validator signer (`0o600`, `O_NOFOLLOW`, atomic tmp+fsync+rename).
+///
+/// Always persists the incremented `next_leaf` counter durably to disk **before** returning
+/// any WOTS+/MSS signature so restarts or crashes can never reuse a one-time key leaf.
+pub struct PersistentSigner {
+    path: PathBuf,
+    seed: [u8; 32],
+    height: u8,
+    kp: PqKeypair,
+}
+
+impl Drop for PersistentSigner {
+    fn drop(&mut self) {
+        self.seed.fill(0);
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        let _ = core::hint::black_box(&self.seed);
+    }
+}
+
+fn write_key_file_atomic(
+    path: &Path,
+    height: u8,
+    next_leaf: u32,
+    seed: &[u8; 32],
+) -> Result<(), StorageError> {
+    static KEY_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let mut body = Vec::with_capacity(1 + 4 + 32);
+    body.push(height);
+    body.extend_from_slice(&next_leaf.to_le_bytes());
+    body.extend_from_slice(seed);
+    let cksum = blake3_hash(&body);
+
+    let mut out = Vec::with_capacity(8 + 4 + body.len() + 32);
+    out.extend_from_slice(KEY_MAGIC);
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&body);
+    out.extend_from_slice(cksum.as_bytes());
+
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent).map_err(|e| StorageError::Io(e.to_string()))?;
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = KEY_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = parent.join(format!(".mote_key.tmp.{}.{nanos}.{seq}", std::process::id()));
+    {
+        let mut f = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+            .map_err(|e| StorageError::Io(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        }
+        if let Err(e) = f.write_all(&out).and_then(|()| f.sync_all()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(StorageError::Io(e.to_string()));
+        }
+    }
+    fs::rename(&tmp, path).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        StorageError::Io(e.to_string())
+    })?;
+    File::open(parent)
+        .and_then(|d| d.sync_all())
+        .map_err(|e| StorageError::Io(e.to_string()))?;
+    Ok(())
+}
+
+impl PersistentSigner {
+    /// Generates a new OS-random MSS validator keypair and persists it durably at `path` (`0o600`).
+    pub fn create_random(path: impl AsRef<Path>, height: u8) -> Result<Self, StorageError> {
+        let path = path.as_ref().to_path_buf();
+        if fs::symlink_metadata(&path).is_ok() {
+            return Err(StorageError::Io(format!(
+                "refusing to overwrite existing key file {}",
+                path.display()
+            )));
+        }
+        let seed = os_random_seed_32().map_err(|e| StorageError::Io(e.to_string()))?;
+        let kp = PqKeypair::from_seed_at_leaf(seed, height, 0)
+            .map_err(|e| StorageError::Io(e.to_string()))?;
+        write_key_file_atomic(&path, height, 0, &seed)?;
+        Ok(Self {
+            path,
+            seed,
+            height,
+            kp,
+        })
+    }
+
+    /// Loads an existing persisted MSS validator keypair (rejecting symlinks and corruption).
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, StorageError> {
+        let path = path.as_ref().to_path_buf();
+        let lmeta = fs::symlink_metadata(&path).map_err(|e| StorageError::Io(e.to_string()))?;
+        if !lmeta.file_type().is_file() {
+            return Err(StorageError::CorruptedSnapshot("key file is not a regular file"));
+        }
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            #[cfg(target_arch = "aarch64")]
+            const O_NOFOLLOW: i32 = 0x8000;
+            #[cfg(not(target_arch = "aarch64"))]
+            const O_NOFOLLOW: i32 = 0x20000;
+            const O_NONBLOCK: i32 = 0x800;
+            opts.custom_flags(O_NOFOLLOW | O_NONBLOCK);
+        }
+        let f = opts.open(&path).map_err(|e| StorageError::Io(e.to_string()))?;
+        let mut bytes = Vec::new();
+        f.take(256)
+            .read_to_end(&mut bytes)
+            .map_err(|e| StorageError::Io(e.to_string()))?;
+        if bytes.len() != 8 + 4 + 1 + 4 + 32 + 32 {
+            return Err(StorageError::CorruptedSnapshot("invalid key file length"));
+        }
+        if &bytes[0..8] != KEY_MAGIC {
+            return Err(StorageError::CorruptedSnapshot("invalid key file magic"));
+        }
+        let ver = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+        if ver != 1 {
+            return Err(StorageError::CorruptedSnapshot("unsupported key file version"));
+        }
+        let body = &bytes[12..49];
+        let cksum = &bytes[49..81];
+        if !ct_eq(blake3_hash(body).as_bytes(), cksum) {
+            return Err(StorageError::CorruptedSnapshot("key file checksum mismatch"));
+        }
+        let height = body[0];
+        let next_leaf = u32::from_le_bytes([body[1], body[2], body[3], body[4]]);
+        let mut seed = [0u8; 32];
+        seed.copy_from_slice(&body[5..37]);
+        let kp = PqKeypair::from_seed_at_leaf(seed, height, next_leaf)
+            .map_err(|e| StorageError::Io(e.to_string()))?;
+        Ok(Self {
+            path,
+            seed,
+            height,
+            kp,
+        })
+    }
+
+    /// Returns the public key.
+    pub fn public_key(&self) -> PqPublicKey {
+        self.kp.public_key()
+    }
+
+    /// Returns the validator identifier (`public_key.key_hash()`).
+    pub fn key_hash(&self) -> Digest {
+        self.kp.key_hash()
+    }
+
+    /// Returns the next unused MSS leaf index.
+    pub fn next_leaf(&self) -> u32 {
+        self.kp.next_leaf()
+    }
+
+    /// Returns the number of remaining one-time signatures.
+    pub fn remaining_signatures(&self) -> u32 {
+        self.kp.remaining_signatures()
+    }
+
+    /// Persists the incremented `next_leaf` durably **before** releasing the PQ signature.
+    pub fn sign(&mut self, msg: &Digest) -> Result<PqSignature, StorageError> {
+        let path = self.path.clone();
+        let height = self.height;
+        let seed = self.seed;
+        self.kp
+            .sign_with_persist(msg, |new_next_leaf| {
+                write_key_file_atomic(&path, height, new_next_leaf, &seed)
+                    .map_err(|e| e.to_string())
+            })
+            .map_err(|e| StorageError::Io(e.to_string()))
     }
 }
 
@@ -1069,6 +1407,45 @@ mod tests {
         }
         assert_eq!(reopened.get_faucet_record("expired-user").last_claim_unix, 0);
         assert_eq!(reopened.get_faucet_record("active-user").last_claim_unix, 10_000);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn persistent_signer_advances_leaf_across_restart_and_equivocation_persists() {
+        let dir = temp_dir("signer_eq");
+        let key_path = dir.join("validator_key.bin");
+        let mut s1 = PersistentSigner::create_random(&key_path, 3).unwrap();
+        let pk = s1.public_key();
+        // Refusing to overwrite existing key file prevents accidental key destruction.
+        assert!(PersistentSigner::create_random(&key_path, 3).is_err());
+        let m1 = domain_hash(b"MSG", &[b"1"]);
+        let sig1 = s1.sign(&m1).unwrap();
+        assert_eq!(sig1.leaf_index, 0);
+        assert_eq!(s1.next_leaf(), 1);
+        assert!(pk.verify(&m1, &sig1).is_ok());
+        drop(s1);
+
+        // Reopening must resume strictly at leaf 1 (never reuse leaf 0).
+        let mut s2 = PersistentSigner::open(&key_path).unwrap();
+        assert_eq!(s2.public_key(), pk);
+        assert_eq!(s2.next_leaf(), 1);
+        let m2 = domain_hash(b"MSG", &[b"2"]);
+        let sig2 = s2.sign(&m2).unwrap();
+        assert_eq!(sig2.leaf_index, 1);
+        assert!(pk.verify(&m2, &sig2).is_ok());
+
+        // Equivocation replay-safety marker persists across reopen.
+        let meta = ChainMeta::genesis("mote-testnet-0", domain_hash(b"G", &[b"eq"]));
+        let fid = domain_hash(b"F", &[b"1"]);
+        {
+            let mut store = MoteStore::open(&dir, meta.clone()).unwrap();
+            assert!(store.put_equivocation(3, fid).unwrap());
+            assert!(!store.put_equivocation(3, fid).unwrap());
+        }
+        let reopened = MoteStore::open(&dir, meta).unwrap();
+        assert!(reopened.has_equivocation(3, &fid));
+        assert!(!reopened.has_equivocation(4, &fid));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

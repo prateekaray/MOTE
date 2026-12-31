@@ -142,44 +142,121 @@ impl IntentMessage {
     }
 }
 
-/// Payload carried on `/mote/blocks/v1`.
+/// Maximum transitions carried inside a single v2 block proposal or finalized block message.
+pub const MAX_BLOCK_TXS: usize = 64;
+/// Maximum blocks returned inside a single v2 `/mote/sync/v1` catch-up response.
+pub const MAX_SYNC_BLOCKS: usize = 64;
+
+/// Payload carried on `/mote/blocks/v1` (wire version 2).
 #[derive(Clone, Debug)]
-pub struct BlockMessage {
-    /// Finalized slot height.
-    pub slot: u64,
-    /// Protocol epoch containing `slot`.
-    pub epoch: u64,
-    /// Measured finality latency in milliseconds.
-    pub finality_ms: u64,
-    /// Constant-size folded `BlockProof`.
-    pub block_proof: BlockProof,
+pub enum BlockMessage {
+    /// Leader proposal awaiting independent validation and 1-round PQ votes from committee members.
+    Proposal {
+        /// Proposed block height (`0` at genesis).
+        height: u64,
+        /// Expected parent `StateRoot`.
+        prev_state_root: Digest,
+        /// Expected parent `BlockProof::proof_hash()` (`Digest::ZERO` at height `0`).
+        prev_block_proof_hash: Digest,
+        /// Verified client-side v2 transactions included in this block.
+        transactions: Vec<TransitionProof>,
+    },
+    /// Finalized block carrying its committee-verified `BlockProof` and full transactions for replay.
+    Finalized {
+        /// Finalized slot height (`height + 1`).
+        slot: u64,
+        /// Protocol epoch containing `slot`.
+        epoch: u64,
+        /// Measured finality latency in milliseconds.
+        finality_ms: u64,
+        /// Constant-size folded `BlockProof`.
+        block_proof: Box<BlockProof>,
+        /// Full v2 transactions so peers verify and apply state atomically.
+        transactions: Vec<TransitionProof>,
+    },
+}
+
+fn write_tx_vec(enc: &mut Encoder, txs: &[TransitionProof]) {
+    enc.write_u32(txs.len() as u32);
+    for tx in txs {
+        enc.write_transition_proof(tx);
+    }
+}
+
+fn read_tx_vec(dec: &mut Decoder<'_>) -> Result<Vec<TransitionProof>, CodecError> {
+    let n = dec.read_u32()? as usize;
+    if n > MAX_BLOCK_TXS {
+        return Err(CodecError::LengthLimitExceeded("block_transactions", n));
+    }
+    let mut txs = Vec::with_capacity(n);
+    for _ in 0..n {
+        txs.push(dec.read_transition_proof()?);
+    }
+    Ok(txs)
 }
 
 impl BlockMessage {
-    /// Encodes the block message.
+    /// Encodes the v2 block message.
     pub fn encode(&self) -> Vec<u8> {
         let mut enc = Encoder::new();
-        enc.write_u64(self.slot);
-        enc.write_u64(self.epoch);
-        enc.write_u64(self.finality_ms);
-        enc.write_block_proof(&self.block_proof);
+        enc.write_u8(2);
+        match self {
+            Self::Proposal {
+                height,
+                prev_state_root,
+                prev_block_proof_hash,
+                transactions,
+            } => {
+                enc.write_u8(1);
+                enc.write_u64(*height);
+                enc.write_digest(prev_state_root);
+                enc.write_digest(prev_block_proof_hash);
+                write_tx_vec(&mut enc, transactions);
+            }
+            Self::Finalized {
+                slot,
+                epoch,
+                finality_ms,
+                block_proof,
+                transactions,
+            } => {
+                enc.write_u8(2);
+                enc.write_u64(*slot);
+                enc.write_u64(*epoch);
+                enc.write_u64(*finality_ms);
+                enc.write_block_proof(block_proof);
+                write_tx_vec(&mut enc, transactions);
+            }
+        }
         enc.finish()
     }
 
-    /// Decodes a block message strictly.
+    /// Decodes a v2 block message strictly.
     pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
         let mut dec = Decoder::new(bytes);
-        let slot = dec.read_u64()?;
-        let epoch = dec.read_u64()?;
-        let finality_ms = dec.read_u64()?;
-        let block_proof = dec.read_block_proof()?;
+        let ver = dec.read_u8()?;
+        if ver != 2 {
+            return Err(CodecError::InvalidTag("BlockMessage_version", u32::from(ver)));
+        }
+        let tag = dec.read_u8()?;
+        let msg = match tag {
+            1 => Self::Proposal {
+                height: dec.read_u64()?,
+                prev_state_root: dec.read_digest()?,
+                prev_block_proof_hash: dec.read_digest()?,
+                transactions: read_tx_vec(&mut dec)?,
+            },
+            2 => Self::Finalized {
+                slot: dec.read_u64()?,
+                epoch: dec.read_u64()?,
+                finality_ms: dec.read_u64()?,
+                block_proof: Box::new(dec.read_block_proof()?),
+                transactions: read_tx_vec(&mut dec)?,
+            },
+            other => return Err(CodecError::InvalidTag("BlockMessage", u32::from(other))),
+        };
         dec.ensure_finished()?;
-        Ok(Self {
-            slot,
-            epoch,
-            finality_ms,
-            block_proof,
-        })
+        Ok(msg)
     }
 }
 
@@ -399,38 +476,49 @@ impl GossipFrame {
     }
 }
 
-/// Request sent on `/mote/sync/v1` by a newly joining stateless node.
+/// Request sent on `/mote/sync/v1` (wire version 2) by a joining or catching-up node.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SyncRequest {
     /// Chain identifier (e.g., `"mote-testnet-0"`).
     pub chain_id: String,
     /// Expected genesis `StateRoot` digest.
     pub genesis_hash: Digest,
+    /// Next block height the requester needs (`0` when syncing from genesis).
+    pub from_height: u64,
 }
 
 impl SyncRequest {
-    /// Encodes the sync request.
+    /// Encodes the v2 sync request.
     pub fn encode(&self) -> Vec<u8> {
         let mut enc = Encoder::new();
+        enc.write_u8(2);
         enc.write_str(&self.chain_id);
         enc.write_digest(&self.genesis_hash);
+        enc.write_u64(self.from_height);
         enc.finish()
     }
 
-    /// Decodes a sync request.
+    /// Decodes a v2 sync request.
     pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
         let mut dec = Decoder::new(bytes);
+        let ver = dec.read_u8()?;
+        if ver != 2 {
+            return Err(CodecError::InvalidTag("SyncRequest_version", u32::from(ver)));
+        }
         let chain_id = dec.read_str()?;
         let genesis_hash = dec.read_digest()?;
+        let from_height = dec.read_u64()?;
         dec.ensure_finished()?;
         Ok(Self {
             chain_id,
             genesis_hash,
+            from_height,
         })
     }
 }
 
-/// Response returned on `/mote/sync/v1` containing only minimal stateless tip data.
+/// Response returned on `/mote/sync/v1` (wire version 2) carrying sequential blocks + txs
+/// so peers verify exact parent linkage, committee QC signatures, and every state transition.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SyncResponse {
     /// Chain identifier.
@@ -443,8 +531,8 @@ pub struct SyncResponse {
     pub epoch: u64,
     /// Latest 32-byte global `StateRoot`.
     pub state_root: Digest,
-    /// Latest constant-size folded `BlockProof` (if height >= 0 block has been produced).
-    pub latest_block_proof: Option<BlockProof>,
+    /// Sequential `(BlockProof, transactions)` starting from `req.from_height`.
+    pub blocks: Vec<(BlockProof, Vec<TransitionProof>)>,
     /// Peer count reported by the serving Folder.
     pub peer_count: u32,
     /// Most recent finality latency in milliseconds.
@@ -452,40 +540,47 @@ pub struct SyncResponse {
 }
 
 impl SyncResponse {
-    /// Encodes the sync response.
+    /// Encodes the v2 sync response.
     pub fn encode(&self) -> Vec<u8> {
         let mut enc = Encoder::new();
+        enc.write_u8(2);
         enc.write_str(&self.chain_id);
         enc.write_digest(&self.genesis_root);
         enc.write_u64(self.slot);
         enc.write_u64(self.epoch);
         enc.write_digest(&self.state_root);
-        match &self.latest_block_proof {
-            None => enc.write_bool(false),
-            Some(bp) => {
-                enc.write_bool(true);
-                enc.write_block_proof(bp);
-            }
+        enc.write_u32(self.blocks.len() as u32);
+        for (bp, txs) in &self.blocks {
+            enc.write_block_proof(bp);
+            write_tx_vec(&mut enc, txs);
         }
         enc.write_u32(self.peer_count);
         enc.write_u64(self.finality_ms);
         enc.finish()
     }
 
-    /// Decodes a sync response.
+    /// Decodes a v2 sync response.
     pub fn decode(bytes: &[u8]) -> Result<Self, CodecError> {
         let mut dec = Decoder::new(bytes);
+        let ver = dec.read_u8()?;
+        if ver != 2 {
+            return Err(CodecError::InvalidTag("SyncResponse_version", u32::from(ver)));
+        }
         let chain_id = dec.read_str()?;
         let genesis_root = dec.read_digest()?;
         let slot = dec.read_u64()?;
         let epoch = dec.read_u64()?;
         let state_root = dec.read_digest()?;
-        let has_proof = dec.read_bool()?;
-        let latest_block_proof = if has_proof {
-            Some(dec.read_block_proof()?)
-        } else {
-            None
-        };
+        let blk_len = dec.read_u32()? as usize;
+        if blk_len > MAX_SYNC_BLOCKS {
+            return Err(CodecError::LengthLimitExceeded("sync_blocks", blk_len));
+        }
+        let mut blocks = Vec::with_capacity(blk_len);
+        for _ in 0..blk_len {
+            let bp = dec.read_block_proof()?;
+            let txs = read_tx_vec(&mut dec)?;
+            blocks.push((bp, txs));
+        }
         let peer_count = dec.read_u32()?;
         let finality_ms = dec.read_u64()?;
         dec.ensure_finished()?;
@@ -495,7 +590,7 @@ impl SyncResponse {
             slot,
             epoch,
             state_root,
-            latest_block_proof,
+            blocks,
             peer_count,
             finality_ms,
         })

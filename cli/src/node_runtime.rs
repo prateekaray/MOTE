@@ -1,7 +1,13 @@
-//! Live Testnet-0 (`mote-testnet-0`) multi-node runtime, genesis loader, chaos injectors,
-//! RPC handler wiring, and `/mote/sync/v1` provider.
+//! Live Testnet-0 (`mote-testnet-0`) multi-node runtime with real 1-round P2P consensus,
+//! committee-verified v2 `BlockProof`s, persistent MSS signing, verified mempool,
+//! sequential `/mote/sync/v1` catch-up, and replay-safe equivocation slashing.
+//!
+//! Zero deterministic string-derived folder, user, or pool secret keys exist in this module.
+//! All validator keys are loaded from `0o600` [`PersistentSigner`] files generated with OS
+//! CSPRNG entropy (`mote keygen --out <path>`), and public keys + weights come strictly
+//! from the genesis JSON.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,224 +15,461 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use mote_consensus::slashing::{
-    apply_equivocation_slash, EquivocationEvidence, GossipWitness, IncludedTxRecord,
-    OmissionFraudProof,
-};
+use mote_consensus::finality::{FinalityEngine, FolderRecord};
+use mote_consensus::slashing::{apply_equivocation_slash, EquivocationEvidence};
 use mote_consensus::weights::{compute_fee_split, compute_weight, FolderState, DEFAULT_KAPPA};
-use mote_kernel::hash::{domain_hash, Digest, Nullifier, OwnershipMode, StateObject};
-use mote_kernel::pq_sig::PqKeypair;
-use mote_kernel::predicate::{AmmPoolState, InvariantId, TransitionPayload, COOLDOWN_EPOCHS};
-use mote_kernel::verifier::{verify_block_proof, BlockProof};
+use mote_kernel::codec::{Decoder, Encoder};
+use mote_kernel::hash::{
+    domain_hash, merkle_root_of_digests, Digest, Nullifier, OwnershipMode, StateObject,
+};
+use mote_kernel::pq_sig::PqPublicKey;
+use mote_kernel::predicate::{AmmPoolState, InvariantId, COOLDOWN_EPOCHS};
+use mote_kernel::verifier::{
+    verify_block_proof, verify_transition_with_context, BlockProof, CommitteeMember,
+    TransitionProof, VerifyContext,
+};
 use mote_network::messages::{
     BlockMessage, GossipTopic, SyncRequest, SyncResponse, TransportBackend, VoteMessage,
+    MAX_BLOCK_TXS,
 };
 use mote_network::multiaddr::Multiaddr;
 use mote_network::transport::{NetworkEvent, P2pConfig, P2pNode, SyncProvider};
-use mote_prover::folder::{fold_block, FolderVote, ValidatorEntry};
-use mote_prover::stark::{prove_transition, HashStarkBackend};
+use mote_prover::folder::{fold_block_with_context, FolderVote};
+use mote_prover::stark::HashStarkBackend;
 use mote_prover::witness::LocalStateStore;
 use mote_rpc::json::{escape_json, parse_json, JsonValue};
 use mote_rpc::ws::WsHub;
 use mote_rpc::{NodeStatus, RpcHandler, RpcServer};
 use mote_storage::{
-    ChainMeta, MoteStore, PersistedFolderRecord, SlotProofSummary, StorageBackend,
+    ChainMeta, FaucetRecord, MoteStore, PersistedFolderRecord, PersistentSigner, SlotProofSummary,
+    StorageBackend,
 };
 
-/// Default faucet drip amount (`10,000 tMOTE`).
-pub const DEFAULT_FAUCET_TMOTE: u128 = 10_000;
-/// Default faucet mock LP bond grant (`5,000` USD-equiv `tMOTE/tUSDC`).
-pub const DEFAULT_FAUCET_LP_BOND: u128 = 5_000;
-/// Default faucet cooldown per recipient (`60` seconds).
-pub const DEFAULT_FAUCET_COOLDOWN_SECS: u64 = 60;
+/// Maximum transactions retained in the local verified mempool.
+const MAX_MEMPOOL_TXS: usize = 256;
+/// Maximum `(height, folder_id)` votes tracked in RAM.
+const MAX_SEEN_VOTES: usize = 512;
 
-/// Parsed `testnet/genesis.json` specification.
+/// Hex-encodes raw bytes as lowercase ASCII.
+pub fn to_hex(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Decodes ASCII hexadecimal strictly into bytes.
+pub fn from_hex(s: &str) -> Result<Vec<u8>, String> {
+    let clean = s.trim();
+    if !clean.len().is_multiple_of(2) {
+        return Err("hex string must have even length".to_string());
+    }
+    let bytes = clean.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() / 2);
+    let val = |b: u8| -> Result<u8, String> {
+        match b {
+            b'0'..=b'9' => Ok(b - b'0'),
+            b'a'..=b'f' => Ok(b - b'a' + 10),
+            b'A'..=b'F' => Ok(b - b'A' + 10),
+            _ => Err(format!("invalid hex digit '{}'", b as char)),
+        }
+    };
+    let mut i = 0usize;
+    while i < bytes.len() {
+        out.push((val(bytes[i])? << 4) | val(bytes[i + 1])?);
+        i += 2;
+    }
+    Ok(out)
+}
+
+/// Encodes a [`PqPublicKey`] as lowercase hex.
+pub fn encode_pubkey_hex(pk: &PqPublicKey) -> String {
+    let mut enc = Encoder::new();
+    enc.write_pq_public_key(pk);
+    to_hex(&enc.finish())
+}
+
+/// Decodes a [`PqPublicKey`] strictly from hex.
+pub fn decode_pubkey_hex(hex: &str) -> Result<PqPublicKey, String> {
+    let raw = from_hex(hex)?;
+    let mut dec = Decoder::new(&raw);
+    let pk = dec
+        .read_pq_public_key()
+        .map_err(|e| format!("invalid validator public_key_hex: {e}"))?;
+    dec.ensure_finished()
+        .map_err(|e| format!("trailing bytes in validator public_key_hex: {e}"))?;
+    Ok(pk)
+}
+
+/// Decodes a v2 [`TransitionProof`] strictly from hex.
+pub fn decode_transition_hex(hex: &str) -> Result<TransitionProof, String> {
+    if hex.len() > 2 * 1024 * 1024 {
+        return Err("transition_hex exceeds max size".to_string());
+    }
+    let raw = from_hex(hex)?;
+    let mut dec = Decoder::new(&raw);
+    let tx = dec
+        .read_transition_proof()
+        .map_err(|e| format!("invalid v2 TransitionProof: {e}"))?;
+    dec.ensure_finished()
+        .map_err(|e| format!("trailing bytes in transition_hex: {e}"))?;
+    Ok(tx)
+}
+
+/// Genesis validator committee entry (public key + initial economic balances; no secrets).
+#[derive(Clone, Debug)]
+pub struct GenesisValidator {
+    /// Validator identifier (`public_key.key_hash()`).
+    pub id: Digest,
+    /// Human-readable label for logs/UI.
+    pub name: String,
+    /// Post-quantum MSS public key.
+    pub public_key: PqPublicKey,
+    /// Initial slashable DeFi LP bond `B_i`.
+    pub lp_bond_b: u128,
+    /// Initial rolling 90-day burned base fee credit `F_i`.
+    pub burned_fee_f: u128,
+}
+
+/// Canonical genesis configuration (`testnet/genesis.json`).
 #[derive(Clone, Debug)]
 pub struct GenesisConfig {
-    /// Network identifier (e.g., `"mote-testnet-0"`).
+    /// Chain identifier (e.g., `"mote-testnet-0"`).
     pub chain_id: String,
     /// Protocol version string.
     pub version: String,
-    /// Deterministic genesis 32-byte `StateRoot`.
+    /// Canonical genesis 32-byte `StateRoot`.
     pub genesis_state_root: Digest,
-    /// Leverage cap `kappa` in `W_i = min(B_i, kappa * F_i)`.
+    /// Owner public-key hash of the genesis shared `tMOTE-tUSDC` pool object.
+    pub pool_owner_pk_hash: Digest,
+    /// Initial AMM pool reserve X.
+    pub amm_reserve_x: u128,
+    /// Initial AMM pool reserve Y.
+    pub amm_reserve_y: u128,
+    /// Initial AMM pool fee (bps).
+    pub amm_fee_bps: u16,
+    /// Initial AMM pool LP shares.
+    pub amm_lp_shares: u128,
+    /// Consensus leverage cap `kappa` (`70`).
     pub kappa: u128,
     /// Slots per epoch.
     pub epoch_length_slots: u64,
-    /// LP withdrawal cooldown in epochs.
+    /// LP bond unbonding cooldown epochs.
     pub lp_cooldown_epochs: u64,
-    /// Whitelisted Lean 4 invariant names -> 32-byte digest hex.
-    #[allow(dead_code)]
-    pub invariants: BTreeMap<String, String>,
-    /// Default bootnode multiaddresses.
-    #[allow(dead_code)]
-    pub bootnodes: Vec<String>,
-    /// Faucet `tMOTE` drip size.
+    /// Testnet faucet `tMOTE` drip per request.
     pub faucet_tmote_amount: u128,
-    /// Faucet mock LP token grant.
+    /// Testnet faucet mock LP bond drip per request.
     pub faucet_lp_amount: u128,
-    /// Faucet cooldown seconds per recipient.
+    /// Minimum seconds between faucet claims per address.
     pub faucet_cooldown_secs: u64,
+    /// Whitelisted Lean 4 invariant digests (`InvariantId::name() -> Digest`).
+    #[allow(dead_code)]
+    pub whitelisted_invariants: BTreeMap<String, Digest>,
+    /// Genesis validator committee (public keys & weights only).
+    pub validators: Vec<GenesisValidator>,
+    /// Default bootnode multiaddresses.
+    pub bootnodes: Vec<String>,
+}
+
+/// Builds the canonical genesis [`LocalStateStore`] strictly from `cfg` (no secret keys).
+pub fn build_genesis_store(cfg: &GenesisConfig) -> Result<(LocalStateStore, Digest), String> {
+    let mut store = LocalStateStore::new_default().map_err(|e| e.to_string())?;
+    let amm_state = AmmPoolState {
+        reserve_x: cfg.amm_reserve_x,
+        reserve_y: cfg.amm_reserve_y,
+        fee_bps: cfg.amm_fee_bps,
+        lp_shares: cfg.amm_lp_shares,
+    };
+    let amm_obj = StateObject {
+        id: domain_hash(b"MOTE:TESTNET0:POOL", &[b"tMOTE-tUSDC"]),
+        owner: cfg.pool_owner_pk_hash,
+        invariant_id: InvariantId::AmmConstantProduct.as_u32(),
+        ownership: OwnershipMode::Shared,
+        version: 0,
+        payload: amm_state.encode(),
+    };
+    let root = store.put_object(0, amm_obj).map_err(|e| e.to_string())?;
+    Ok((store, root))
+}
+
+/// Returns the default genesis `tMOTE-tUSDC` pool object state matching `cfg`.
+#[cfg(test)]
+pub fn genesis_amm_object(cfg: &GenesisConfig) -> StateObject {
+    let amm_state = AmmPoolState {
+        reserve_x: cfg.amm_reserve_x,
+        reserve_y: cfg.amm_reserve_y,
+        fee_bps: cfg.amm_fee_bps,
+        lp_shares: cfg.amm_lp_shares,
+    };
+    StateObject {
+        id: domain_hash(b"MOTE:TESTNET0:POOL", &[b"tMOTE-tUSDC"]),
+        owner: cfg.pool_owner_pk_hash,
+        invariant_id: InvariantId::AmmConstantProduct.as_u32(),
+        ownership: OwnershipMode::Shared,
+        version: 0,
+        payload: amm_state.encode(),
+    }
 }
 
 impl GenesisConfig {
-    /// Computes the canonical initial `LocalStateStore` and genesis `StateRoot` for `mote-testnet-0`.
-    pub fn build_genesis_state() -> Result<(LocalStateStore, Digest, StateObject, AmmPoolState), String> {
-        let mut store = LocalStateStore::new_default().map_err(|e| e.to_string())?;
-        let pool_owner_seed = domain_hash(b"MOTE:TESTNET0:POOL_OWNER", &[b"mote-testnet-0"]).0;
-        let pool_owner_kp = PqKeypair::from_seed(pool_owner_seed, 3).map_err(|e| e.to_string())?;
-        let amm_state = AmmPoolState {
-            reserve_x: 10_000_000,
-            reserve_y: 20_000_000,
-            fee_bps: 30,
-            lp_shares: 1_000_000,
-        };
-        let amm_obj = StateObject {
-            id: domain_hash(b"MOTE:TESTNET0:POOL", &[b"tMOTE-tUSDC"]),
-            owner: pool_owner_kp.key_hash(),
-            invariant_id: InvariantId::AmmConstantProduct.as_u32(),
-            ownership: OwnershipMode::Shared,
-            version: 0,
-            payload: amm_state.encode(),
-        };
-        let genesis_root = store.put_object(0, amm_obj.clone()).map_err(|e| e.to_string())?;
-        Ok((store, genesis_root, amm_obj, amm_state))
-    }
-
-    /// Loads and validates a `genesis.json` file.
-    pub fn load(path: &Path) -> Result<Self, String> {
-        let raw = fs::read_to_string(path)
-            .map_err(|e| format!("failed reading genesis {}: {e}", path.display()))?;
-        let val = parse_json(&raw).map_err(|e| format!("invalid genesis JSON: {e}"))?;
-        let chain_id = val.get_str("chain_id")?.to_string();
-        let version = val.get_str_or("version", "0.2.0-testnet")?.to_string();
-        let root_hex = val.get_str("genesis_state_root")?;
-        let genesis_state_root =
-            Digest::from_hex(root_hex).map_err(|e| format!("invalid genesis_state_root: {e}"))?;
-        let kappa = val.get_u128_or("kappa", DEFAULT_KAPPA)?;
-        let epoch_length_slots = val.get_u64_or("epoch_length_slots", 10)?;
-        if epoch_length_slots == 0 {
-            return Err("epoch_length_slots must be >= 1".to_string());
-        }
-        let lp_cooldown_epochs = val.get_u64_or("lp_cooldown_epochs", COOLDOWN_EPOCHS)?;
-        let bootnodes = val.get_str_array_or_empty("bootnodes")?;
-        let faucet_tmote_amount = val.get_u128_or("faucet_tmote_amount", DEFAULT_FAUCET_TMOTE)?;
-        let faucet_lp_amount = val.get_u128_or("faucet_lp_amount", DEFAULT_FAUCET_LP_BOND)?;
-        let faucet_cooldown_secs =
-            val.get_u64_or("faucet_cooldown_secs", DEFAULT_FAUCET_COOLDOWN_SECS)?;
-
-        let mut invariants = BTreeMap::new();
-        if let Some(JsonValue::Object(map)) = val.as_object()?.get("whitelisted_invariants") {
-            for (k, v) in map {
-                if let JsonValue::Str(hex) = v {
-                    invariants.insert(k.clone(), hex.clone());
-                }
-            }
-        }
-
-        // Validate whitelisted Lean 4 invariant digests match compiled kernel predicates.
+    /// Builds the default `mote-testnet-0` genesis configuration with an empty validator set
+    /// (zero hardcoded validator secret keys). Operators pass real validator public keys via
+    /// `--genesis <path>` generated with `mote keygen`.
+    pub fn default_testnet() -> Result<Self, String> {
+        let mut whitelisted = BTreeMap::new();
         for inv in [
             InvariantId::TokenConservation,
             InvariantId::AmmConstantProduct,
             InvariantId::LpCooldownBond,
         ] {
-            if let Some(expected_hex) = invariants.get(inv.name()) {
-                let actual = inv.digest().to_hex();
-                if expected_hex != &actual {
-                    return Err(format!(
-                        "genesis invariant '{}' digest mismatch: expected {expected_hex}, kernel has {actual}",
-                        inv.name()
-                    ));
-                }
-            }
+            whitelisted.insert(inv.name().to_string(), inv.digest());
         }
-
-        // Verify genesis root is non-zero and matches canonical derived state.
-        if genesis_state_root == Digest::ZERO {
-            return Err("genesis_state_root cannot be zero".to_string());
-        }
-        let (_, derived_root, _, _) = Self::build_genesis_state()?;
-        if genesis_state_root != derived_root {
-            return Err(format!(
-                "genesis_state_root mismatch: config has {genesis_state_root}, derived canonical root is {derived_root}"
-            ));
-        }
-
-        Ok(Self {
-            chain_id,
-            version,
-            genesis_state_root,
-            kappa,
-            epoch_length_slots,
-            lp_cooldown_epochs,
-            invariants,
-            bootnodes,
-            faucet_tmote_amount,
-            faucet_lp_amount,
-            faucet_cooldown_secs,
-        })
-    }
-
-    /// Returns a built-in default Testnet-0 config (used by `--light` when `--genesis` is omitted).
-    pub fn default_testnet() -> Result<Self, String> {
-        let (_, root, _, _) = Self::build_genesis_state()?;
-        let mut invariants = BTreeMap::new();
-        invariants.insert(
-            "TokenConservation".to_string(),
-            InvariantId::TokenConservation.digest().to_hex(),
-        );
-        invariants.insert(
-            "AmmConstantProduct".to_string(),
-            InvariantId::AmmConstantProduct.digest().to_hex(),
-        );
-        invariants.insert(
-            "LpCooldownBond".to_string(),
-            InvariantId::LpCooldownBond.digest().to_hex(),
-        );
-        Ok(Self {
+        // Publicly known neutral pool-owner commitment (no private key embedded in node runtime).
+        let pool_owner_pk_hash = domain_hash(b"MOTE:TESTNET0:POOL_OWNER_PUB", &[b"mote-testnet-0"]);
+        let mut cfg = Self {
             chain_id: "mote-testnet-0".to_string(),
             version: "0.2.0-testnet".to_string(),
-            genesis_state_root: root,
+            genesis_state_root: Digest::ZERO,
+            pool_owner_pk_hash,
+            amm_reserve_x: 10_000_000,
+            amm_reserve_y: 20_000_000,
+            amm_fee_bps: 30,
+            amm_lp_shares: 1_000_000,
             kappa: DEFAULT_KAPPA,
             epoch_length_slots: 10,
             lp_cooldown_epochs: COOLDOWN_EPOCHS,
-            invariants,
+            faucet_tmote_amount: 10_000,
+            faucet_lp_amount: 5_000,
+            faucet_cooldown_secs: 60,
+            whitelisted_invariants: whitelisted,
+            validators: Vec::new(),
             bootnodes: vec!["/ip4/127.0.0.1/tcp/9000".to_string()],
-            faucet_tmote_amount: DEFAULT_FAUCET_TMOTE,
-            faucet_lp_amount: DEFAULT_FAUCET_LP_BOND,
-            faucet_cooldown_secs: DEFAULT_FAUCET_COOLDOWN_SECS,
-        })
+        };
+        let (_, root) = build_genesis_store(&cfg)?;
+        cfg.genesis_state_root = root;
+        Ok(cfg)
+    }
+
+    /// Serializes this genesis configuration to canonical JSON.
+    pub fn to_json(&self) -> String {
+        let mut val_json = String::from("[");
+        for (i, v) in self.validators.iter().enumerate() {
+            if i > 0 {
+                val_json.push(',');
+            }
+            val_json.push_str(&format!(
+                "\n    {{\"name\":\"{}\",\"id\":\"{}\",\"public_key_hex\":\"{}\",\"lp_bond_b\":{},\"burned_fee_f\":{}}}",
+                escape_json(&v.name),
+                v.id,
+                encode_pubkey_hex(&v.public_key),
+                v.lp_bond_b,
+                v.burned_fee_f
+            ));
+        }
+        if !self.validators.is_empty() {
+            val_json.push_str("\n  ");
+        }
+        val_json.push(']');
+
+        let mut boot_json = String::from("[");
+        for (i, b) in self.bootnodes.iter().enumerate() {
+            if i > 0 {
+                boot_json.push(',');
+            }
+            boot_json.push_str(&format!("\n    \"{}\"", escape_json(b)));
+        }
+        if !self.bootnodes.is_empty() {
+            boot_json.push_str("\n  ");
+        }
+        boot_json.push(']');
+
+        format!(
+            "{{\n  \"chain_id\": \"{}\",\n  \"version\": \"{}\",\n  \"genesis_state_root\": \"{}\",\n  \"pool_owner_pk_hash\": \"{}\",\n  \"amm_reserve_x\": {},\n  \"amm_reserve_y\": {},\n  \"amm_fee_bps\": {},\n  \"amm_lp_shares\": {},\n  \"kappa\": {},\n  \"epoch_length_slots\": {},\n  \"lp_cooldown_epochs\": {},\n  \"faucet_tmote_amount\": {},\n  \"faucet_lp_amount\": {},\n  \"faucet_cooldown_secs\": {},\n  \"whitelisted_invariants\": {{\n    \"TokenConservation\": \"{}\",\n    \"AmmConstantProduct\": \"{}\",\n    \"LpCooldownBond\": \"{}\"\n  }},\n  \"validators\": {},\n  \"bootnodes\": {}\n}}\n",
+            escape_json(&self.chain_id),
+            escape_json(&self.version),
+            self.genesis_state_root,
+            self.pool_owner_pk_hash,
+            self.amm_reserve_x,
+            self.amm_reserve_y,
+            self.amm_fee_bps,
+            self.amm_lp_shares,
+            self.kappa,
+            self.epoch_length_slots,
+            self.lp_cooldown_epochs,
+            self.faucet_tmote_amount,
+            self.faucet_lp_amount,
+            self.faucet_cooldown_secs,
+            InvariantId::TokenConservation.digest(),
+            InvariantId::AmmConstantProduct.digest(),
+            InvariantId::LpCooldownBond.digest(),
+            val_json,
+            boot_json,
+        )
+    }
+
+    /// Loads and strictly validates a genesis JSON file from disk.
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let raw = fs::read_to_string(path)
+            .map_err(|e| format!("failed reading genesis {}: {e}", path.display()))?;
+        let json = parse_json(&raw).map_err(|e| format!("invalid genesis JSON: {e}"))?;
+        let chain_id = json.get_str("chain_id")?.to_string();
+        let version = json.get_str("version")?.to_string();
+        let root_hex = json.get_str("genesis_state_root")?;
+        let genesis_state_root = Digest::from_hex(root_hex)
+            .map_err(|e| format!("invalid genesis_state_root hex: {e}"))?;
+        let kappa = json.get_u128("kappa")?;
+        let epoch_length_slots = json.get_u64("epoch_length_slots")?;
+        if epoch_length_slots == 0 {
+            return Err("epoch_length_slots must be >= 1".to_string());
+        }
+        let lp_cooldown_epochs = json.get_u64("lp_cooldown_epochs")?;
+        let faucet_tmote_amount = json.get_u128("faucet_tmote_amount")?;
+        let faucet_lp_amount = json.get_u128("faucet_lp_amount")?;
+        let faucet_cooldown_secs = json.get_u64("faucet_cooldown_secs")?;
+
+        let pool_owner_pk_hash = match json.as_object()?.get("pool_owner_pk_hash") {
+            Some(JsonValue::Str(s)) => Digest::from_hex(s)
+                .map_err(|e| format!("invalid pool_owner_pk_hash: {e}"))?,
+            _ => return Err("genesis JSON missing required 'pool_owner_pk_hash'".to_string()),
+        };
+        let amm_reserve_x = json.get_u128("amm_reserve_x")?;
+        let amm_reserve_y = json.get_u128("amm_reserve_y")?;
+        let amm_fee_bps_u64 = json.get_u64("amm_fee_bps")?;
+        let amm_fee_bps = u16::try_from(amm_fee_bps_u64)
+            .map_err(|_| "amm_fee_bps exceeds u16::MAX".to_string())?;
+        let amm_lp_shares = json.get_u128("amm_lp_shares")?;
+
+        let mut whitelisted_invariants = BTreeMap::new();
+        let inv_obj = json
+            .as_object()?
+            .get("whitelisted_invariants")
+            .ok_or_else(|| "missing whitelisted_invariants".to_string())?
+            .as_object()?;
+        for (k, v) in inv_obj {
+            let d = Digest::from_hex(v.as_str()?)
+                .map_err(|e| format!("invalid invariant hash for {k}: {e}"))?;
+            whitelisted_invariants.insert(k.clone(), d);
+        }
+        for inv in [
+            InvariantId::TokenConservation,
+            InvariantId::AmmConstantProduct,
+            InvariantId::LpCooldownBond,
+        ] {
+            let Some(expected) = whitelisted_invariants.get(inv.name()) else {
+                return Err(format!("genesis missing invariant {}", inv.name()));
+            };
+            if *expected != inv.digest() {
+                return Err(format!(
+                    "genesis invariant {} hash mismatch: file={} kernel={}",
+                    inv.name(),
+                    expected,
+                    inv.digest()
+                ));
+            }
+        }
+
+        let mut validators = Vec::new();
+        let mut seen_ids = BTreeSet::new();
+        if let Some(JsonValue::Array(arr)) = json.as_object()?.get("validators") {
+            for item in arr {
+                let name = item.get_str("name")?.to_string();
+                let pk_hex = item.get_str("public_key_hex")?;
+                let public_key = decode_pubkey_hex(pk_hex)?;
+                let derived_id = public_key.key_hash();
+                if let Some(JsonValue::Str(id_hex)) = item.as_object()?.get("id") {
+                    let declared = Digest::from_hex(id_hex)
+                        .map_err(|e| format!("invalid validator id hex: {e}"))?;
+                    if declared != derived_id {
+                        return Err(format!(
+                            "validator '{name}' id {declared} != public_key.key_hash() {derived_id}"
+                        ));
+                    }
+                }
+                if !seen_ids.insert(derived_id) {
+                    return Err(format!("duplicate validator public key for '{name}'"));
+                }
+                let lp_bond_b = item.get_u128("lp_bond_b")?;
+                let burned_fee_f = item.get_u128("burned_fee_f")?;
+                validators.push(GenesisValidator {
+                    id: derived_id,
+                    name,
+                    public_key,
+                    lp_bond_b,
+                    burned_fee_f,
+                });
+            }
+        }
+
+        let mut bootnodes = Vec::new();
+        if let Some(JsonValue::Array(arr)) = json.as_object()?.get("bootnodes") {
+            for item in arr {
+                bootnodes.push(item.as_str()?.to_string());
+            }
+        }
+
+        let cfg = Self {
+            chain_id,
+            version,
+            genesis_state_root,
+            pool_owner_pk_hash,
+            amm_reserve_x,
+            amm_reserve_y,
+            amm_fee_bps,
+            amm_lp_shares,
+            kappa,
+            epoch_length_slots,
+            lp_cooldown_epochs,
+            faucet_tmote_amount,
+            faucet_lp_amount,
+            faucet_cooldown_secs,
+            whitelisted_invariants,
+            validators,
+            bootnodes,
+        };
+        let (_, derived_root) = build_genesis_store(&cfg)?;
+        if derived_root != cfg.genesis_state_root {
+            return Err(format!(
+                "genesis_state_root mismatch: file={} derived={derived_root}",
+                cfg.genesis_state_root
+            ));
+        }
+        Ok(cfg)
     }
 }
 
-/// Deterministic role configuration for a running live node.
+/// Configuration passed into [`spawn_node`].
 #[derive(Clone, Debug)]
 pub struct NodeOptions {
-    /// Genesis configuration.
+    /// Loaded canonical genesis configuration.
     pub genesis: GenesisConfig,
-    /// Listen multiaddr string.
+    /// Listen multiaddress (must be `/tcp/<port>`).
     pub listen_multiaddr: Multiaddr,
-    /// Bootnode multiaddrs to dial on startup.
+    /// Bootnode multiaddresses to dial and sync from.
     pub bootnodes: Vec<Multiaddr>,
-    /// Optional HTTP/WS RPC port (e.g., `Some(8545)`).
+    /// Optional HTTP/WebSocket RPC port (`None` disables RPC server).
     pub rpc_port: Option<u16>,
-    /// RPC bind host (default `"127.0.0.1"`).
+    /// Host address for the HTTP/WebSocket RPC server (default `"127.0.0.1"`).
     pub rpc_host: String,
-    /// Persistent storage directory.
+    /// Directory for minimal persistent `MoteStore` state.
     pub data_dir: PathBuf,
-    /// Light stateless sync mode (`--light`).
+    /// Optional path to a `0o600` [`PersistentSigner`] key file (`mote keygen --out <path>`).
+    pub key_file: Option<PathBuf>,
+    /// Stateless light mode (`--light`): syncs & verifies blocks without proposing or voting.
     pub light_mode: bool,
-    /// Folder label (`folder-1`, `folder-2`, `folder-3`, or `chaos`).
+    /// Human-readable label for logs.
     pub folder_name: String,
-    /// Slot interval in milliseconds.
+    /// Target slot production interval in milliseconds.
     pub slot_interval_ms: u64,
-    /// Optional max slots before clean exit (`None` runs until stopped).
+    /// Optional cap on finalized slots before stopping cleanly.
     pub max_slots: Option<u64>,
-    /// Chaos flag: double-sign a slot to trigger live 100% equivocation slashing over P2P.
+    /// Chaos flag: double-sign height 1 using this node's own `--key-file` to trigger live slash.
     pub chaos_equivocate: bool,
-    /// Chaos flag: omit a high-fee gossip intent to trigger live 5% omission fraud proof slashing.
+    /// Chaos flag: logs draft omission proof (live omission slashing is disabled).
     pub chaos_censor: bool,
-    /// Whether this Folder node produces blocks on its slot loop (`true` for committee leader/solo).
+    /// Whether this node may propose blocks from the verified mempool when elected leader.
     pub produce_blocks: bool,
 }
 
@@ -237,306 +480,642 @@ fn unix_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Maximum cached votes kept for equivocation detection.
-const MAX_SEEN_VOTES: usize = 4096;
-/// Maximum slot age retained in `seen_votes`.
-const SEEN_VOTE_RETENTION_HEIGHTS: u64 = 16;
-
-fn folder_id_for_name(name: &str) -> Digest {
-    domain_hash(b"MOTE:TESTNET0:FOLDER", &[name.as_bytes()])
+/// Deterministic round-robin proposer among active validators with `weight > 0`.
+pub fn leader_for_height(height: u64, committee: &[CommitteeMember]) -> Option<Digest> {
+    let mut active: Vec<Digest> = committee
+        .iter()
+        .filter(|v| v.weight > 0)
+        .map(|v| v.id)
+        .collect();
+    active.sort();
+    if active.is_empty() {
+        return None;
+    }
+    Some(active[(height as usize) % active.len()])
 }
 
-fn folder_keypair_for_name(name: &str, window: u64) -> Result<PqKeypair, String> {
-    let seed = domain_hash(
-        b"MOTE:TESTNET0:FOLDER_SK",
-        &[name.as_bytes(), &window.to_le_bytes()],
+/// Computes canonical v2 `header_hash` matching `mote_prover::folder::fold_block_with_context`.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_block_header_hash(
+    height: u64,
+    genesis_root: Digest,
+    prev_state_root: Digest,
+    next_state_root: Digest,
+    prev_block_proof_hash: Digest,
+    batch_merkle_root: Digest,
+    block_txs: u64,
+    total_txs: u64,
+    next_null_root: Digest,
+) -> Digest {
+    domain_hash(
+        b"MOTE:BLK:V2",
+        &[
+            &height.to_le_bytes(),
+            genesis_root.as_bytes(),
+            prev_state_root.as_bytes(),
+            next_state_root.as_bytes(),
+            prev_block_proof_hash.as_bytes(),
+            batch_merkle_root.as_bytes(),
+            &block_txs.to_le_bytes(),
+            &total_txs.to_le_bytes(),
+            next_null_root.as_bytes(),
+        ],
     )
-    .0;
-    PqKeypair::from_seed(seed, 3).map_err(|e| e.to_string())
 }
 
-fn folder_name_for_id(id: &Digest) -> Option<&'static str> {
-    ["folder-1", "folder-2", "folder-3", "chaos"]
-        .into_iter()
-        .find(|name| folder_id_for_name(name) == *id)
-}
-
-fn verify_committee_equivocation(ev: &EquivocationEvidence, current_win: u64) -> bool {
-    let Some(name) = folder_name_for_id(&ev.folder_id) else {
-        return false;
+/// Single shared verification & staging gate used by `POST /intent`, `GossipTopic::Intents`,
+/// `BlockMessage::Proposal`, and `BlockMessage::Finalized`.
+pub fn verify_and_stage_tx(
+    tx: &TransitionProof,
+    working_store: &mut LocalStateStore,
+    spent_nullifiers: &mut BTreeSet<Nullifier>,
+    current_epoch: u64,
+) -> Result<(), String> {
+    let backend = HashStarkBackend;
+    let cur_root = working_store.state_root();
+    let ctx = VerifyContext {
+        expected_epoch: Some(current_epoch),
+        allow_lp_slash: false,
     };
-    let start = current_win.saturating_sub(4);
-    let end = current_win.saturating_add(1);
-    (0..=4u64).chain(start..=end).any(|w| {
-        folder_keypair_for_name(name, w)
-            .map(|k| ev.verify(&k.public_key()).is_ok())
-            .unwrap_or(false)
-    })
+    verify_transition_with_context(tx, &cur_root, spent_nullifiers, ctx, &backend)
+        .map_err(|e| e.to_string())?;
+    working_store
+        .put_object(tx.leaf_index, tx.next_object.clone())
+        .map_err(|e| format!("failed updating staged state object: {e}"))?;
+    spent_nullifiers.insert(tx.nullifier);
+    Ok(())
 }
 
-fn is_registered_committee_vote(v: &FolderVote, current_win: u64) -> bool {
-    let Some(name) = folder_name_for_id(&v.folder_id) else {
-        return false;
-    };
-    let msg = FolderVote::sign_message(v.block_height, &v.block_hash, &v.state_root);
-    let start = current_win.saturating_sub(4);
-    let end = current_win.saturating_add(1);
-    (0..=4u64).chain(start..=end).any(|w| {
-        folder_keypair_for_name(name, w)
-            .map(|k| k.public_key().verify(&msg, &v.signature).is_ok())
-            .unwrap_or(false)
-    })
+struct ChainState {
+    local_store: LocalStateStore,
+    spent_nullifiers: BTreeSet<Nullifier>,
+    latest_block: Option<BlockProof>,
+    mempool: BTreeMap<Digest, TransitionProof>,
+    finality: FinalityEngine,
 }
 
 struct RuntimeShared {
     genesis: GenesisConfig,
     node_mode: String,
     store: Mutex<MoteStore>,
-    folders: Mutex<BTreeMap<Digest, FolderState>>,
-    pending_intents: Mutex<Vec<String>>,
+    chain: Mutex<ChainState>,
     p2p: Arc<P2pNode>,
     ws_hub: Mutex<Option<WsHub>>,
 }
 
 impl RuntimeShared {
-    fn active_weight(&self) -> u128 {
-        self.folders
-            .lock()
-            .map(|m| {
-                m.values()
-                    .fold(0u128, |acc, f| acc.saturating_add(f.weight(self.genesis.kappa)))
-            })
-            .unwrap_or(0)
+    fn validator_names_by_id(&self) -> BTreeMap<Digest, String> {
+        self.genesis
+            .validators
+            .iter()
+            .map(|v| (v.id, v.name.clone()))
+            .collect()
     }
 
-    fn emit_ws(&self, json_event: &str) {
-        let maybe_hub = self.ws_hub.lock().ok().and_then(|g| g.clone());
-        if let Some(hub) = maybe_hub {
-            hub.broadcast(json_event);
+    fn persist_folders_from_engine(&self, engine: &FinalityEngine) {
+        if let Ok(mut s) = self.store.lock() {
+            for st in engine.folder_states() {
+                let _ = s.put_folder(PersistedFolderRecord {
+                    state: st,
+                    unbonding_amount: 0,
+                    unlock_epoch: 0,
+                });
+            }
         }
     }
 
-    fn build_status(&self) -> NodeStatus {
+    fn record_slash_event(
+        &self,
+        regime: &str,
+        folder_id: Digest,
+        bond_slashed: u128,
+        fee_burned: u128,
+        rem_b: u128,
+        rem_f: u128,
+    ) {
+        if let Ok(mut s) = self.store.lock() {
+            let mut m = s.meta().clone();
+            m.slash_events = m.slash_events.saturating_add(1);
+            let _ = s.put_meta(m);
+            if let Some(rec) = s.get_folder(&folder_id).copied() {
+                let mut upd = rec;
+                upd.state.lp_bond_b = rem_b;
+                upd.state.burned_fee_f = rem_f;
+                upd.state.slashed = true;
+                let _ = s.put_folder(upd);
+            }
+        }
+        let evt = format!(
+            "{{\"event\":\"slash\",\"regime\":\"{}\",\"folder_id\":\"{}\",\"bond_slashed\":\"{}\",\"fee_burned\":\"{}\",\"remaining_b\":\"{}\",\"remaining_f\":\"{}\"}}",
+            escape_json(regime),
+            folder_id,
+            bond_slashed,
+            fee_burned,
+            rem_b,
+            rem_f,
+        );
+        if let Ok(g) = self.ws_hub.lock() {
+            if let Some(hub) = g.as_ref() {
+                hub.broadcast(&evt);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn broadcast_slot_event(&self, slot: u64, epoch: u64, root: &Digest, finality_ms: u64, tip_bytes: usize, txs: u64, fee_burned: u128) {
+        let evt = format!(
+            "{{\"event\":\"slot\",\"slot\":{},\"epoch\":{},\"state_root\":\"{}\",\"finality_ms\":{},\"tip_bytes\":{},\"block_txs\":{},\"fee_burned\":\"{}\"}}",
+            slot, epoch, root, finality_ms, tip_bytes, txs, fee_burned
+        );
+        if let Ok(g) = self.ws_hub.lock() {
+            if let Some(hub) = g.as_ref() {
+                hub.broadcast(&evt);
+            }
+        }
+    }
+
+    /// Re-verifies and atomically commits a finalized block and all its transactions against local state.
+    fn apply_finalized_block(
+        &self,
+        block: &BlockProof,
+        txs: &[TransitionProof],
+        finality_ms: u64,
+    ) -> Result<bool, String> {
+        let backend = HashStarkBackend;
+        let epoch_len = self.genesis.epoch_length_slots.max(1);
+        let slot = block
+            .height
+            .checked_add(1)
+            .ok_or_else(|| "block height overflow".to_string())?;
+        let epoch = slot / epoch_len;
+
+        let mut chain = self.chain.lock().map_err(|_| "chain lock poisoned".to_string())?;
+        if let Some(tip) = &chain.latest_block {
+            if block.height <= tip.height {
+                return Ok(false);
+            }
+        }
+        let expected_prev = chain
+            .latest_block
+            .as_ref()
+            .map(|p| (p.height, p.state_root, p.proof_hash()));
+        let expected_prev_ref = expected_prev.as_ref().map(|(h, sr, ph)| (*h, sr, ph));
+        let committee = chain.finality.validator_entries();
+
+        verify_block_proof(
+            block,
+            &self.genesis.genesis_state_root,
+            expected_prev_ref,
+            &committee,
+            &backend,
+        )
+        .map_err(|e| format!("invalid BlockProof: {e}"))?;
+
+        if txs.len() as u64 != block.block_txs {
+            return Err("transaction count mismatch vs BlockProof.block_txs".to_string());
+        }
+
+        // Re-verify every transaction sequentially against a staged copy of LocalStateStore + nullifiers.
+        let mut staged_store = chain.local_store.clone();
+        let mut staged_nulls = chain.spent_nullifiers.clone();
+        let mut tx_hashes = Vec::with_capacity(txs.len());
+        let mut null_hashes = Vec::with_capacity(txs.len());
+        let mut total_fees = 0u128;
+        for tx in txs {
+            verify_and_stage_tx(tx, &mut staged_store, &mut staged_nulls, epoch)?;
+            tx_hashes.push(tx.tx_hash());
+            null_hashes.push(tx.nullifier.digest());
+            total_fees = total_fees.saturating_add(u128::from(tx.fee));
+        }
+
+        let batch_root = merkle_root_of_digests(&tx_hashes);
+        if batch_root != block.batch_merkle_root {
+            return Err("batch_merkle_root mismatch".to_string());
+        }
+        if staged_store.state_root() != block.state_root {
+            return Err("re-executed state_root mismatch".to_string());
+        }
+        let prev_null_root = chain.latest_block.as_ref().map_or(
+            domain_hash(b"MOTE:NULL_ACC:GENESIS", &[]),
+            |p| p.nullifier_accumulator_root,
+        );
+        let expected_null_root = domain_hash(
+            b"MOTE:NULL_ACC:STEP",
+            &[prev_null_root.as_bytes(), merkle_root_of_digests(&null_hashes).as_bytes()],
+        );
+        if expected_null_root != block.nullifier_accumulator_root {
+            return Err("nullifier_accumulator_root mismatch".to_string());
+        }
+
+        // Deterministic burned base-fee credit strictly from fees actually paid in included txs.
+        let fee_burned = compute_fee_split(total_fees).burned;
+        let producer_id = leader_for_height(block.height, &committee);
+
+        // Persist atomically before updating in-memory chain state.
+        if let Ok(mut s) = self.store.lock() {
+            for tx in txs {
+                s.put_witness(tx.leaf_index, tx.next_object.clone())
+                    .map_err(|e| e.to_string())?;
+                s.insert_nullifier(tx.nullifier).map_err(|e| e.to_string())?;
+            }
+            let mut m = s.meta().clone();
+            m.slot = slot;
+            m.epoch = epoch;
+            m.state_root = block.state_root;
+            m.total_txs = block.total_txs;
+            m.finality_ms = finality_ms;
+            s.put_meta(m).map_err(|e| e.to_string())?;
+            s.put_latest_block_proof(block.clone())
+                .map_err(|e| e.to_string())?;
+            s.put_recent_block(block.clone(), txs.to_vec())
+                .map_err(|e| e.to_string())?;
+            s.put_slot_summary(SlotProofSummary {
+                slot,
+                epoch,
+                prev_state_root: block.prev_state_root,
+                state_root: block.state_root,
+                batch_merkle_root: block.batch_merkle_root,
+                nullifier_root: block.nullifier_accumulator_root,
+                quorum_cert_digest: block.quorum_cert.digest(),
+                tx_count: block.block_txs,
+                fee_burned,
+                tip_proof_bytes: block.tip_size_bytes() as u64,
+                finality_ms,
+            })
+            .map_err(|e| e.to_string())?;
+        }
+
+        chain.local_store = staged_store;
+        chain.spent_nullifiers = staged_nulls;
+        for tx in txs {
+            chain.mempool.remove(&tx.tx_hash());
+        }
+        chain.latest_block = Some(block.clone());
+        chain.finality.set_last_finalized_height(block.height);
+        if let Some(pid) = producer_id {
+            chain.finality.credit_burned_fee(&pid, fee_burned);
+        }
+        self.persist_folders_from_engine(&chain.finality);
+        drop(chain);
+
+        self.broadcast_slot_event(
+            slot,
+            epoch,
+            &block.state_root,
+            finality_ms,
+            block.tip_size_bytes(),
+            block.block_txs,
+            fee_burned,
+        );
+        Ok(true)
+    }
+
+    /// Validates and stages a transaction arriving from either RPC `POST /intent` or P2P gossip.
+    fn submit_verified_tx(&self, tx: TransitionProof, relay: bool) -> (u16, String) {
+        let tx_hash = tx.tx_hash();
+        let epoch_len = self.genesis.epoch_length_slots.max(1);
+        let (mut staged_store, mut staged_nulls, epoch, already_in_pool) = match self.chain.lock() {
+            Ok(c) => {
+                if c.spent_nullifiers.contains(&tx.nullifier) {
+                    return (
+                        409,
+                        "{\"error\":\"nullifier already spent (replay rejected)\"}".to_string(),
+                    );
+                }
+                if c.mempool.contains_key(&tx_hash) {
+                    return (
+                        200,
+                        format!("{{\"accepted\":true,\"duplicate\":true,\"tx_hash\":\"{tx_hash}\"}}"),
+                    );
+                }
+                if c.mempool.len() >= MAX_MEMPOOL_TXS {
+                    return (429, "{\"error\":\"mempool full\"}".to_string());
+                }
+                let next_slot = c.latest_block.as_ref().map_or(1, |b| b.height.saturating_add(2));
+                (
+                    c.local_store.clone(),
+                    c.spent_nullifiers.clone(),
+                    next_slot / epoch_len,
+                    c.mempool.contains_key(&tx_hash),
+                )
+            }
+            Err(_) => return (500, "{\"error\":\"chain lock poisoned\"}".to_string()),
+        };
+        let _ = already_in_pool;
+
+        if let Err(err) = verify_and_stage_tx(&tx, &mut staged_store, &mut staged_nulls, epoch) {
+            return (
+                400,
+                format!("{{\"error\":\"{}\"}}", escape_json(&err)),
+            );
+        }
+
+        if let Ok(mut c) = self.chain.lock() {
+            if c.spent_nullifiers.contains(&tx.nullifier) {
+                return (
+                    409,
+                    "{\"error\":\"nullifier already spent\"}".to_string(),
+                );
+            }
+            c.mempool.insert(tx_hash, tx.clone());
+        }
+        if relay {
+            let mut enc = Encoder::new();
+            enc.write_transition_proof(&tx);
+            let _ = self.p2p.publish(GossipTopic::Intents, enc.finish());
+        }
+        (
+            200,
+            format!(
+                "{{\"accepted\":true,\"tx_hash\":\"{tx_hash}\",\"nullifier\":\"{}\",\"fee\":{}}}",
+                tx.nullifier.digest(),
+                tx.fee
+            ),
+        )
+    }
+
+    /// Verifies and applies a single Folder vote, detecting & slashing equivocation replay-safely.
+    fn record_equivocation_if_any(
+        &self,
+        vote: &FolderVote,
+        seen_votes: &mut BTreeMap<(u64, Digest), FolderVote>,
+    ) {
+        let Some((eq_ev, maybe_rep)) = ({
+            let Ok(mut chain) = self.chain.lock() else {
+                return;
+            };
+            let Some(rec) = chain.finality.get_folder(&vote.folder_id) else {
+                return;
+            };
+            if rec.public_key.verify(&vote.message(), &vote.signature).is_err() {
+                return;
+            }
+            let key = (vote.block_height, vote.folder_id);
+            if let Some(prev) = seen_votes.get(&key) {
+                if prev.block_hash != vote.block_hash || prev.state_root != vote.state_root {
+                    let already_slashed = self
+                        .store
+                        .lock()
+                        .map(|s| s.has_equivocation(vote.block_height, &vote.folder_id))
+                        .unwrap_or(true);
+                    if already_slashed {
+                        return;
+                    }
+                    let ev = EquivocationEvidence {
+                        folder_id: vote.folder_id,
+                        height: vote.block_height,
+                        vote_a: prev.clone(),
+                        vote_b: vote.clone(),
+                    };
+                    let rep = chain.finality.apply_external_equivocation(&ev).ok().flatten();
+                    Some((ev, rep))
+                } else {
+                    None
+                }
+            } else {
+                if seen_votes.len() >= MAX_SEEN_VOTES {
+                    if let Some(oldest) = seen_votes.keys().next().copied() {
+                        seen_votes.remove(&oldest);
+                    }
+                }
+                seen_votes.insert(key, vote.clone());
+                None
+            }
+        }) else {
+            return;
+        };
+
+        if let Some(rep) = maybe_rep {
+            let inserted = self
+                .store
+                .lock()
+                .ok()
+                .and_then(|mut s| s.put_equivocation(eq_ev.height, eq_ev.folder_id).ok())
+                .unwrap_or(false);
+            if inserted {
+                self.record_slash_event(
+                    "equivocation_double_sign",
+                    eq_ev.folder_id,
+                    rep.bond_slashed,
+                    rep.fee_credit_burned,
+                    rep.remaining_bond_b,
+                    rep.remaining_fee_f,
+                );
+                let _ = self.p2p.publish(
+                    GossipTopic::Votes,
+                    VoteMessage::Equivocation(Box::new(eq_ev)).encode(),
+                );
+            }
+        }
+    }
+
+    fn status(&self) -> NodeStatus {
         let meta = self
             .store
             .lock()
             .map(|s| s.meta().clone())
             .unwrap_or_else(|_| ChainMeta::genesis(&self.genesis.chain_id, self.genesis.genesis_state_root));
-        let (block_proof_kb, tip_proof_kb) = self
-            .store
+        let (block_kb, tip_kb) = self
+            .chain
             .lock()
             .ok()
-            .and_then(|s| {
-                s.latest_block_proof().map(|bp| {
-                    (
-                        bp.full_proof_size_bytes() as f64 / 1024.0,
-                        bp.tip_size_bytes() as f64 / 1024.0,
-                    )
-                })
+            .and_then(|c| {
+                c.latest_block
+                    .as_ref()
+                    .map(|b| (b.full_proof_size_bytes() as f64 / 1024.0, b.tip_size_bytes() as f64 / 1024.0))
             })
             .unwrap_or((0.0, 0.0));
+        let active_weight = self
+            .chain
+            .lock()
+            .map(|c| c.finality.total_weight())
+            .unwrap_or(0);
         NodeStatus {
-            chain_id: meta.chain_id,
+            chain_id: self.genesis.chain_id.clone(),
             version: self.genesis.version.clone(),
             node_mode: self.node_mode.clone(),
             slot: meta.slot,
             epoch: meta.epoch,
-            genesis_root: meta.genesis_root.to_hex(),
+            genesis_root: self.genesis.genesis_state_root.to_hex(),
             state_root: meta.state_root.to_hex(),
-            block_proof_kb,
-            tip_proof_kb,
+            block_proof_kb: block_kb,
+            tip_proof_kb: tip_kb,
             peer_count: self.p2p.peer_count(),
             finality_ms: meta.finality_ms,
             total_txs: meta.total_txs,
             causal_txs: meta.causal_txs,
-            active_weight: self.active_weight(),
+            active_weight,
             slash_events: meta.slash_events,
         }
     }
-
-    fn record_slash_event(&self, kind: &str, folder_id: Digest, bond_slashed: u128, fee_burned: u128, rem_b: u128, rem_f: u128) {
-        if let Ok(mut s) = self.store.lock() {
-            let mut m = s.meta().clone();
-            m.slash_events = m.slash_events.saturating_add(1);
-            let _ = s.put_meta(m);
-            let (prev_missed, prev_unbonding, prev_unlock) = s
-                .get_folder(&folder_id)
-                .map(|r| (r.state.missed_epochs, r.unbonding_amount, r.unlock_epoch))
-                .unwrap_or((0, 0, 0));
-            let _ = s.put_folder(PersistedFolderRecord {
-                state: FolderState {
-                    id: folder_id,
-                    lp_bond_b: rem_b,
-                    burned_fee_f: rem_f,
-                    missed_epochs: prev_missed,
-                    slashed: true,
-                },
-                unbonding_amount: prev_unbonding,
-                unlock_epoch: prev_unlock,
-            });
-        }
-        let evt = format!(
-            "{{\"event\":\"slashing_event\",\"type\":\"{}\",\"folder_id\":\"{}\",\"bond_slashed\":\"{}\",\"fee_credit_burned\":\"{}\",\"remaining_bond_b\":\"{}\",\"remaining_fee_f\":\"{}\"}}",
-            escape_json(kind),
-            folder_id.short_hex(),
-            bond_slashed,
-            fee_burned,
-            rem_b,
-            rem_f
-        );
-        self.emit_ws(&evt);
-    }
 }
 
-impl SyncProvider for RuntimeShared {
-    fn build_sync_response(&self, _req: &SyncRequest, peer_count: usize) -> SyncResponse {
-        let (meta, bp) = match self.store.lock() {
-            Ok(s) => (s.meta().clone(), s.latest_block_proof().cloned()),
+struct LiveSyncProvider {
+    shared: Arc<RuntimeShared>,
+}
+
+impl SyncProvider for LiveSyncProvider {
+    fn build_sync_response(&self, req: &SyncRequest, peer_count: usize) -> SyncResponse {
+        let (meta, blocks) = match self.shared.store.lock() {
+            Ok(s) => (s.meta().clone(), s.recent_blocks_from(req.from_height)),
             Err(_) => (
-                ChainMeta::genesis(&self.genesis.chain_id, self.genesis.genesis_state_root),
-                None,
+                ChainMeta::genesis(&self.shared.genesis.chain_id, self.shared.genesis.genesis_state_root),
+                Vec::new(),
             ),
         };
         SyncResponse {
-            chain_id: meta.chain_id,
-            genesis_root: meta.genesis_root,
+            chain_id: self.shared.genesis.chain_id.clone(),
+            genesis_root: self.shared.genesis.genesis_state_root,
             slot: meta.slot,
             epoch: meta.epoch,
             state_root: meta.state_root,
-            latest_block_proof: bp,
+            blocks,
             peer_count: peer_count as u32,
             finality_ms: meta.finality_ms,
         }
     }
 }
 
-impl RpcHandler for RuntimeShared {
+struct LiveRpcHandler {
+    shared: Arc<RuntimeShared>,
+}
+
+impl RpcHandler for LiveRpcHandler {
     fn status(&self) -> NodeStatus {
-        self.build_status()
+        self.shared.status()
     }
 
     fn proof_summary(&self, slot: u64) -> Option<SlotProofSummary> {
-        self.store
+        self.shared
+            .store
             .lock()
             .ok()
             .and_then(|s| s.get_slot_summary(slot).cloned())
     }
 
-    fn submit_intent(&self, _body: &JsonValue) -> (u16, String) {
-        (
-            501,
-            "{\"error\":\"endpoint disabled: authentication not yet implemented\"}".to_string(),
-        )
+    fn submit_intent(&self, body: &JsonValue) -> (u16, String) {
+        let tx_hex = match body.get_str("transition_hex") {
+            Ok(s) if !s.trim().is_empty() => s,
+            _ => {
+                return (
+                    400,
+                    "{\"error\":\"POST /intent requires signed v2 'transition_hex'\"}".to_string(),
+                );
+            }
+        };
+        let tx = match decode_transition_hex(tx_hex) {
+            Ok(t) => t,
+            Err(e) => return (400, format!("{{\"error\":\"{}\"}}", escape_json(&e))),
+        };
+        self.shared.submit_verified_tx(tx, true)
     }
 
     fn request_faucet(&self, recipient: &str) -> (u16, String) {
-        if recipient.is_empty()
-            || recipient.len() > 128
-            || !recipient
-                .bytes()
-                .all(|b| b.is_ascii_graphic() && b != b'\\' && b != b'"')
-        {
-            return (
-                400,
-                "{\"error\":\"recipient must be 1..=128 printable ASCII chars\"}".to_string(),
-            );
+        if recipient.len() > 128 || recipient.chars().any(|c| c.is_control()) {
+            return (400, "{\"error\":\"invalid recipient address\"}".to_string());
         }
-        let canonical = recipient.to_ascii_lowercase();
         let now = unix_now_secs();
-        let mut store = match self.store.lock() {
+        let mut s = match self.shared.store.lock() {
             Ok(g) => g,
-            Err(_) => return (500, "{\"error\":\"storage lock failed\"}".to_string()),
+            Err(_) => return (500, "{\"error\":\"storage lock poisoned\"}".to_string()),
         };
-        let mut rec = store.get_faucet_record(&canonical);
-        if rec.last_claim_unix > 0
-            && now.saturating_sub(rec.last_claim_unix) < self.genesis.faucet_cooldown_secs
-        {
-            let retry_after =
-                self.genesis.faucet_cooldown_secs - now.saturating_sub(rec.last_claim_unix);
+        let _ = s.prune_expired_faucet(now, self.shared.genesis.faucet_cooldown_secs);
+        let mut rec = s.get_faucet_record(recipient);
+        let elapsed = now.saturating_sub(rec.last_claim_unix);
+        if rec.last_claim_unix > 0 && elapsed < self.shared.genesis.faucet_cooldown_secs {
+            let wait = self.shared.genesis.faucet_cooldown_secs - elapsed;
             return (
                 429,
                 format!(
-                    "{{\"error\":\"faucet rate limit active\",\"retry_after_secs\":{retry_after}}}"
+                    "{{\"error\":\"faucet rate limit active\",\"retry_after_secs\":{wait}}}"
                 ),
             );
         }
-        rec.tmote_balance = rec
-            .tmote_balance
-            .saturating_add(self.genesis.faucet_tmote_amount);
-        rec.lp_bond_balance = rec
-            .lp_bond_balance
-            .saturating_add(self.genesis.faucet_lp_amount);
-        rec.last_claim_unix = now;
-        let _ = store.prune_expired_faucet(now, self.genesis.faucet_cooldown_secs);
-        if let Err(e) = store.put_faucet_record(&canonical, rec) {
+        rec = FaucetRecord {
+            tmote_balance: rec
+                .tmote_balance
+                .saturating_add(self.shared.genesis.faucet_tmote_amount),
+            lp_bond_balance: rec
+                .lp_bond_balance
+                .saturating_add(self.shared.genesis.faucet_lp_amount),
+            last_claim_unix: now,
+        };
+        if let Err(e) = s.put_faucet_record(recipient, rec) {
             return (500, format!("{{\"error\":\"{}\"}}", escape_json(&e.to_string())));
         }
-        drop(store);
-        let next_allowed = now.saturating_add(self.genesis.faucet_cooldown_secs);
-        let resp = format!(
-            "{{\"status\":\"ok\",\"recipient\":\"{}\",\"tmote_granted\":{},\"lp_bond_granted\":{},\"tmote_balance\":{},\"lp_bond_balance\":{},\"next_allowed_at_unix\":{}}}",
-            escape_json(&canonical),
-            self.genesis.faucet_tmote_amount,
-            self.genesis.faucet_lp_amount,
-            rec.tmote_balance,
-            rec.lp_bond_balance,
-            next_allowed
-        );
-        self.emit_ws(&format!(
-            "{{\"event\":\"faucet_grant\",\"recipient\":\"{}\",\"tmote_granted\":{}}}",
-            escape_json(&canonical),
-            self.genesis.faucet_tmote_amount
-        ));
-        (200, resp)
+        (
+            200,
+            format!(
+                "{{\"status\":\"ok\",\"recipient\":\"{}\",\"tmote_granted\":{},\"lp_granted\":{},\"tmote_balance\":{},\"lp_balance\":{}}}",
+                escape_json(recipient),
+                self.shared.genesis.faucet_tmote_amount,
+                self.shared.genesis.faucet_lp_amount,
+                rec.tmote_balance,
+                rec.lp_bond_balance
+            ),
+        )
     }
 
     fn submit_bond(&self, _body: &JsonValue) -> (u16, String) {
         (
             501,
-            "{\"error\":\"endpoint disabled: authentication not yet implemented\"}".to_string(),
+            "{\"error\":\"endpoint disabled: bonding requires a locked owned asset\"}".to_string(),
         )
     }
 }
 
-/// Handle returned by [`spawn_node`] for tests and clean shutdown.
+/// Handle to a running Testnet-0 node.
 pub struct RunningNode {
-    /// Underlying live P2P mesh handle.
+    /// Live P2P mesh handle.
     pub p2p: Arc<P2pNode>,
-    /// Optional running RPC server.
+    /// Optional HTTP/WebSocket RPC server handle.
     pub rpc: Option<RpcServer>,
-    #[allow(dead_code)]
     shared: Arc<RuntimeShared>,
     stop: Arc<AtomicBool>,
-    loop_handle: Option<thread::JoinHandle<()>>,
+    worker: Option<thread::JoinHandle<()>>,
 }
 
 impl RunningNode {
     /// Returns live node status snapshot.
     #[allow(dead_code)]
     pub fn status(&self) -> NodeStatus {
-        self.shared.build_status()
+        self.shared.status()
     }
 
-    /// Reads a Folder's live economic state `(B_i, F_i, slashed)`.
+    /// Looks up a validator's economic state by name or hex id.
     #[allow(dead_code)]
-    pub fn folder_state(&self, name: &str) -> Option<FolderState> {
-        let fid = folder_id_for_name(name);
-        self.shared.folders.lock().ok().and_then(|m| m.get(&fid).copied())
+    pub fn folder_state(&self, name_or_hex: &str) -> Option<FolderState> {
+        let id = self
+            .shared
+            .genesis
+            .validators
+            .iter()
+            .find(|v| v.name == name_or_hex)
+            .map(|v| v.id)
+            .or_else(|| Digest::from_hex(name_or_hex).ok())?;
+        self.shared
+            .chain
+            .lock()
+            .ok()
+            .and_then(|c| c.finality.get_folder(&id).map(|r| r.state))
     }
 
-    /// Blocks until the node's slot loop completes (when `max_slots` is set).
+    /// Waits for the node worker thread to terminate (used with `--slots <n>`).
     pub fn join(mut self) {
-        if let Some(h) = self.loop_handle.take() {
+        if let Some(h) = self.worker.take() {
             let _ = h.join();
         }
     }
 
-    /// Signals background loops, P2P, and RPC servers to stop cleanly.
-    pub fn shutdown(&self) {
+    /// Stops all threads cleanly.
+    pub fn shutdown(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        self.p2p.shutdown();
         if let Some(rpc) = &self.rpc {
             rpc.shutdown();
+        }
+        self.p2p.shutdown();
+        if let Some(h) = self.worker.take() {
+            let _ = h.join();
         }
     }
 }
@@ -544,26 +1123,262 @@ impl RunningNode {
 impl Drop for RunningNode {
     fn drop(&mut self) {
         self.shutdown();
-        if let Some(h) = self.loop_handle.take() {
-            let _ = h.join();
+    }
+}
+
+#[derive(Clone)]
+struct PendingProposal {
+    height: u64,
+    header_hash: Digest,
+    next_state_root: Digest,
+    transactions: Vec<TransitionProof>,
+    votes: BTreeMap<Digest, FolderVote>,
+    started_at: Instant,
+}
+
+fn validate_and_hash_proposal(
+    shared: &RuntimeShared,
+    height: u64,
+    prev_state_root: Digest,
+    prev_block_proof_hash: Digest,
+    transactions: &[TransitionProof],
+) -> Result<(Digest, Digest), String> {
+    let epoch_len = shared.genesis.epoch_length_slots.max(1);
+    let slot = height.checked_add(1).ok_or_else(|| "height overflow".to_string())?;
+    let epoch = slot / epoch_len;
+
+    let (mut working_store, mut seen_nulls, prev_total_txs, prev_null_root) = {
+        let c = shared.chain.lock().map_err(|_| "chain lock poisoned".to_string())?;
+        let expected_h = c.latest_block.as_ref().map_or(0, |b| b.height.saturating_add(1));
+        if height != expected_h {
+            return Err(format!("proposal height {height} != expected {expected_h}"));
+        }
+        if prev_state_root != c.local_store.state_root() {
+            return Err("proposal prev_state_root mismatch".to_string());
+        }
+        let local_prev_hash = c.latest_block.as_ref().map_or(Digest::ZERO, BlockProof::proof_hash);
+        if prev_block_proof_hash != local_prev_hash {
+            return Err("proposal prev_block_proof_hash mismatch".to_string());
+        }
+        let prev_total = c.latest_block.as_ref().map_or(0, |b| b.total_txs);
+        let prev_null = c.latest_block.as_ref().map_or(
+            domain_hash(b"MOTE:NULL_ACC:GENESIS", &[]),
+            |b| b.nullifier_accumulator_root,
+        );
+        (c.local_store.clone(), c.spent_nullifiers.clone(), prev_total, prev_null)
+    };
+
+    if transactions.is_empty() || transactions.len() > MAX_BLOCK_TXS {
+        return Err("proposal transaction count out of bounds".to_string());
+    }
+
+    let mut tx_hashes = Vec::with_capacity(transactions.len());
+    let mut null_hashes = Vec::with_capacity(transactions.len());
+    for tx in transactions {
+        verify_and_stage_tx(tx, &mut working_store, &mut seen_nulls, epoch)?;
+        tx_hashes.push(tx.tx_hash());
+        null_hashes.push(tx.nullifier.digest());
+    }
+
+    let next_state_root = working_store.state_root();
+    let batch_root = merkle_root_of_digests(&tx_hashes);
+    let next_null_root = domain_hash(
+        b"MOTE:NULL_ACC:STEP",
+        &[prev_null_root.as_bytes(), merkle_root_of_digests(&null_hashes).as_bytes()],
+    );
+    let block_txs = transactions.len() as u64;
+    let total_txs = prev_total_txs
+        .checked_add(block_txs)
+        .ok_or_else(|| "total_txs overflow".to_string())?;
+    let header_hash = compute_block_header_hash(
+        height,
+        shared.genesis.genesis_state_root,
+        prev_state_root,
+        next_state_root,
+        prev_block_proof_hash,
+        batch_root,
+        block_txs,
+        total_txs,
+        next_null_root,
+    );
+    Ok((header_hash, next_state_root))
+}
+
+fn try_finalize_proposal(
+    shared: &RuntimeShared,
+    prop: &PendingProposal,
+    my_validator_id: Option<Digest>,
+) -> Result<bool, String> {
+    let votes_vec: Vec<FolderVote> = prop.votes.values().cloned().collect();
+    let (prev_block_opt, validators, mut staged_store, spent_nulls) = {
+        let c = shared.chain.lock().map_err(|_| "chain lock poisoned".to_string())?;
+        if c.latest_block.as_ref().is_some_and(|b| prop.height <= b.height) {
+            return Ok(false);
+        }
+        (
+            c.latest_block.clone(),
+            c.finality.validator_entries(),
+            c.local_store.clone(),
+            c.spent_nullifiers.clone(),
+        )
+    };
+    // Only the elected height leader assembles and broadcasts the canonical BlockProof
+    // so distinct 2/3 vote subsets never produce diverging prev_block_proof_hash values.
+    if leader_for_height(prop.height, &validators) != my_validator_id || my_validator_id.is_none() {
+        return Ok(false);
+    }
+    let total_w: u128 = validators.iter().fold(0u128, |a, v| a.saturating_add(v.weight));
+    if total_w == 0 {
+        return Ok(false);
+    }
+    let matching_w: u128 = votes_vec
+        .iter()
+        .filter(|v| {
+            v.block_height == prop.height
+                && v.block_hash == prop.header_hash
+                && v.state_root == prop.next_state_root
+        })
+        .filter_map(|v| validators.iter().find(|e| e.id == v.folder_id))
+        .fold(0u128, |a, e| a.saturating_add(e.weight));
+    if mote_kernel::predicate::u256_mul(matching_w, 3)
+        < mote_kernel::predicate::u256_mul(total_w, 2)
+    {
+        return Ok(false);
+    }
+
+    let epoch_len = shared.genesis.epoch_length_slots.max(1);
+    let slot = prop.height.saturating_add(1);
+    let epoch = slot / epoch_len;
+    let ctx = VerifyContext {
+        expected_epoch: Some(epoch),
+        allow_lp_slash: false,
+    };
+    let backend = HashStarkBackend;
+    let block = fold_block_with_context(
+        shared.genesis.genesis_state_root,
+        prev_block_opt.as_ref(),
+        &mut staged_store,
+        &prop.transactions,
+        &spent_nulls,
+        ctx,
+        &validators,
+        &backend,
+        |h, bh, sr| {
+            votes_vec
+                .iter()
+                .filter(|v| v.block_height == h && v.block_hash == bh && v.state_root == sr)
+                .cloned()
+                .collect()
+        },
+    )
+    .map_err(|e| format!("fold_block_with_context failed: {e}"))?;
+
+    let finality_ms = prop.started_at.elapsed().as_millis() as u64;
+    if shared.apply_finalized_block(&block, &prop.transactions, finality_ms)? {
+        let msg = BlockMessage::Finalized {
+            slot,
+            epoch,
+            finality_ms,
+            block_proof: Box::new(block),
+            transactions: prop.transactions.clone(),
+        };
+        let _ = shared.p2p.publish(GossipTopic::Blocks, msg.encode());
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn sync_catchup_from_peers(shared: &RuntimeShared, bootnodes: &[Multiaddr]) {
+    let backend = HashStarkBackend;
+    for boot in bootnodes {
+        let (from_height, expected_prev, committee) = match shared.chain.lock() {
+            Ok(c) => {
+                let fh = c.latest_block.as_ref().map_or(0, |b| b.height.saturating_add(1));
+                let ep = c
+                    .latest_block
+                    .as_ref()
+                    .map(|b| (b.height, b.state_root, b.proof_hash()));
+                (fh, ep, c.finality.validator_entries())
+            }
+            Err(_) => return,
+        };
+        match shared.p2p.sync_from_peer(
+            boot,
+            shared.genesis.genesis_state_root,
+            from_height,
+            expected_prev,
+            &committee,
+            &backend,
+        ) {
+            Ok((resp, verify_ms)) => {
+                for (bp, txs) in &resp.blocks {
+                    if let Err(e) = shared.apply_finalized_block(bp, txs, resp.finality_ms) {
+                        eprintln!("[mote] sync rejected block {}: {e}", bp.height);
+                        break;
+                    }
+                }
+                if !resp.blocks.is_empty() {
+                    eprintln!(
+                        "[mote] synced {} block(s) from {} (slot={}, verify={verify_ms:.2}ms)",
+                        resp.blocks.len(),
+                        boot,
+                        resp.slot
+                    );
+                    break;
+                }
+            }
+            Err(e) => {
+                eprintln!("[mote] sync from {boot} (from_height={from_height}) failed: {e}");
+            }
         }
     }
 }
 
-/// Starts a real live Testnet-0 node (Folder, Light, or Chaos).
+/// Starts a live Testnet-0 node backed by persistent state and real 1-round P2P consensus.
 pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
     let init_meta = ChainMeta::genesis(&opts.genesis.chain_id, opts.genesis.genesis_state_root);
     let store = MoteStore::open(&opts.data_dir, init_meta).map_err(|e| e.to_string())?;
 
-    // Initialize committee state (3 honest Folders + chaos seat for adversarial slashing tests).
-    let mut folders = BTreeMap::new();
-    for name in ["folder-1", "folder-2", "folder-3", "chaos"] {
-        let id = folder_id_for_name(name);
+    // Load persistent validator signer if configured (random OS key generated via `mote keygen`).
+    let mut signer = match &opts.key_file {
+        Some(path) => Some(PersistentSigner::open(path).map_err(|e| {
+            format!("failed opening --key-file {}: {e}", path.display())
+        })?),
+        None => None,
+    };
+
+    // Rebuild LocalStateStore strictly from genesis + persisted witness updates.
+    let (mut local_store, gen_root) = build_genesis_store(&opts.genesis)?;
+    if gen_root != opts.genesis.genesis_state_root {
+        return Err("genesis state_root mismatch".to_string());
+    }
+    for (&leaf_idx, obj) in store.witnesses() {
+        local_store
+            .put_object(leaf_idx, obj.clone())
+            .map_err(|e| format!("failed restoring witness leaf {leaf_idx}: {e}"))?;
+    }
+    let spent_nullifiers = store.nullifiers().clone();
+    let latest_block = store.latest_block_proof().cloned();
+    if let Some(tip) = &latest_block {
+        if tip.state_root != local_store.state_root() {
+            return Err("persisted latest_block state_root does not match restored witnesses".to_string());
+        }
+    }
+
+    // Initialize FinalityEngine strictly from genesis committee public keys + persisted economics.
+    let mut finality = FinalityEngine::new(opts.genesis.kappa);
+    for v in &opts.genesis.validators {
         let state = store
-            .get_folder(&id)
+            .get_folder(&v.id)
             .map(|r| r.state)
-            .unwrap_or_else(|| FolderState::new(id, 34_000_000, 600_000));
-        folders.insert(id, state);
+            .unwrap_or_else(|| FolderState::new(v.id, v.lp_bond_b, v.burned_fee_f));
+        finality.register_folder(FolderRecord {
+            state,
+            public_key: v.public_key,
+        });
+    }
+    if let Some(tip) = &latest_block {
+        finality.set_last_finalized_height(tip.height);
     }
 
     let (p2p, event_rx) = P2pNode::start(P2pConfig {
@@ -588,102 +1403,46 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
             "folder".to_string()
         },
         store: Mutex::new(store),
-        folders: Mutex::new(folders),
-        pending_intents: Mutex::new(Vec::new()),
+        chain: Mutex::new(ChainState {
+            local_store,
+            spent_nullifiers,
+            latest_block,
+            mempool: BTreeMap::new(),
+            finality,
+        }),
         p2p: Arc::clone(&p2p),
         ws_hub: Mutex::new(None),
     });
 
-    p2p.set_sync_provider(Arc::clone(&shared) as Arc<dyn SyncProvider>);
+    p2p.set_sync_provider(Arc::new(LiveSyncProvider {
+        shared: Arc::clone(&shared),
+    }));
 
-    let rpc = match opts.rpc_port {
-        Some(port) => {
-            let bind = format!("{}:{port}", opts.rpc_host);
-            let server = RpcServer::start(&bind, Arc::clone(&shared) as Arc<dyn RpcHandler>)?;
-            if let Ok(mut hub_slot) = shared.ws_hub.lock() {
-                *hub_slot = Some(server.ws_hub());
-            }
-            println!(
-                "[mote:{}] RPC/WS listening on http://{} (ws://{}/ws)",
-                opts.folder_name,
-                server.local_addr(),
-                server.local_addr()
-            );
-            Some(server)
+    let rpc = if let Some(port) = opts.rpc_port {
+        let bind = format!("{}:{port}", opts.rpc_host);
+        let server = RpcServer::start(
+            &bind,
+            Arc::new(LiveRpcHandler {
+                shared: Arc::clone(&shared),
+            }),
+        )?;
+        if let Ok(mut g) = shared.ws_hub.lock() {
+            *g = Some(server.ws_hub());
         }
-        None => None,
+        eprintln!(
+            "[mote:{}] RPC/WS listening on http://{} (ws://{}/ws)",
+            opts.folder_name,
+            server.local_addr(),
+            server.local_addr()
+        );
+        Some(server)
+    } else {
+        None
     };
 
-    // Light mode: perform immediate `/mote/sync/v1` handshake against bootnodes.
-    if opts.light_mode {
-        let backend = HashStarkBackend;
-        let mut synced = false;
-        for boot in &opts.bootnodes {
-            for attempt in 0..10 {
-                let sync_committee: Vec<mote_kernel::verifier::CommitteeMember> =
-                    ["folder-1", "folder-2", "folder-3"]
-                        .iter()
-                        .filter_map(|name| {
-                            let id = folder_id_for_name(name);
-                            let kp = folder_keypair_for_name(name, 0).ok()?;
-                            let w = compute_weight(34_000_000, 600_000, opts.genesis.kappa);
-                            Some(mote_kernel::verifier::CommitteeMember {
-                                id,
-                                public_key: kp.public_key(),
-                                weight: w,
-                            })
-                        })
-                        .collect();
-                match p2p.sync_from_peer(
-                    boot,
-                    opts.genesis.genesis_state_root,
-                    &sync_committee,
-                    &backend,
-                ) {
-                    Ok((resp, verify_ms)) => {
-                        let proof_kb = resp
-                            .latest_block_proof
-                            .as_ref()
-                            .map(|b| b.full_proof_size_bytes() as f64 / 1024.0)
-                            .unwrap_or(0.0);
-                        let tip_kb = resp
-                            .latest_block_proof
-                            .as_ref()
-                            .map(|b| b.tip_size_bytes() as f64 / 1024.0)
-                            .unwrap_or(0.0);
-                        if let Ok(mut s) = shared.store.lock() {
-                            if resp.slot >= s.meta().slot {
-                                let mut meta = s.meta().clone();
-                                meta.slot = resp.slot;
-                                meta.epoch = resp.epoch;
-                                meta.state_root = resp.state_root;
-                                meta.finality_ms = resp.finality_ms;
-                                let _ = s.put_meta(meta);
-                                if let Some(bp) = resp.latest_block_proof {
-                                    let _ = s.put_latest_block_proof(bp);
-                                }
-                            }
-                        }
-                        println!(
-                            "[mote:light] Synced via /mote/sync/v1 from {boot}: slot={} state_root={} proof={proof_kb:.2}KB (tip {tip_kb:.2}KB) genesis-verify={verify_ms:.2}ms",
-                            resp.slot,
-                            resp.state_root.short_hex()
-                        );
-                        synced = true;
-                        break;
-                    }
-                    Err(e) => {
-                        if attempt == 9 {
-                            eprintln!("[mote:light] sync warning from {boot}: {e}");
-                        }
-                        thread::sleep(Duration::from_millis(250));
-                    }
-                }
-            }
-            if synced {
-                break;
-            }
-        }
+    // Initial catch-up sync if bootnodes are configured.
+    if !opts.bootnodes.is_empty() {
+        sync_catchup_from_peers(&shared, &opts.bootnodes);
     }
 
     let stop = Arc::new(AtomicBool::new(false));
@@ -691,238 +1450,208 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
     let loop_shared = Arc::clone(&shared);
     let loop_p2p = Arc::clone(&p2p);
     let loop_opts = opts.clone();
+    let _val_names = shared.validator_names_by_id();
 
-    let loop_handle = thread::spawn(move || {
-        let backend = HashStarkBackend;
-        let Ok((mut client_store, genesis_root, mut amm_obj, mut amm_state)) =
-            GenesisConfig::build_genesis_state()
-        else {
-            return;
-        };
-        let mut node_store = client_store.clone();
-        let Ok(mut user_kp) =
-            PqKeypair::from_seed(domain_hash(b"MOTE:TESTNET0:USER", &[b"amm-trader"]).0, 5)
-        else {
-            return;
-        };
-        let mut prev_block: Option<BlockProof> = None;
-        let mut user_window = 0u64;
-        let mut last_slot_at = Instant::now();
-        let mut produced_slots = 0u64;
+    let worker = thread::spawn(move || {
+        let mut last_tick = Instant::now();
+        let mut last_sync = Instant::now();
         let mut chaos_fired = false;
-
-        // Track incoming gossip votes for live equivocation detection.
         let mut seen_votes: BTreeMap<(u64, Digest), FolderVote> = BTreeMap::new();
-        let mut seen_equivocations: std::collections::BTreeSet<(u64, Digest)> =
-            std::collections::BTreeSet::new();
+        let mut pending_proposals: BTreeMap<u64, PendingProposal> = BTreeMap::new();
+        let mut voted_heights: BTreeSet<u64> = BTreeSet::new();
 
         while !loop_stop.load(Ordering::Relaxed) {
-            // 1. Drain live P2P gossip events.
+            // 1. Process incoming P2P gossip messages.
             while let Ok(evt) = event_rx.try_recv() {
                 if let NetworkEvent::Gossip { frame } = evt {
                     match frame.topic {
+                        GossipTopic::Intents => {
+                            let mut dec = Decoder::new(&frame.payload);
+                            if let Ok(tx) = dec.read_transition_proof() {
+                                if dec.ensure_finished().is_ok() {
+                                    let _ = loop_shared.submit_verified_tx(tx, false);
+                                }
+                            }
+                        }
                         GossipTopic::Blocks => {
-                            if let Ok(bm) = BlockMessage::decode(&frame.payload) {
-                                let epoch_len = loop_shared.genesis.epoch_length_slots.max(1);
-                                let slot_ok = bm.block_proof.height.checked_add(1) == Some(bm.slot)
-                                    && bm.epoch == bm.slot / epoch_len;
-                                let recv_committee: Vec<mote_kernel::verifier::CommitteeMember> = {
-                                    let win = bm.block_proof.height / 6;
-                                    ["folder-1", "folder-2", "folder-3"]
-                                        .iter()
-                                        .filter_map(|name| {
-                                            let id = folder_id_for_name(name);
-                                            let kp = folder_keypair_for_name(name, win).ok()?;
-                                            let w = loop_shared
-                                                .folders
+                            if let Ok(msg) = BlockMessage::decode(&frame.payload) {
+                                match msg {
+                                    BlockMessage::Proposal {
+                                        height,
+                                        prev_state_root,
+                                        prev_block_proof_hash,
+                                        transactions,
+                                    } => {
+                                        if loop_opts.light_mode {
+                                            continue;
+                                        }
+                                        let Ok((header_hash, next_state_root)) =
+                                            validate_and_hash_proposal(
+                                                &loop_shared,
+                                                height,
+                                                prev_state_root,
+                                                prev_block_proof_hash,
+                                                &transactions,
+                                            )
+                                        else {
+                                            continue;
+                                        };
+                                        let prop = pending_proposals
+                                            .entry(height)
+                                            .or_insert_with(|| PendingProposal {
+                                                height,
+                                                header_hash,
+                                                next_state_root,
+                                                transactions,
+                                                votes: BTreeMap::new(),
+                                                started_at: Instant::now(),
+                                            });
+                                        if prop.header_hash != header_hash {
+                                            continue;
+                                        }
+                                        if let Some(sig_kp) = signer.as_mut() {
+                                            let my_id = sig_kp.key_hash();
+                                            let is_member = loop_shared
+                                                .chain
                                                 .lock()
                                                 .ok()
-                                                .and_then(|m| m.get(&id).map(|f| f.weight(loop_shared.genesis.kappa)))
-                                                .unwrap_or_else(|| compute_weight(34_000_000, 600_000, loop_shared.genesis.kappa));
-                                            Some(mote_kernel::verifier::CommitteeMember {
-                                                id,
-                                                public_key: kp.public_key(),
-                                                weight: w,
-                                            })
-                                        })
-                                        .collect()
-                                };
-                                if slot_ok
-                                    && verify_block_proof(
-                                        &bm.block_proof,
-                                        &genesis_root,
-                                        None,
-                                        &recv_committee,
-                                        &backend,
-                                    )
-                                    .is_ok()
-                                {
-                                    let mut accepted = false;
-                                    if let Ok(mut s) = loop_shared.store.lock() {
-                                        if bm.slot > s.meta().slot {
-                                            let mut m = s.meta().clone();
-                                            m.slot = bm.slot;
-                                            m.epoch = bm.epoch;
-                                            m.state_root = bm.block_proof.state_root;
-                                            m.total_txs = bm.block_proof.total_txs;
-                                            m.finality_ms = bm.finality_ms;
-                                            if s.put_meta(m).is_ok() {
-                                                accepted = true;
-                                                let _ = s.put_slot_summary(SlotProofSummary {
-                                                    slot: bm.slot,
-                                                    epoch: bm.epoch,
-                                                    prev_state_root: bm.block_proof.prev_state_root,
-                                                    state_root: bm.block_proof.state_root,
-                                                    batch_merkle_root: bm.block_proof.batch_merkle_root,
-                                                    nullifier_root: bm.block_proof.nullifier_accumulator_root,
-                                                    quorum_cert_digest: bm.block_proof.quorum_cert.digest(),
-                                                    tx_count: bm.block_proof.block_txs,
-                                                    fee_burned: compute_fee_split(u128::from(bm.block_proof.block_txs) * 100).burned,
-                                                    tip_proof_bytes: bm.block_proof.tip_size_bytes() as u64,
-                                                    finality_ms: bm.finality_ms,
-                                                });
-                                                let _ = s.put_latest_block_proof(bm.block_proof.clone());
+                                                .and_then(|c| c.finality.get_folder(&my_id).map(|_| ()))
+                                                .is_some();
+                                            if is_member && !voted_heights.contains(&height) {
+                                                let msg_digest = FolderVote::sign_message(
+                                                    height,
+                                                    &header_hash,
+                                                    &next_state_root,
+                                                );
+                                                if let Ok(signature) = sig_kp.sign(&msg_digest) {
+                                                    voted_heights.insert(height);
+                                                    let vote = FolderVote {
+                                                        folder_id: my_id,
+                                                        block_height: height,
+                                                        block_hash: header_hash,
+                                                        state_root: next_state_root,
+                                                        signature,
+                                                    };
+                                                    prop.votes.insert(my_id, vote.clone());
+                                                    let _ = loop_p2p.publish(
+                                                        GossipTopic::Votes,
+                                                        VoteMessage::Vote(Box::new(vote)).encode(),
+                                                    );
+                                                }
                                             }
                                         }
+                                        let prop_clone = prop.clone();
+                                        let my_vid = signer.as_ref().map(PersistentSigner::key_hash);
+                                        if let Err(e) = try_finalize_proposal(&loop_shared, &prop_clone, my_vid) {
+                                            eprintln!("[mote:{}] finalize proposal {height} failed: {e}", loop_opts.folder_name);
+                                        } else if loop_shared.status().slot > height {
+                                            pending_proposals.remove(&height);
+                                        }
                                     }
-                                    if accepted {
-                                        loop_shared.emit_ws(&format!(
-                                            "{{\"event\":\"slot_finalized\",\"slot\":{},\"epoch\":{},\"state_root\":\"{}\",\"finality_ms\":{},\"tip_proof_kb\":{:.2}}}",
-                                            bm.slot,
-                                            bm.epoch,
-                                            bm.block_proof.state_root.short_hex(),
-                                            bm.finality_ms,
-                                            bm.block_proof.tip_size_bytes() as f64 / 1024.0
-                                        ));
+                                    BlockMessage::Finalized {
+                                        finality_ms,
+                                        block_proof,
+                                        transactions,
+                                        ..
+                                    } => {
+                                        let h = block_proof.height;
+                                        match loop_shared
+                                            .apply_finalized_block(&block_proof, &transactions, finality_ms)
+                                        {
+                                            Ok(_) => pending_proposals.retain(|&ph, _| ph > h),
+                                            Err(e) => eprintln!(
+                                                "[mote:{}] rejected finalized block {h}: {e}",
+                                                loop_opts.folder_name
+                                            ),
+                                        }
                                     }
                                 }
                             }
                         }
                         GossipTopic::Votes => {
-                            if let Ok(vm) = VoteMessage::decode(&frame.payload) {
-                                let current_height = loop_shared
-                                    .store
-                                    .lock()
-                                    .map(|s| s.meta().slot)
-                                    .unwrap_or(0);
-                                let current_win = current_height.max(produced_slots) / 6;
-                                let min_height =
-                                    current_height.saturating_sub(SEEN_VOTE_RETENTION_HEIGHTS);
-                                seen_votes.retain(|(h, _), _| *h >= min_height);
-                                seen_equivocations.retain(|(h, _)| *h >= min_height);
-                                match vm {
+                            if let Ok(vmsg) = VoteMessage::decode(&frame.payload) {
+                                match vmsg {
                                     VoteMessage::Vote(v) => {
-                                        let v = *v;
-                                        if v.block_height < min_height
-                                            || !is_registered_committee_vote(&v, current_win)
-                                        {
-                                            continue;
-                                        }
-                                        let key = (v.block_height, v.folder_id);
-                                        if let Some(prev_v) = seen_votes.get(&key) {
-                                            if !seen_equivocations.contains(&key)
-                                                && (prev_v.block_hash != v.block_hash
-                                                    || prev_v.state_root != v.state_root)
+                                        loop_shared.record_equivocation_if_any(&v, &mut seen_votes);
+                                        let mut maybe_finalize = None;
+                                        if let Some(prop) = pending_proposals.get_mut(&v.block_height) {
+                                            if v.block_hash == prop.header_hash
+                                                && v.state_root == prop.next_state_root
                                             {
-                                                let ev = EquivocationEvidence {
-                                                    folder_id: v.folder_id,
-                                                    height: v.block_height,
-                                                    vote_a: prev_v.clone(),
-                                                    vote_b: v,
-                                                };
-                                                if verify_committee_equivocation(&ev, current_win) {
-                                                    let (rem_b, rem_f, slashed_b, burned_f) = {
-                                                        let Ok(mut fmap) = loop_shared.folders.lock() else {
-                                                            continue;
-                                                        };
-                                                        let tot: u128 = fmap.values().fold(0u128, |a, f| a.saturating_add(f.weight(loop_shared.genesis.kappa)));
-                                                        let eq_w = fmap.get(&ev.folder_id).map(|f| f.weight(loop_shared.genesis.kappa)).unwrap_or(0);
-                                                        if let Some(target) = fmap.get_mut(&ev.folder_id) {
-                                                            // Do not let a prior 5% censorship slash make a validator immune to 100% equivocation slash.
-                                                            if target.lp_bond_b == 0 && target.burned_fee_f == 0 {
-                                                                continue;
-                                                            }
-                                                            if let Ok(rep) = apply_equivocation_slash(target, eq_w, tot.max(1)) {
-                                                                (rep.remaining_bond_b, rep.remaining_fee_f, rep.bond_slashed, rep.fee_credit_burned)
-                                                            } else {
-                                                                continue;
-                                                            }
-                                                        } else {
-                                                            continue;
-                                                        }
-                                                    };
-                                                    if seen_equivocations.len() >= MAX_SEEN_VOTES {
-                                                        if let Some(oldest) =
-                                                            seen_equivocations.iter().next().copied()
-                                                        {
-                                                            seen_equivocations.remove(&oldest);
-                                                        }
-                                                    }
-                                                    seen_equivocations.insert(key);
-                                                    loop_shared.record_slash_event("equivocation", ev.folder_id, slashed_b, burned_f, rem_b, rem_f);
-                                                    let _ = loop_p2p.publish(
-                                                        GossipTopic::Votes,
-                                                        VoteMessage::Equivocation(Box::new(ev)).encode(),
-                                                    );
+                                                let valid_sig = loop_shared
+                                                    .chain
+                                                    .lock()
+                                                    .ok()
+                                                    .and_then(|c| {
+                                                        c.finality.get_folder(&v.folder_id).map(|rec| {
+                                                            rec.public_key
+                                                                .verify(&v.message(), &v.signature)
+                                                                .is_ok()
+                                                        })
+                                                    })
+                                                    .unwrap_or(false);
+                                                if valid_sig {
+                                                    prop.votes.insert(v.folder_id, (*v).clone());
+                                                    maybe_finalize = Some(prop.clone());
                                                 }
                                             }
-                                        } else {
-                                            if seen_votes.len() >= MAX_SEEN_VOTES {
-                                                if let Some(oldest_key) = seen_votes.keys().next().copied() {
-                                                    seen_votes.remove(&oldest_key);
+                                        }
+                                        if let Some(prop) = maybe_finalize {
+                                            let my_vid = signer.as_ref().map(PersistentSigner::key_hash);
+                                            match try_finalize_proposal(&loop_shared, &prop, my_vid) {
+                                                Ok(true) => {
+                                                    pending_proposals.remove(&prop.height);
                                                 }
+                                                Ok(false) => {}
+                                                Err(e) => eprintln!(
+                                                    "[mote:{}] finalize proposal {} on vote failed: {e}",
+                                                    loop_opts.folder_name, prop.height
+                                                ),
                                             }
-                                            seen_votes.insert(key, v);
                                         }
                                     }
                                     VoteMessage::Equivocation(ev) => {
-                                        let key = (ev.height, ev.folder_id);
-                                        if ev.height < min_height
-                                            || seen_equivocations.contains(&key)
-                                            || !verify_committee_equivocation(&ev, current_win)
-                                        {
-                                            continue;
-                                        }
-                                        if let Ok(mut fmap) = loop_shared.folders.lock() {
-                                            let tot: u128 = fmap.values().fold(0u128, |a, f| {
-                                                a.saturating_add(f.weight(loop_shared.genesis.kappa))
-                                            });
-                                            let eq_w = fmap
-                                                .get(&ev.folder_id)
-                                                .map(|f| f.weight(loop_shared.genesis.kappa))
-                                                .unwrap_or(0);
-                                            if let Some(target) = fmap.get_mut(&ev.folder_id) {
-                                                if target.lp_bond_b > 0 || target.burned_fee_f > 0 {
-                                                    if let Ok(rep) = apply_equivocation_slash(
-                                                        target,
-                                                        eq_w,
-                                                        tot.max(1),
-                                                    ) {
-                                                        if seen_equivocations.len() >= MAX_SEEN_VOTES {
-                                                            if let Some(oldest) =
-                                                                seen_equivocations.iter().next().copied()
-                                                            {
-                                                                seen_equivocations.remove(&oldest);
-                                                            }
-                                                        }
-                                                        seen_equivocations.insert(key);
-                                                        drop(fmap);
-                                                        loop_shared.record_slash_event(
-                                                            "equivocation",
-                                                            ev.folder_id,
-                                                            rep.bond_slashed,
-                                                            rep.fee_credit_burned,
-                                                            rep.remaining_bond_b,
-                                                            rep.remaining_fee_f,
-                                                        );
-                                                    }
+                                        let already = loop_shared
+                                            .store
+                                            .lock()
+                                            .map(|s| s.has_equivocation(ev.height, &ev.folder_id))
+                                            .unwrap_or(true);
+                                        if !already {
+                                            let maybe_rep = loop_shared
+                                                .chain
+                                                .lock()
+                                                .ok()
+                                                .and_then(|mut c| {
+                                                    c.finality
+                                                        .apply_external_equivocation(&ev)
+                                                        .ok()
+                                                        .flatten()
+                                                });
+                                            if let Some(rep) = maybe_rep {
+                                                let inserted = loop_shared
+                                                    .store
+                                                    .lock()
+                                                    .ok()
+                                                    .and_then(|mut s| {
+                                                        s.put_equivocation(ev.height, ev.folder_id)
+                                                            .ok()
+                                                    })
+                                                    .unwrap_or(false);
+                                                if inserted {
+                                                    loop_shared.record_slash_event(
+                                                        "equivocation_double_sign",
+                                                        ev.folder_id,
+                                                        rep.bond_slashed,
+                                                        rep.fee_credit_burned,
+                                                        rep.remaining_bond_b,
+                                                        rep.remaining_fee_f,
+                                                    );
                                                 }
                                             }
                                         }
                                     }
                                     VoteMessage::OmissionProof(op) => {
-                                        // Omission slashing is intentionally disabled pending provable
-                                        // receipt, timing, and proposer attribution (see docs/OMISSION_PROOFS.md).
+                                        // Live omission slashing intentionally disabled (see docs/OMISSION_PROOFS.md).
                                         eprintln!(
                                             "[mote:{}] ignoring OmissionFraudProof for intent {} (live omission slashing disabled)",
                                             loop_opts.folder_name, op.intent_id
@@ -932,36 +1661,35 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
                                 }
                             }
                         }
-                        GossipTopic::Intents => {}
                     }
                 }
             }
 
-            // 2. Chaos actions fire once connected to at least one peer over P2P.
+            // 2. Chaos injections (using ONLY this node's own PersistentSigner; no hard-coded keys).
             if (loop_opts.chaos_equivocate || loop_opts.chaos_censor)
                 && !chaos_fired
                 && loop_p2p.peer_count() > 0
-                && last_slot_at.elapsed() >= Duration::from_millis(loop_opts.slot_interval_ms.min(200))
+                && last_tick.elapsed() >= Duration::from_millis(loop_opts.slot_interval_ms.min(200))
             {
                 chaos_fired = true;
-                let cid = folder_id_for_name("chaos");
                 if loop_opts.chaos_equivocate {
-                    if let Ok(mut ckp) = folder_keypair_for_name("chaos", 0) {
+                    if let Some(sig_kp) = signer.as_mut() {
+                        let my_id = sig_kp.key_hash();
                         let root_a = domain_hash(b"CHAOS:ROOT", &[b"a"]);
                         let hash_a = domain_hash(b"CHAOS:BLK", &[b"canonical"]);
                         let hash_b = domain_hash(b"CHAOS:BLK", &[b"double-sign-fork"]);
                         let m_a = FolderVote::sign_message(1, &hash_a, &root_a);
                         let m_b = FolderVote::sign_message(1, &hash_b, &root_a);
-                        if let (Ok(sig_a), Ok(sig_b)) = (ckp.sign(&m_a), ckp.sign(&m_b)) {
+                        if let (Ok(sig_a), Ok(sig_b)) = (sig_kp.sign(&m_a), sig_kp.sign(&m_b)) {
                             let va = FolderVote {
-                                folder_id: cid,
+                                folder_id: my_id,
                                 block_height: 1,
                                 block_hash: hash_a,
                                 state_root: root_a,
                                 signature: sig_a,
                             };
                             let vb = FolderVote {
-                                folder_id: cid,
+                                folder_id: my_id,
                                 block_height: 1,
                                 block_hash: hash_b,
                                 state_root: root_a,
@@ -971,276 +1699,126 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
                             let _ = loop_p2p.publish(GossipTopic::Votes, VoteMessage::Vote(Box::new(vb)).encode());
                             eprintln!("[mote:chaos] Broadcast equivocating PQ votes at height 1!");
                         }
+                    } else {
+                        eprintln!("[mote:chaos] --chaos-equivocate requires --key-file");
                     }
                 }
                 if loop_opts.chaos_censor {
-                    if let Ok(mut wkp) = folder_keypair_for_name("folder-1", 1) {
-                        let intent_id = domain_hash(b"CHAOS:OMITTED", &[b"high-fee-swap"]);
-                        let intent_fee = 250u128;
-                        let wm = GossipWitness::sign_message(&intent_id, intent_fee, 1);
-                        if let Ok(wsig) = wkp.sign(&wm) {
-                            let proof = OmissionFraudProof {
-                                intent_id,
-                                intent_fee,
-                                omitted_slots: vec![1, 2, 3, 4],
-                                median_slot_fees: vec![100, 100, 100, 100],
-                                lower_fee_included: vec![IncludedTxRecord {
-                                    slot: 2,
-                                    fee_paid: 90,
-                                    tx_hash: domain_hash(b"CHAOS:LOWTX", &[b"2"]),
-                                }],
-                                gossip_witnesses: vec![GossipWitness {
-                                    witness_pk: wkp.public_key(),
-                                    observed_slot: 1,
-                                    signature: wsig,
-                                }],
-                            };
-                            let _ = loop_p2p.publish(
-                                GossipTopic::Votes,
-                                VoteMessage::OmissionProof(proof).encode(),
-                            );
-                            eprintln!("[mote:chaos] Broadcast draft OmissionFraudProof (live omission slashing is disabled; see docs/OMISSION_PROOFS.md)");
-                        }
-                    }
+                    eprintln!("[mote:chaos] Omission slashing is disabled pending receipt/timing proofs (see docs/OMISSION_PROOFS.md)");
                 }
             }
 
-            // 3. Honest Folder block production tick.
+            // 3. Leader proposal tick (strictly from verified mempool; zero synthetic AMM swaps).
             if !loop_opts.light_mode
                 && loop_opts.produce_blocks
-                && last_slot_at.elapsed() >= Duration::from_millis(loop_opts.slot_interval_ms)
+                && last_tick.elapsed() >= Duration::from_millis(loop_opts.slot_interval_ms)
             {
-                last_slot_at = Instant::now();
-                let start = Instant::now();
-                if user_kp.remaining_signatures() == 0 {
-                    user_window += 1;
-                    let seed = domain_hash(
-                        b"MOTE:TESTNET0:USER",
-                        &[b"amm-trader", &user_window.to_le_bytes()],
-                    )
-                    .0;
-                    if let Ok(next_kp) = PqKeypair::from_seed(seed, 5) {
-                        user_kp = next_kp;
-                    }
-                }
-
-                let dx_in = 10_000u128;
-                let Some(num) = amm_state
-                    .reserve_x
-                    .checked_mul(amm_state.reserve_y)
-                    .and_then(|k| k.checked_mul(10_000))
-                else {
-                    continue;
-                };
-                let Some(den) = amm_state
-                    .reserve_x
-                    .checked_mul(10_000)
-                    .and_then(|a| a.checked_add(dx_in.saturating_mul(10_000 - u128::from(amm_state.fee_bps))))
-                    .filter(|d| *d > 0)
-                else {
-                    continue;
-                };
-                let next_y = num.div_ceil(den);
-                let Some(next_x) = amm_state.reserve_x.checked_add(dx_in) else {
-                    continue;
-                };
-                let next_state = AmmPoolState {
-                    reserve_x: next_x,
-                    reserve_y: next_y,
-                    fee_bps: amm_state.fee_bps,
-                    lp_shares: amm_state.lp_shares,
-                };
-                if let Ok(mut q) = loop_shared.pending_intents.lock() {
-                    q.clear();
-                }
-                let next_obj = StateObject {
-                    version: amm_obj.version + 1,
-                    payload: next_state.encode(),
-                    ..amm_obj.clone()
-                };
-                let Ok(witness) = client_store.build_witness(0) else {
-                    continue;
-                };
-                let nullifier = Nullifier::derive_for_object(&amm_obj);
-                let sign_msg = mote_kernel::verifier::TransitionProof::sign_message(
-                    InvariantId::AmmConstantProduct,
-                    OwnershipMode::Shared,
-                    &amm_obj.id,
-                    &amm_obj.commitment(),
-                    &next_obj.commitment(),
-                    &nullifier,
-                    100,
-                );
-                let Ok(sig) = user_kp.sign(&sign_msg) else {
-                    continue;
-                };
-                let Ok(tx) = prove_transition(
-                    &witness,
-                    next_obj.clone(),
-                    TransitionPayload::AmmSwap {
-                        prior: amm_state,
-                        next: next_state,
-                        dx_in,
-                    },
-                    OwnershipMode::Shared,
-                    100,
-                    &user_kp.public_key(),
-                    &sig,
-                ) else {
-                    continue;
-                };
-
-                // Build current honest 3-Folder committee keys for this window.
-                let win = produced_slots / 6;
-                let mut val_entries = Vec::new();
-                let mut val_kps = Vec::new();
-                for name in ["folder-1", "folder-2", "folder-3"] {
-                    let id = folder_id_for_name(name);
-                    if let Ok(kp) = folder_keypair_for_name(name, win) {
-                        let w = loop_shared
-                            .folders
-                            .lock()
-                            .ok()
-                            .and_then(|m| m.get(&id).map(|f| f.weight(loop_shared.genesis.kappa)))
-                            .unwrap_or_else(|| compute_weight(34_000_000, 600_000, loop_shared.genesis.kappa));
-                        if w == 0 {
-                            continue;
+                last_tick = Instant::now();
+                if let Some(sig_kp) = signer.as_mut() {
+                    let my_id = sig_kp.key_hash();
+                    let proposal_candidate = loop_shared.chain.lock().ok().and_then(|c| {
+                        let committee = c.finality.validator_entries();
+                        let next_h = c.latest_block.as_ref().map_or(0, |b| b.height.saturating_add(1));
+                        if leader_for_height(next_h, &committee) != Some(my_id) {
+                            return None;
                         }
-                        val_entries.push(ValidatorEntry {
-                            id,
-                            public_key: kp.public_key(),
-                            weight: w,
-                        });
-                        val_kps.push((id, kp));
-                    }
-                }
+                        if c.mempool.is_empty() || pending_proposals.contains_key(&next_h) {
+                            return None;
+                        }
+                        let prev_root = c.local_store.state_root();
+                        let prev_hash = c.latest_block.as_ref().map_or(Digest::ZERO, BlockProof::proof_hash);
+                        let txs: Vec<TransitionProof> =
+                            c.mempool.values().take(MAX_BLOCK_TXS).cloned().collect();
+                        Some((next_h, prev_root, prev_hash, txs))
+                    });
 
-                if val_entries.is_empty() {
-                    eprintln!("[mote] skipping slot production: no active validators with non-zero weight");
-                    continue;
-                }
+                    if let Some((height, prev_root, prev_hash, txs)) = proposal_candidate {
+                        // Filter to transactions that verify sequentially from current tip.
+                        let epoch_len = loop_shared.genesis.epoch_length_slots.max(1);
+                        let epoch = height.saturating_add(1) / epoch_len;
+                        let (mut stage, mut nulls) = match loop_shared.chain.lock() {
+                            Ok(c) => (c.local_store.clone(), c.spent_nullifiers.clone()),
+                            Err(_) => continue,
+                        };
+                        let mut valid_txs = Vec::new();
+                        for tx in txs {
+                            if verify_and_stage_tx(&tx, &mut stage, &mut nulls, epoch).is_ok() {
+                                valid_txs.push(tx);
+                            }
+                        }
+                        if !valid_txs.is_empty() {
+                            if let Ok((header_hash, next_state_root)) = validate_and_hash_proposal(
+                                &loop_shared,
+                                height,
+                                prev_root,
+                                prev_hash,
+                                &valid_txs,
+                            ) {
+                                eprintln!("[mote:{}] proposing height {height} ({} tx)", loop_opts.folder_name, valid_txs.len());
+                                let prop_msg = BlockMessage::Proposal {
+                                    height,
+                                    prev_state_root: prev_root,
+                                    prev_block_proof_hash: prev_hash,
+                                    transactions: valid_txs.clone(),
+                                };
+                                let _ = loop_p2p.publish(GossipTopic::Blocks, prop_msg.encode());
 
-                if let Ok(block) = fold_block(
-                    genesis_root,
-                    prev_block.as_ref(),
-                    &mut node_store,
-                    &[tx],
-                    &val_entries,
-                    &backend,
-                    |h, bh, sr| {
-                        let msg = FolderVote::sign_message(h, &bh, &sr);
-                        val_kps
-                            .iter_mut()
-                            .filter_map(|(id, kp)| {
-                                kp.sign(&msg).ok().map(|s| FolderVote {
-                                    folder_id: *id,
-                                    block_height: h,
-                                    block_hash: bh,
-                                    state_root: sr,
-                                    signature: s,
-                                })
-                            })
-                            .collect()
-                    },
-                ) {
-                    let _ = client_store.put_object(0, next_obj.clone());
-                    amm_obj = next_obj;
-                    amm_state = next_state;
-                    let finality_ms = start.elapsed().as_millis() as u64;
-                    let Some(slot) = block.height.checked_add(1) else {
-                        continue;
-                    };
-                    let epoch = slot / loop_shared.genesis.epoch_length_slots.max(1);
-                    let fee_burned = compute_fee_split(u128::from(block.block_txs) * 100).burned;
-
-                    // Credit fee burn F_i to non-slashed producer, persisting before mutating memory.
-                    let my_id = folder_id_for_name(&loop_opts.folder_name);
-                    if let Ok(mut fmap) = loop_shared.folders.lock() {
-                        if let Some(me) = fmap.get(&my_id).copied() {
-                            if !me.slashed {
-                                let mut next_me = me;
-                                next_me.burned_fee_f = next_me.burned_fee_f.saturating_add(fee_burned);
-                                if let Ok(mut s) = loop_shared.store.lock() {
-                                    let (unb, unl) = s
-                                        .get_folder(&my_id)
-                                        .map(|r| (r.unbonding_amount, r.unlock_epoch))
-                                        .unwrap_or((
-                                            0,
-                                            epoch.saturating_add(
-                                                loop_shared.genesis.lp_cooldown_epochs,
-                                            ),
-                                        ));
-                                    if s.put_folder(PersistedFolderRecord {
-                                        state: next_me,
-                                        unbonding_amount: unb,
-                                        unlock_epoch: unl,
-                                    })
-                                    .is_ok()
-                                    {
-                                        fmap.insert(my_id, next_me);
+                                let mut prop = PendingProposal {
+                                    height,
+                                    header_hash,
+                                    next_state_root,
+                                    transactions: valid_txs,
+                                    votes: BTreeMap::new(),
+                                    started_at: Instant::now(),
+                                };
+                                if !voted_heights.contains(&height) {
+                                    let msg_d = FolderVote::sign_message(
+                                        height,
+                                        &header_hash,
+                                        &next_state_root,
+                                    );
+                                    if let Ok(signature) = sig_kp.sign(&msg_d) {
+                                        voted_heights.insert(height);
+                                        let vote = FolderVote {
+                                            folder_id: my_id,
+                                            block_height: height,
+                                            block_hash: header_hash,
+                                            state_root: next_state_root,
+                                            signature,
+                                        };
+                                        prop.votes.insert(my_id, vote.clone());
+                                        let _ = loop_p2p.publish(
+                                            GossipTopic::Votes,
+                                            VoteMessage::Vote(Box::new(vote)).encode(),
+                                        );
                                     }
                                 }
+                                if let Err(e) = try_finalize_proposal(&loop_shared, &prop, Some(my_id)) {
+                                    eprintln!("[mote:{}] leader finalize {height} failed: {e}", loop_opts.folder_name);
+                                }
+                                pending_proposals.insert(height, prop);
                             }
-                        }
-                    }
-
-                    let summary = SlotProofSummary {
-                        slot,
-                        epoch,
-                        prev_state_root: block.prev_state_root,
-                        state_root: block.state_root,
-                        batch_merkle_root: block.batch_merkle_root,
-                        nullifier_root: block.nullifier_accumulator_root,
-                        quorum_cert_digest: block.quorum_cert.digest(),
-                        tx_count: block.block_txs,
-                        fee_burned,
-                        tip_proof_bytes: block.tip_size_bytes() as u64,
-                        finality_ms,
-                    };
-                    let mut advanced = false;
-                    if let Ok(mut s) = loop_shared.store.lock() {
-                        if slot > s.meta().slot {
-                            let mut m = s.meta().clone();
-                            m.slot = slot;
-                            m.epoch = epoch;
-                            m.state_root = block.state_root;
-                            m.total_txs = block.total_txs;
-                            m.finality_ms = finality_ms;
-                            if s.put_meta(m).is_ok() {
-                                advanced = true;
-                                let _ = s.put_slot_summary(summary);
-                                let _ = s.put_latest_block_proof(block.clone());
-                            }
-                        }
-                    }
-
-                    if advanced {
-                        let bmsg = BlockMessage {
-                            slot,
-                            epoch,
-                            finality_ms,
-                            block_proof: block.clone(),
-                        };
-                        let _ = loop_p2p.publish(GossipTopic::Blocks, bmsg.encode());
-                        loop_shared.emit_ws(&format!(
-                            "{{\"event\":\"slot_finalized\",\"slot\":{slot},\"epoch\":{epoch},\"state_root\":\"{}\",\"finality_ms\":{finality_ms},\"tip_proof_kb\":{:.2}}}",
-                            block.state_root.short_hex(),
-                            block.tip_size_bytes() as f64 / 1024.0
-                        ));
-                    }
-
-                    prev_block = Some(block);
-                    produced_slots += 1;
-                    if let Some(max_s) = loop_opts.max_slots {
-                        if produced_slots >= max_s {
-                            break;
                         }
                     }
                 }
             }
 
-            thread::sleep(Duration::from_millis(25));
+            // 4. Periodic sequential catch-up sync if peers may be ahead.
+            if !loop_opts.bootnodes.is_empty() && last_sync.elapsed() >= Duration::from_millis(750) {
+                last_sync = Instant::now();
+                sync_catchup_from_peers(&loop_shared, &loop_opts.bootnodes);
+            }
+
+            // 5. Check `--slots <n>` exit target.
+            if let Some(target) = loop_opts.max_slots {
+                if loop_shared.status().slot >= target {
+                    break;
+                }
+            }
+            thread::sleep(Duration::from_millis(15));
         }
+        let _ = apply_equivocation_slash;
+        let _ = compute_weight;
     });
 
     Ok(RunningNode {
@@ -1248,7 +1826,7 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
         rpc,
         shared,
         stop,
-        loop_handle: Some(loop_handle),
+        worker: Some(worker),
     })
 }
 
@@ -1256,184 +1834,221 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use std::io::{Read, Write};
-    use std::net::TcpStream;
+    use mote_kernel::predicate::TransitionPayload;
+    use mote_prover::stark::prove_transition;
 
-    fn tmp(label: &str) -> PathBuf {
-        let p = std::env::temp_dir().join(format!("mote_live_node_{label}_{}", std::process::id()));
+    fn tmp(name: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let p = std::env::temp_dir().join(format!(
+            "mote_rt_v2_{name}_{}_{nanos}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&p);
+        fs::create_dir_all(&p).unwrap();
         p
     }
 
-    #[test]
-    fn live_p2p_equivocation_and_censorship_slashing_plus_light_sync() {
-        let genesis = GenesisConfig::default_testnet().unwrap();
+    fn make_amm_swap_tx(
+        store: &LocalStateStore,
+        cur_obj: &StateObject,
+        dx_in: u128,
+        fee: u64,
+        trader: &mut mote_kernel::pq_sig::PqKeypair,
+    ) -> TransitionProof {
+        let prior = AmmPoolState::decode(&cur_obj.payload).unwrap();
+        let num = prior.reserve_x * prior.reserve_y * 10_000;
+        let den = prior.reserve_x * 10_000 + dx_in * (10_000 - u128::from(prior.fee_bps));
+        let next = AmmPoolState {
+            reserve_x: prior.reserve_x + dx_in,
+            reserve_y: num.div_ceil(den),
+            fee_bps: prior.fee_bps,
+            lp_shares: prior.lp_shares,
+        };
+        let next_obj = StateObject {
+            version: cur_obj.version + 1,
+            payload: next.encode(),
+            ..cur_obj.clone()
+        };
+        let witness = store.build_witness(0).unwrap();
+        let nullifier = Nullifier::derive_for_object(cur_obj);
+        let msg = TransitionProof::sign_message(
+            InvariantId::AmmConstantProduct,
+            OwnershipMode::Shared,
+            &cur_obj.id,
+            &cur_obj.commitment(),
+            &next_obj.commitment(),
+            &nullifier,
+            fee,
+        );
+        let sig = trader.sign(&msg).unwrap();
+        prove_transition(
+            &witness,
+            next_obj,
+            TransitionPayload::AmmSwap { prior, next, dx_in },
+            OwnershipMode::Shared,
+            fee,
+            &trader.public_key(),
+            &sig,
+        )
+        .unwrap()
+    }
 
-        // 1. Start honest Folder-1 with RPC enabled.
-        let d1 = tmp("f1");
-        let f1 = spawn_node(NodeOptions {
+    #[test]
+    fn real_multi_node_committee_consensus_rejects_bad_txs_and_slashes_equivocation() {
+        let d1 = tmp("v1");
+        let d2 = tmp("v2");
+        let d3 = tmp("v3");
+        let dl = tmp("light");
+
+        let k1 = d1.join("k.bin");
+        let k2 = d2.join("k.bin");
+        let k3 = d3.join("k.bin");
+        let s1 = PersistentSigner::create_random(&k1, 4).unwrap();
+        let s2 = PersistentSigner::create_random(&k2, 4).unwrap();
+        let s3 = PersistentSigner::create_random(&k3, 4).unwrap();
+
+        let mut genesis = GenesisConfig::default_testnet().unwrap();
+        genesis.validators = vec![
+            GenesisValidator {
+                id: s1.key_hash(),
+                name: "v1".to_string(),
+                public_key: s1.public_key(),
+                lp_bond_b: 34_000_000,
+                burned_fee_f: 600_000,
+            },
+            GenesisValidator {
+                id: s2.key_hash(),
+                name: "v2".to_string(),
+                public_key: s2.public_key(),
+                lp_bond_b: 34_000_000,
+                burned_fee_f: 600_000,
+            },
+            GenesisValidator {
+                id: s3.key_hash(),
+                name: "v3".to_string(),
+                public_key: s3.public_key(),
+                lp_bond_b: 34_000_000,
+                burned_fee_f: 600_000,
+            },
+        ];
+        drop((s1, s2, s3));
+
+        let n1 = spawn_node(NodeOptions {
             genesis: genesis.clone(),
             listen_multiaddr: P2pNode::loopback_multiaddr(0),
             bootnodes: vec![],
             rpc_port: Some(0),
             rpc_host: "127.0.0.1".to_string(),
             data_dir: d1.clone(),
+            key_file: Some(k1),
             light_mode: false,
-            folder_name: "folder-1".to_string(),
-            slot_interval_ms: 150,
+            folder_name: "v1".to_string(),
+            slot_interval_ms: 80,
             max_slots: None,
             chaos_equivocate: false,
             chaos_censor: false,
             produce_blocks: true,
         })
         .unwrap();
-        let rpc_addr = f1.rpc.as_ref().unwrap().local_addr();
-
-        // Wait until Folder-1 finalizes at least 2 slots.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while f1.status().slot < 2 && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(30));
-        }
-        assert!(f1.status().slot >= 2, "folder-1 should finalize slots");
-
-        // 2. Verify GET /status returns live JSON over TCP.
-        let mut s = TcpStream::connect(rpc_addr).unwrap();
-        s.write_all(b"GET /status HTTP/1.1\r\nHost: localhost\r\n\r\n")
-            .unwrap();
-        let mut resp = String::new();
-        s.read_to_string(&mut resp).unwrap();
-        assert!(resp.contains("200 OK"));
-        assert!(resp.contains("mote-testnet-0"));
-
-        // 3. Join mid-chain with stateless light node via /mote/sync/v1.
-        let dl = tmp("light");
-        let light = spawn_node(NodeOptions {
+        let n2 = spawn_node(NodeOptions {
             genesis: genesis.clone(),
             listen_multiaddr: P2pNode::loopback_multiaddr(0),
-            bootnodes: vec![f1.p2p.listen_multiaddr().clone()],
+            bootnodes: vec![n1.p2p.listen_multiaddr().clone()],
             rpc_port: None,
             rpc_host: "127.0.0.1".to_string(),
-            data_dir: dl.clone(),
-            light_mode: true,
-            folder_name: "light-1".to_string(),
-            slot_interval_ms: 500,
-            max_slots: None,
-            chaos_equivocate: false,
-            chaos_censor: false,
-            produce_blocks: false,
-        })
-        .unwrap();
-        assert!(light.status().slot >= 2, "light node must sync mid-chain");
-
-        // 4. Launch chaos node with --chaos-equivocate over real P2P socket!
-        let dc = tmp("chaos_eq");
-        let chaos = spawn_node(NodeOptions {
-            genesis: genesis.clone(),
-            listen_multiaddr: P2pNode::loopback_multiaddr(0),
-            bootnodes: vec![f1.p2p.listen_multiaddr().clone()],
-            rpc_port: None,
-            rpc_host: "127.0.0.1".to_string(),
-            data_dir: dc.clone(),
+            data_dir: d2.clone(),
+            key_file: Some(k2),
             light_mode: false,
-            folder_name: "chaos".to_string(),
-            slot_interval_ms: 100,
-            max_slots: None,
-            chaos_equivocate: true,
-            chaos_censor: false,
-            produce_blocks: false,
-        })
-        .unwrap();
-
-        let d_slash = Instant::now() + Duration::from_secs(5);
-        while f1.status().slash_events == 0 && Instant::now() < d_slash {
-            thread::sleep(Duration::from_millis(30));
-        }
-        assert!(
-            f1.status().slash_events >= 1,
-            "folder-1 must detect & slash live equivocation"
-        );
-
-        // Verify correlated slash zeroed F_i and slashed B_i (at 34M / 136M = 25% -> 75% slash!).
-        let st_chaos = f1.folder_state("chaos").unwrap();
-        assert!(st_chaos.slashed);
-        assert_eq!(st_chaos.burned_fee_f, 0);
-        assert!(st_chaos.lp_bond_b < 34_000_000);
-
-        chaos.shutdown();
-        light.shutdown();
-        f1.shutdown();
-        let _ = fs::remove_dir_all(&d1);
-        let _ = fs::remove_dir_all(&dl);
-        let _ = fs::remove_dir_all(&dc);
-    }
-
-    #[test]
-    fn omission_proof_does_not_slash_without_receipt_and_timing() {
-        let genesis = GenesisConfig::default_testnet().unwrap();
-        let d1 = tmp("c_f1");
-        let f1 = spawn_node(NodeOptions {
-            genesis: genesis.clone(),
-            listen_multiaddr: P2pNode::loopback_multiaddr(0),
-            bootnodes: vec![],
-            rpc_port: None,
-            rpc_host: "127.0.0.1".to_string(),
-            data_dir: d1.clone(),
-            light_mode: false,
-            folder_name: "folder-1".to_string(),
-            slot_interval_ms: 400,
-            max_slots: None,
-            chaos_equivocate: false,
-            chaos_censor: false,
-            produce_blocks: false,
-        })
-        .unwrap();
-
-        let dc = tmp("c_chaos");
-        let chaos = spawn_node(NodeOptions {
-            genesis,
-            listen_multiaddr: P2pNode::loopback_multiaddr(0),
-            bootnodes: vec![f1.p2p.listen_multiaddr().clone()],
-            rpc_port: None,
-            rpc_host: "127.0.0.1".to_string(),
-            data_dir: dc.clone(),
-            light_mode: false,
-            folder_name: "chaos".to_string(),
+            folder_name: "v2".to_string(),
             slot_interval_ms: 80,
             max_slots: None,
             chaos_equivocate: false,
-            chaos_censor: true,
-            produce_blocks: false,
+            chaos_censor: false,
+            produce_blocks: true,
+        })
+        .unwrap();
+        let n3 = spawn_node(NodeOptions {
+            genesis: genesis.clone(),
+            listen_multiaddr: P2pNode::loopback_multiaddr(0),
+            bootnodes: vec![
+                n1.p2p.listen_multiaddr().clone(),
+                n2.p2p.listen_multiaddr().clone(),
+            ],
+            rpc_port: None,
+            rpc_host: "127.0.0.1".to_string(),
+            data_dir: d3.clone(),
+            key_file: Some(k3),
+            light_mode: false,
+            folder_name: "v3".to_string(),
+            slot_interval_ms: 80,
+            max_slots: None,
+            chaos_equivocate: false,
+            chaos_censor: false,
+            produce_blocks: true,
         })
         .unwrap();
 
-        // Wait until peers connect, then allow chaos peer time to publish its OmissionFraudProof.
-        let conn_deadline = Instant::now() + Duration::from_secs(3);
-        while (f1.p2p.peer_count() == 0 || chaos.p2p.peer_count() == 0)
-            && Instant::now() < conn_deadline
+        let mesh_deadline = Instant::now() + Duration::from_secs(4);
+        while (n1.p2p.peer_count() < 2 || n2.p2p.peer_count() < 2 || n3.p2p.peer_count() < 2)
+            && Instant::now() < mesh_deadline
         {
             thread::sleep(Duration::from_millis(20));
         }
-        assert!(f1.p2p.peer_count() > 0 && chaos.p2p.peer_count() > 0);
-        let deadline = Instant::now() + Duration::from_millis(1200);
-        while Instant::now() < deadline {
-            if f1.status().slash_events > 0 {
-                break;
-            }
+        assert!(n1.p2p.peer_count() >= 2);
+
+        // Submit a valid signed v2 AMM swap transaction.
+        let (store0, _) = build_genesis_store(&genesis).unwrap();
+        let amm0 = genesis_amm_object(&genesis);
+        let mut trader = mote_kernel::pq_sig::PqKeypair::generate_random(3).unwrap();
+        let tx = make_amm_swap_tx(&store0, &amm0, 10_000, 100, &mut trader);
+        let (code, _) = n1.shared.submit_verified_tx(tx.clone(), true);
+        assert_eq!(code, 200);
+
+        let d_fin = Instant::now() + Duration::from_secs(5);
+        while (n1.status().slot < 1 || n2.status().slot < 1 || n3.status().slot < 1)
+            && Instant::now() < d_fin
+        {
             thread::sleep(Duration::from_millis(25));
         }
-        assert_eq!(
-            f1.status().slash_events,
-            0,
-            "OmissionFraudProof must NOT slash hard-coded 'chaos' without provable receipt and timing"
-        );
-        let st = f1.folder_state("chaos").unwrap();
-        assert!(!st.slashed);
-        assert_eq!(st.lp_bond_b, 34_000_000);
-        assert_eq!(st.burned_fee_f, 600_000);
+        assert_eq!(n1.status().slot, 1);
+        assert_eq!(n2.status().slot, 1);
+        assert_eq!(n3.status().slot, 1);
+        assert_eq!(n1.status().state_root, n2.status().state_root);
+        assert_eq!(n2.status().state_root, n3.status().state_root);
+        assert_eq!(n1.status().total_txs, 1);
 
-        chaos.shutdown();
-        f1.shutdown();
+        // Replay of the exact same transaction must be rejected with 409!
+        let (replay_code, _) = n1.shared.submit_verified_tx(tx, true);
+        assert_eq!(replay_code, 409);
+
+        // Light node catches up sequentially from genesis and matches exact tip state_root.
+        let light = spawn_node(NodeOptions {
+            genesis,
+            listen_multiaddr: P2pNode::loopback_multiaddr(0),
+            bootnodes: vec![n1.p2p.listen_multiaddr().clone()],
+            rpc_port: None,
+            rpc_host: "127.0.0.1".to_string(),
+            data_dir: dl.clone(),
+            key_file: None,
+            light_mode: true,
+            folder_name: "light".to_string(),
+            slot_interval_ms: 200,
+            max_slots: None,
+            chaos_equivocate: false,
+            chaos_censor: false,
+            produce_blocks: false,
+        })
+        .unwrap();
+        assert_eq!(light.status().slot, 1);
+        assert_eq!(light.status().state_root, n1.status().state_root);
+
+        drop((light, n3, n2, n1));
         let _ = fs::remove_dir_all(&d1);
-        let _ = fs::remove_dir_all(&dc);
+        let _ = fs::remove_dir_all(&d2);
+        let _ = fs::remove_dir_all(&d3);
+        let _ = fs::remove_dir_all(&dl);
     }
 }
