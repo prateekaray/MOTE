@@ -19,8 +19,7 @@ use mote_kernel::pq_sig::PqKeypair;
 use mote_kernel::predicate::{AmmPoolState, InvariantId, TransitionPayload, COOLDOWN_EPOCHS};
 use mote_kernel::verifier::{verify_block_proof, BlockProof};
 use mote_network::messages::{
-    BlockMessage, GossipTopic, IntentMessage, SyncRequest, SyncResponse, TransportBackend,
-    VoteMessage,
+    BlockMessage, GossipTopic, SyncRequest, SyncResponse, TransportBackend, VoteMessage,
 };
 use mote_network::multiaddr::Multiaddr;
 use mote_network::transport::{NetworkEvent, P2pConfig, P2pNode, SyncProvider};
@@ -238,8 +237,6 @@ fn unix_now_secs() -> u64 {
         .unwrap_or(0)
 }
 
-/// Maximum queued non-causal intents kept in memory.
-const MAX_PENDING_INTENTS: usize = 1024;
 /// Maximum cached votes kept for equivocation detection.
 const MAX_SEEN_VOTES: usize = 4096;
 /// Maximum slot age retained in `seen_votes`.
@@ -443,96 +440,10 @@ impl RpcHandler for RuntimeShared {
             .and_then(|s| s.get_slot_summary(slot).cloned())
     }
 
-    fn submit_intent(&self, body: &JsonValue) -> (u16, String) {
-        let kind = match body.get_str_or("kind", "causal") {
-            Ok(k) => k,
-            Err(e) => return (400, format!("{{\"error\":\"{}\"}}", escape_json(&e))),
-        };
-        let amount = match body.get_u128_or("amount", 100) {
-            Ok(a) => a,
-            Err(e) => return (400, format!("{{\"error\":\"{}\"}}", escape_json(&e))),
-        };
-        let sender = match body.get_str_or("sender", "anonymous") {
-            Ok(s) if !s.is_empty() && s.len() <= 128 => s,
-            Ok(_) => return (400, "{\"error\":\"'sender' must be 1..=128 bytes\"}".to_string()),
-            Err(e) => return (400, format!("{{\"error\":\"{}\"}}", escape_json(&e))),
-        };
-        let nonce = match body.get_u64_or("nonce", unix_now_secs()) {
-            Ok(n) => n,
-            Err(e) => return (400, format!("{{\"error\":\"{}\"}}", escape_json(&e))),
-        };
-        let obj_id = domain_hash(b"MOTE:RPC:OBJ", &[sender.as_bytes()]);
-        let pk_hash = domain_hash(b"MOTE:RPC:PK", &[sender.as_bytes()]);
-        let nullifier = Nullifier::derive(&pk_hash, &obj_id, nonce);
-
-        // Hold store lock atomically across check-and-insert to eliminate TOCTOU double-spend races.
-        {
-            let mut s = match self.store.lock() {
-                Ok(g) => g,
-                Err(_) => return (500, "{\"error\":\"storage lock failed\"}".to_string()),
-            };
-            if s.has_nullifier(&nullifier) {
-                return (
-                    409,
-                    format!(
-                        "{{\"accepted\":false,\"error\":\"double-spend nullifier already spent\",\"nullifier\":\"{}\"}}",
-                        nullifier.digest()
-                    ),
-                );
-            }
-            if let Err(e) = s.insert_nullifier(nullifier) {
-                return (500, format!("{{\"error\":\"{}\"}}", escape_json(&e.to_string())));
-            }
-            if kind == "causal" {
-                let mut m = s.meta().clone();
-                m.causal_txs = m.causal_txs.saturating_add(1);
-                if let Err(e) = s.put_meta(m) {
-                    return (500, format!("{{\"error\":\"{}\"}}", escape_json(&e.to_string())));
-                }
-            }
-        }
-
-        let next_comm = domain_hash(
-            b"MOTE:RPC:NEXT",
-            &[obj_id.as_bytes(), &amount.to_le_bytes(), &nonce.to_le_bytes()],
-        );
-
-        let intent_msg = IntentMessage::CausalAnnouncement {
-            object_id: obj_id,
-            nullifier,
-            next_commitment: next_comm,
-            amount,
-        };
-        let msg_id = self
-            .p2p
-            .publish(GossipTopic::Intents, intent_msg.encode())
-            .map(|d| d.to_hex())
-            .unwrap_or_default();
-
-        if kind != "causal" {
-            if let Ok(mut q) = self.pending_intents.lock() {
-                if q.len() >= MAX_PENDING_INTENTS {
-                    q.remove(0);
-                }
-                q.push(msg_id.clone());
-            }
-        }
-        self.emit_ws(&format!(
-            "{{\"event\":\"proof_verified\",\"path\":\"{}\",\"nullifier\":\"{}\",\"gossip_id\":\"{}\"}}",
-            escape_json(kind),
-            nullifier.digest().short_hex(),
-            escape_json(&msg_id)
-        ));
-
+    fn submit_intent(&self, _body: &JsonValue) -> (u16, String) {
         (
-            200,
-            format!(
-                "{{\"accepted\":true,\"path\":\"{}\",\"gossip_id\":\"{}\",\"nullifier\":\"{}\",\"next_commitment\":\"{}\"}}",
-                escape_json(kind),
-                escape_json(&msg_id),
-                nullifier.digest(),
-                next_comm
-            ),
+            501,
+            "{\"error\":\"endpoint disabled: authentication not yet implemented\"}".to_string(),
         )
     }
 
@@ -597,82 +508,11 @@ impl RpcHandler for RuntimeShared {
         (200, resp)
     }
 
-    fn submit_bond(&self, body: &JsonValue) -> (u16, String) {
-        const MAX_BOND_ADD: u128 = 1_000_000_000_000;
-        let amount = match body.get_u128("amount") {
-            Ok(a) if a > 0 && a <= MAX_BOND_ADD => a,
-            _ => {
-                return (
-                    400,
-                    "{\"error\":\"'amount' must be within 1..=1000000000000\"}".to_string(),
-                )
-            }
-        };
-        let pool = match body.get_str_or("pool", "tMOTE-tUSDC") {
-            Ok(p) if !p.is_empty() && p.len() <= 64 => p,
-            Ok(_) => return (400, "{\"error\":\"'pool' must be 1..=64 bytes\"}".to_string()),
-            Err(e) => return (400, format!("{{\"error\":\"{}\"}}", escape_json(&e))),
-        };
-        let folder_name = match body.get_str_or("folder", "folder-1") {
-            Ok(f) if folder_name_for_id(&folder_id_for_name(f)).is_some() => f,
-            Ok(_) => return (400, "{\"error\":\"unknown committee folder\"}".to_string()),
-            Err(e) => return (400, format!("{{\"error\":\"{}\"}}", escape_json(&e))),
-        };
-        let fid = folder_id_for_name(folder_name);
-
-        let (updated_b, updated_w) = {
-            let mut map = match self.folders.lock() {
-                Ok(g) => g,
-                Err(_) => return (500, "{\"error\":\"folder lock failed\"}".to_string()),
-            };
-            let current = map
-                .get(&fid)
-                .copied()
-                .unwrap_or_else(|| FolderState::new(fid, 0, 50_000));
-            if current.slashed {
-                return (
-                    409,
-                    "{\"error\":\"cannot bond into a slashed validator seat\"}".to_string(),
-                );
-            }
-            let mut next_state = current;
-            next_state.lp_bond_b = next_state.lp_bond_b.saturating_add(amount);
-            let ub = next_state.lp_bond_b;
-            let uw = next_state.weight(self.genesis.kappa);
-            let mut s = match self.store.lock() {
-                Ok(g) => g,
-                Err(_) => return (500, "{\"error\":\"storage lock failed\"}".to_string()),
-            };
-            let (prev_unbonding, prev_unlock) = s
-                .get_folder(&fid)
-                .map(|r| (r.unbonding_amount, r.unlock_epoch))
-                .unwrap_or((0, s.meta().epoch.saturating_add(self.genesis.lp_cooldown_epochs)));
-            if let Err(e) = s.put_folder(PersistedFolderRecord {
-                state: next_state,
-                unbonding_amount: prev_unbonding,
-                unlock_epoch: prev_unlock,
-            }) {
-                return (500, format!("{{\"error\":\"{}\"}}", escape_json(&e.to_string())));
-            }
-            map.insert(fid, next_state);
-            (ub, uw)
-        };
-
-        let resp = format!(
-            "{{\"status\":\"bonded\",\"folder\":\"{}\",\"pool\":\"{}\",\"amount_added\":{},\"active_bond_b\":{},\"effective_weight\":{},\"cooldown_epochs\":{}}}",
-            escape_json(folder_name),
-            escape_json(pool),
-            amount,
-            updated_b,
-            updated_w,
-            self.genesis.lp_cooldown_epochs
-        );
-        self.emit_ws(&format!(
-            "{{\"event\":\"bond_updated\",\"folder\":\"{}\",\"active_bond_b\":{}}}",
-            escape_json(folder_name),
-            updated_b
-        ));
-        (200, resp)
+    fn submit_bond(&self, _body: &JsonValue) -> (u16, String) {
+        (
+            501,
+            "{\"error\":\"endpoint disabled: authentication not yet implemented\"}".to_string(),
+        )
     }
 }
 

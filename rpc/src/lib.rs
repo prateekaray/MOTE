@@ -360,6 +360,7 @@ fn send_http_response(stream: &mut TcpStream, status: u16, json_body: &str) {
         409 => "Conflict",
         413 => "Payload Too Large",
         429 => "Too Many Requests",
+        501 => "Not Implemented",
         503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
@@ -511,19 +512,13 @@ fn handle_http_client(
                 }
             }
         }
-        ("POST", "/intent") => match parse_json(&body) {
-            Ok(val) => {
-                let (code, resp) = handler.submit_intent(&val);
-                send_http_response(&mut stream, code, &resp);
-            }
-            Err(e) => {
-                send_http_response(
-                    &mut stream,
-                    400,
-                    &format!("{{\"error\":\"{}\"}}", escape_json(&e)),
-                );
-            }
-        },
+        ("POST", "/intent") | ("POST", "/bond") => {
+            send_http_response(
+                &mut stream,
+                501,
+                "{\"error\":\"endpoint disabled: authentication not yet implemented\"}",
+            );
+        }
         ("POST", "/faucet") => match parse_json(&body) {
             Ok(val) => match val.get_str("to") {
                 Ok(recipient) if !recipient.trim().is_empty() => {
@@ -536,19 +531,6 @@ fn handle_http_client(
                     "{\"error\":\"missing non-empty 'to' recipient pubkey\"}",
                 ),
             },
-            Err(e) => {
-                send_http_response(
-                    &mut stream,
-                    400,
-                    &format!("{{\"error\":\"{}\"}}", escape_json(&e)),
-                );
-            }
-        },
-        ("POST", "/bond") => match parse_json(&body) {
-            Ok(val) => {
-                let (code, resp) = handler.submit_bond(&val);
-                send_http_response(&mut stream, code, &resp);
-            }
             Err(e) => {
                 send_http_response(
                     &mut stream,
@@ -744,6 +726,42 @@ mod tests {
         // Verify nosniff + no-store security headers on responses.
         assert!(r_health.contains("X-Content-Type-Options: nosniff"));
         assert!(r_health.contains("Cache-Control: no-store"));
+
+        server.shutdown();
+    }
+
+    #[test]
+    fn unauthenticated_intent_and_bond_are_disabled() {
+        let server = RpcServer::start(
+            "127.0.0.1:0",
+            Arc::new(MockHandler {
+                claimed: Mutex::new(false),
+            }),
+        )
+        .unwrap();
+        let addr = server.local_addr();
+
+        let intent_body = "{\"sender\":\"attacker\",\"kind\":\"causal\",\"amount\":100}";
+        let intent_req = format!(
+            "POST /intent HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{intent_body}",
+            intent_body.len()
+        );
+        let r_intent = raw_http(addr, &intent_req);
+        assert!(
+            r_intent.contains("501 Not Implemented"),
+            "expected /intent to be disabled with 501, got: {r_intent}"
+        );
+
+        let bond_body = "{\"amount\":999999,\"folder\":\"folder-1\"}";
+        let bond_req = format!(
+            "POST /bond HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{bond_body}",
+            bond_body.len()
+        );
+        let r_bond = raw_http(addr, &bond_req);
+        assert!(
+            r_bond.contains("501 Not Implemented"),
+            "expected /bond to be disabled with 501, got: {r_bond}"
+        );
 
         server.shutdown();
     }
