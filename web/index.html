@@ -386,7 +386,7 @@
     <header>
       <div class="brand">
         <div class="brand-title">MOTE // TESTNET-0</div>
-        <div class="brand-sub">Stateless PQ Proof-of-Folding Client</div>
+        <div class="brand-sub">Interactive Browser Demo (Insecure Prototype)</div>
       </div>
       <div class="status-pill">
         <span id="statusDot" class="dot"></span>
@@ -425,7 +425,7 @@
 
       <div class="grid-2">
         <div class="cell">
-          <span class="label">Verified StateRoot</span>
+          <span class="label">Demo StateRoot</span>
           <span class="value sm" id="metricStateRoot">pending...</span>
         </div>
         <div class="cell">
@@ -436,7 +436,7 @@
 
       <div class="card">
         <div class="card-head">
-          <span class="label">WASM Verify / Prove Trace (ms)</span>
+          <span class="label">WASM Check / Prove Trace (ms)</span>
           <span class="label" id="traceSummary">0 samples</span>
         </div>
         <canvas id="latencyChart"></canvas>
@@ -450,7 +450,7 @@
 
       <div class="card">
         <div class="card-head">
-          <span class="label">Verified Proof Log (Tap Row to Inspect)</span>
+          <span class="label">Demo Proof Log (Tap Row to Inspect)</span>
           <span class="label" id="logCount">0 proofs</span>
         </div>
         <div class="log-list" id="proofLog">
@@ -489,8 +489,8 @@
 
       <div class="card">
         <div class="card-head">
-          <span class="label">Genesis &amp; Lean 4 Whitelisted Invariants</span>
-          <span class="label">0 sorryAx</span>
+          <span class="label">Genesis &amp; Lean 4 Spec Hashes (MOTE:INV:V2)</span>
+          <span class="label">static scan only</span>
         </div>
         <div class="kv"><span class="k">Chain ID</span><span class="v" id="genChainId">mote-testnet-0</span></div>
         <div class="kv"><span class="k">Genesis Root</span><span class="v" id="genRoot">--</span></div>
@@ -542,7 +542,7 @@
         <div class="bar-track"><div class="bar-fill" id="weightBar"></div></div>
         <div class="kv"><span class="k">Fee Split (70/20/10)</span><span class="v" id="weightSplit">70 burned / 20 LP tip / 10 Folder tip</span></div>
         <div class="kv"><span class="k">Equivocation Slash</span><span class="v">min(1.0, 3.0 * p) * B_i and F_i = 0</span></div>
-        <div class="kv"><span class="k">Censorship Slash</span><span class="v">5% B_i and F_i / 2 (Omission Fraud Proof)</span></div>
+        <div class="kv"><span class="k">Censorship Slash</span><span class="v">Disabled (see docs/OMISSION_PROOFS.md)</span></div>
       </div>
     </section>
 
@@ -572,7 +572,7 @@
     </section>
 
     <footer>
-      <span>MOTE v0.2.0-testnet // Pure-Rust WASM Kernel</span>
+      <span>MOTE v0.2.0-testnet // Demo Sandbox WASM (Toy STARK)</span>
       <span id="footerWasmInfo">mote_wasm_bg.wasm loading</span>
     </footer>
   </div>

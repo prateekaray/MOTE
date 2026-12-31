@@ -1,128 +1,98 @@
 # Mote Testnet-0 (`mote-testnet-0`) Operator Guide
 
-This guide covers running a Folder node, syncing a stateless light node, connecting to the RPC/WebSocket server, using the faucet and mock LP bonds, and executing live adversarial chaos tests against `v0.2.0-testnet`.
+> **WARNING — INSECURE RESEARCH CODE:** Do not expose nodes to untrusted networks, do not use real keys, and do not use real funds. P2P uses **authenticated plaintext TCP** (MACed with a v2 PQ WOTS+/MSS handshake, **NOT encrypted**).
 
 ## 1. Requirements & Ports
 
-| Resource | Light Node | Folder Node |
+| Resource | Syncing / Light Node | Folder Node |
 | :--- | :--- | :--- |
 | **CPU** | 1 vCPU | 2+ vCPU |
 | **RAM** | 64 MB | 256 MB |
-| **Disk** | < 10 MB (minimal state + tip proof) | < 50 MB (bounded ring + WAL) |
-| **P2P Port** | Outbound only (or UDP/TCP `9003+`) | **UDP `9000` (QUIC multiaddr) / TCP `9000`** |
-| **RPC / WS Port** | Optional TCP `8548` | **TCP `8545`** |
+| **Disk** | < 10 MB (`MOTE_DB3` snapshot + WAL) | < 50 MB (bounded ring of 64 blocks + WAL) |
+| **P2P Port** | Outbound TCP | **TCP `9000`** (`/ip4/127.0.0.1/tcp/9000` default; `quic-v1` is rejected) |
+| **RPC / WS Port** | Optional TCP `8546` | **TCP `8545`** (`127.0.0.1` default) |
 
-Open inbound `9000/udp`, `9000/tcp`, and (if serving public RPC) `8545/tcp` on your firewall.
+## 2. Keys & Canonical Genesis (`testnet/genesis.json`)
 
-## 2. Canonical Genesis (`testnet/genesis.json`)
+Node runtimes contain **zero** hardcoded validator, user, or pool secret keys.
 
-All Testnet-0 nodes share [`testnet/genesis.json`](../testnet/genesis.json):
-- `chain_id`: `"mote-testnet-0"`
-- `kappa`: `70` (leverage cap in `W_i = min(B_i, κ · F_i)`)
-- `epoch_length_slots`: `10`
-- `lp_cooldown_epochs`: `1`
-- `whitelisted_invariants`: BLAKE3 digests for `TokenConservation`, `AmmConstantProduct`, and `LpCooldownBond`
-- `faucet_tmote_amount`: `10000`, `faucet_lp_amount`: `5000`, `faucet_cooldown_secs`: `60`
+1. Generate a random OS-CSPRNG persistent MSS key file (`MOTE_KY1`, permissions `0o600`):
+   ```bash
+   cargo run --release --bin mote -- keygen --out .mote/folder-1.key
+   ```
+   `keygen` prints the validator's public key hex and `key_hash`. Every signature atomically persists `next_leaf` to disk **before** releasing the signature bytes. Never copy a live `.key` file to two machines (that would reuse OTS leaves).
 
-Regenerate or inspect the canonical genesis file with:
-```bash
-cargo run --release --bin mote -- genesis-export --out testnet/genesis.json
-```
+2. Export the base genesis template:
+   ```bash
+   cargo run --release --bin mote -- genesis-export --out testnet/genesis.json
+   ```
+   Populate `"validators"` with each Folder's public key hex, `id` (`key_hash`), `lp_bond_b`, and `burned_fee_f`. `GenesisConfig` verifies:
+   - `genesis_state_root` matches the derived initial AMM pool root.
+   - `whitelisted_invariants` match the `MOTE:INV:V2` BLAKE3 digests of `invariants/Mote/*.lean`.
 
 ## 3. Running a Folder Node
 
 ```bash
 cargo run --release --bin mote -- node \
   --genesis testnet/genesis.json \
+  --key-file .mote/folder-1.key \
   --folder-id folder-1 \
-  --listen /ip4/0.0.0.0/udp/9000/quic-v1 \
+  --listen /ip4/127.0.0.1/tcp/9000 \
+  --rpc-host 127.0.0.1 \
   --rpc-port 8545 \
   --slot-ms 2000 \
   --data-dir .mote/folder-1
 ```
 
-Additional validating/relaying Folders connect via `--bootnodes` and `--no-produce`:
+Additional validating/relaying Folders pass `--bootnodes`:
 ```bash
 cargo run --release --bin mote -- node \
   --genesis testnet/genesis.json \
+  --key-file .mote/folder-2.key \
   --folder-id folder-2 \
-  --no-produce \
-  --listen /ip4/0.0.0.0/udp/9001/quic-v1 \
-  --bootnodes /ip4/127.0.0.1/udp/9000/quic-v1 \
+  --listen /ip4/127.0.0.1/tcp/9001 \
+  --bootnodes /ip4/127.0.0.1/tcp/9000 \
+  --rpc-host 127.0.0.1 \
   --rpc-port 8546 \
   --data-dir .mote/folder-2
 ```
 
-## 4. Joining as a Stateless Light Node
+Notice that `leader_for_height` finalizes and broadcasts the canonical `BlockProof` for each height after collecting valid committee votes, preventing QC subset malleability forks.
 
-Use the 1-command onboarding script:
+## 4. Joining as a Syncing / Light Node
+
 ```bash
 ./scripts/join-testnet.sh --light \
-  --bootnodes /ip4/<FOLDER_HOST>/udp/9000/quic-v1 \
+  --genesis testnet/genesis.json \
+  --bootnodes /ip4/127.0.0.1/tcp/9000 \
   --rpc-port 8549
 ```
 
-On boot, the light node opens a `/mote/sync/v1` session to a bootnode, fetches `(genesis_root, state_root, latest_block_proof)`, verifies the `BlockProof` cryptographically from genesis-to-tip, and prints the exact proof size (KB) and verification latency (ms):
-```text
-[mote:light] Synced via /mote/sync/v1 from /ip4/127.0.0.1/udp/9000/quic-v1: slot=4 state_root=a1b2c3d4e5f6 proof=21.13KB (tip 1.07KB) genesis-verify=4.12ms
-```
+On boot, the node opens a `/mote/sync/v1` request with `from_height` to a bootnode and **sequentially verifies** each returned `(BlockProof, Vec<TransitionProof>)` against the exact `expected_prev` height, parent proof hash, state root, committee QC signatures, and transaction list.
 
-## 5. Using the RPC, Faucet, Bonds & WebSocket Stream
+## 5. RPC, Faucet, Bonds & WebSocket Stream
 
-All HTTP endpoints include full CORS headers (`Access-Control-Allow-Origin: *`).
+Per-IP limits enforce `16` concurrent connections and `32 req/s` (`HTTP 429` when exceeded).
 
-| Endpoint | Method | Description |
+| Endpoint | Method | Status / Behavior |
 | :--- | :--- | :--- |
 | `/health` | `GET` | Liveness probe (`status`, `chain_id`, `version`) |
 | `/status` | `GET` | Live `slot`, `epoch`, `state_root`, `block_proof_kb`, `tip_proof_kb`, `peer_count`, `finality_ms`, `active_weight`, `slash_events` |
-| `/proof/:slot` | `GET` | Verified slot proof summary (BLAKE3 roots, `tx_count`, `fee_burned`, `tip_proof_bytes`) |
-| `/intent` | `POST` | Submit a client-side transition or 1-round causal transfer (enforces nullifier double-spend rejection with `409 Conflict`) |
-| `/faucet` | `POST` | Rate-limited dispenser for `tMOTE` and mock `tMOTE/tUSDC` LP bond tokens (`429 Too Many Requests` during cooldown) |
-| `/bond` | `POST` | Opt liquidity into a Folder's 1-epoch cooldown LP bond (`B_i`) |
-| `/ws` | `GET` | RFC 6455 WebSocket push of `connected`, `slot_finalized`, `proof_verified`, `faucet_grant`, `bond_updated`, and `slashing_event` |
+| `/proof/:slot` | `GET` | Slot proof summary (BLAKE3 roots, `tx_count`, `fee_burned`, `tip_proof_bytes`) |
+| `/intent` | `POST` | Requires serialized v2 `transition_hex`; routed through `verify_and_stage_tx` (rejects unsigned sender strings with `400`, replays with `409`) |
+| `/faucet` | `POST` | Rate-limited mock testnet drip (`429` during cooldown) |
+| `/bond` | `POST` | **Disabled (`501 Not Implemented`)** — requires a locked, owned asset |
+| `/ws` | `GET` | RFC 6455 WebSocket push (`connected`, `slot_finalized`, `proof_verified`, `faucet_grant`, `slashing_event`) |
 
-Examples:
-```bash
-# Check status
-curl -s http://127.0.0.1:8545/status
+## 6. Adversarial / Chaos Testing
 
-# Request testnet tMOTE & mock LP bond tokens
-mote faucet --rpc http://127.0.0.1:8545 --to 0xalice
+- **Equivocation (`--chaos-equivocate`):** When started with a validator `--key-file` included in genesis `"validators"`, double-signs height `1` with two conflicting block hashes. Honest nodes verify both PQ signatures, apply the correlated slash (`min(1.0, 3.0 * p) * B_i`, `F_i = 0`), and persist `(height, folder_id)` in `seen_equivocations` so restarts never double-slash.
+- **Censorship (`--chaos-censor`):** **Disabled.** Live nodes do not slash on omission until receipt and timing can be cryptographically proven ([`OMISSION_PROOFS.md`](OMISSION_PROOFS.md)).
+- **Automated 3-Process Test:** Run `cargo test -p mote-cli --test multi_process` to verify 3 separate OS processes with 3 random `mote keygen` keys converge across slots, reject bad txs/bonds/replays, and survive kill+restart without OTS leaf reuse.
 
-# Opt 5,000 USD-equivalent into tMOTE-tUSDC LP cooldown bond
-mote bond --amount 5000 --pool tMOTE-tUSDC --rpc http://127.0.0.1:8545
+## 7. Troubleshooting
 
-# Submit a 1-round causal intent
-curl -s -X POST http://127.0.0.1:8545/intent \
-  -H 'Content-Type: application/json' \
-  -d '{"kind":"causal","sender":"alice","amount":250,"nonce":1}'
-
-# Stream live WebSocket events (using websocat or wscat)
-websocat ws://127.0.0.1:8545/ws
-```
-
-## 6. Running the 5-Node Adversarial Docker Devnet
-
-```bash
-# Honest 3-Folder committee + stateless light node
-docker compose -f docker-compose.testnet.yml up --build
-
-# Add chaos-node to trigger live P2P equivocation slashing
-docker compose -f docker-compose.testnet.yml --profile chaos up --build
-
-# Add chaos-censor to trigger live P2P Omission Fraud Proof slashing
-docker compose -f docker-compose.testnet.yml --profile censorship up --build
-
-# Stop and remove volumes
-docker compose -f docker-compose.testnet.yml down -v
-```
-
-Confirm slashing fired by checking `slash_events >= 1` on `http://127.0.0.1:8545/status` (or watching `slashing_event` on `ws://127.0.0.1:8545/ws`).
-
-## 7. Troubleshooting Peer Connectivity
-
-- **`peer_count` is `0`:** Verify both nodes use the same `chain_id` (`"mote-testnet-0"`) in `genesis.json`; mismatched chain IDs are rejected during the session handshake.
-- **Docker DNS bootnode resolution:** Compose services communicate using `/dns4/folder-1/udp/9000/quic-v1`. Outside Docker, use `/ip4/<host-ip>/udp/9000/quic-v1`.
-- **Port already in use:** Change `--listen` port (e.g., `9010`) and `--rpc-port` (e.g., `8550`) when running multiple local nodes on one machine.
-- **Resetting local node state:** Remove `--data-dir` (e.g., `rm -rf .mote/folder-1`). Nodes re-sync from genesis-to-tip automatically on restart.
-- **Corrupted snapshot error on startup:** `MoteStore` verifies the 32-byte BLAKE3 checksum of `state.db` on open and automatically truncates torn trailing `wal.log` bytes from crashes. If `state.db` itself was tampered with, remove the corrupted directory and re-sync via `/mote/sync/v1`.
+- **Rejects `quic-v1` multiaddr:** The current transport is TCP-only; replace `/udp/<port>/quic-v1` with `/tcp/<port>`.
+- **`peer_count` is `0`:** Ensure both nodes share the same `chain_id` and genesis file; if a `/p2p/<peer_id>` suffix is present, it must match the remote peer's WOTS+/MSS `identity_pk.key_hash()`.
+- **Corrupted `state.db` or `wal.log`:** `MoteStore` verifies the trailing BLAKE3 checksum of `state.db`, refuses symlinks (`O_NOFOLLOW`), and ignores torn trailing WAL records. Delete `--data-dir` (keep your `.key` file safe!) to re-sync from a peer.
+- **Resetting state vs. keys:** Never reset a `.key` file back to an older backup — doing so would reuse WOTS+ one-time keys.

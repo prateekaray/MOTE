@@ -1,97 +1,105 @@
 # Mote Protocol Architecture (`v0.2.0-testnet`)
 
-## 1. Design Goals
+> **Research Prototype Disclaimer:** Mote is an unaudited research prototype. See [`FORMAL_VERIFICATION_GAP.md`](FORMAL_VERIFICATION_GAP.md), [`PROOF_SYSTEM_MIGRATION.md`](PROOF_SYSTEM_MIGRATION.md), [`MULTI_OBJECT_TOKENS.md`](MULTI_OBJECT_TOKENS.md), [`OMISSION_PROOFS.md`](OMISSION_PROOFS.md), and [`KEY_ROTATION.md`](KEY_ROTATION.md) for known gaps and open proposals.
 
-Mote is a **post-quantum, stateless, invariant-first** Layer-1 protocol designed around three constraints:
+## 1. Design Goals vs. Current Prototype State
 
-1. **No imperative VM on-chain:** State transitions are validated strictly against declarative invariants authored in Lean 4 and mirrored in the minimal Rust verifier kernel.
-2. **Sub-100 KB full-node verification footprint:** Nodes store only a 32-byte `StateRoot`, the active validator set summary, minimal nullifier/bond tables, and the latest constant-size `BlockProof`.
-3. **Resilient Proof-of-Folding (PoF) consensus:** Owned and bilateral objects avoid global ordering entirely; shared objects are finalized in one round with post-quantum quorum certificates and Sybil-neutral economic weighting.
+1. **No imperative VM on-chain:** State transitions are validated against declarative invariant predicates authored in Lean 4 (`invariants/Mote/*.lean`) and mirrored in `kernel/src/predicate.rs`. `InvariantId::digest()` (`MOTE:INV:V2`) hashes the actual `.lean` file bytes via `include_bytes!`. Mechanical equivalence between Lean 4 and Rust is **not** yet proven; `lake build` is not installed locally.
+2. **State commitment & bounded storage (not yet recursive ~100 KB stateless):** Global state commits to a 32-byte BLAKE3 `StateRoot`. Because `prover/src/stark.rs` is a non-production toy STARK without recursive IVC, syncing nodes currently fetch recent blocks *with their transactions* (ring cap `64`) and replay them sequentially against `expected_prev`.
+3. **Proof-of-Folding (PoF) consensus:** Owned/bilateral objects can use the 1-round causal fast-path; shared objects are proposed and finalized by a genesis validator committee (`FinalityEngine`) with leader-only canonical `BlockProof` finalization and replay-safe equivocation slashing.
 
-## 2. High-Level Multi-Node Data Flow
+## 2. Multi-Node Data Flow
 
 ```text
-  [Lean 4 Invariant]                [User / AI Agent / RPC Client]
-  (0 sorryAx axioms)                holds StateObject + MerkleWitness
+  [Lean 4 Invariant Specs]             [Client / Wallet]
+  (MOTE:INV:V2 source-bound)           WOTS+/MSS PersistentSigner (0o600)
           │                                       │
           ▼                                       ▼
-   InvariantId +                     POST /intent  or  mote prove
-   Algebraic Predicate               (WOTS+/MSS Sign + STARK Prove)
+   InvariantId +                     POST /intent (v2 transition_hex)
+   Predicate checks                  or /mote/intents/v1 gossip
           │                                       │
           └──────────────────┬────────────────────┘
                              ▼
-                /mote/intents/v1 (GossipSub)
+             verify_and_stage_tx (shared path)
+             (sig + owner + commitments + nullifier + epoch)
                              │
            ┌─────────────────┴─────────────────┐
            │                                   │
    Owned / Bilateral                    Shared Object
-   (1-Round Causal Broadcast)           (Folder Ordering)
+   (CausalFastPath)                     (Verified Mempool)
            │                                   │
-           ▼                                   ▼
-   CausalFastPath                     Batch Fold into BlockProof
-   (Nullifier Double-Spend Check)     (PrevProof + Batch + FoldedQC)
+           │                         Leader builds BlockMessage::Proposal
+           │                         Committee validates & sends VoteMessage
+           │                         Leader finalizes canonical BlockProof
            │                                   │
-           │                         /mote/votes/v1 (PQ Votes & Slashing)
-           │                         /mote/blocks/v1 (Folded BlockProof)
+           │                         /mote/votes/v1 (PQ Votes & Equivocation)
+           │                         /mote/blocks/v1 (Proposal / Finalized)
            │                                   │
            └─────────────────┬─────────────────┘
                              ▼
-                MoteStore (WAL + state.db)
-             32-byte StateRoot + ~1 KB Tip Proof
+               MoteStore (MOTE_DB3 snapshot + WAL)
+        StateRoot + recent blocks (cap 64) + nullifiers +
+        witnesses + seen_equivocations + folder weights
                              │
            ┌─────────────────┴─────────────────┐
            ▼                                   ▼
     /mote/sync/v1                      HTTP/1.1 + CORS + /ws
- (Stateless Light Sync)           (Status, Proof, Faucet, Events)
+ (Sequential replay sync)           (Status, Proof, Faucet, Events)
 ```
 
 ## 3. Core Crates
 
 ### 3.1 Minimal Verifier Kernel (`kernel/`)
-- **`hash.rs`:** Pure-Rust BLAKE3 verified against official test vectors, domain-separated digests (`MOTE:OBJ:V1`, `MOTE:LEAF:V1`, `MOTE:NODE:V1`, `MOTE:NULL:V1`, `MOTE:TX:V1`, `MOTE:BLK:V1`, etc.), and indexed sparse Merkle accumulator (`2^16` default devnet, up to `2^32`).
-- **`pq_sig.rs`:** WOTS+ (`w = 16`, 67 chains, Winternitz checksum) wrapped in a Merkle Signature Scheme (MSS) with monotonic leaf tracking. Raw signatures stay off-chain; only their 32-byte commitment enters STARK traces.
-- **`predicate.rs`:** Deterministic predicates matching `invariants/Mote/*.lean` (`TokenConservation`, `AmmConstantProduct` with exact `U256` math, and `LpCooldownBond` enforcing 1-epoch cooldown).
-- **`verifier.rs`:** Goldilocks prime field (`p = 2^64 - 2^32 + 1`), NTT/iNTT, BLAKE3 Fiat-Shamir `Transcript`, DEEP-ALI STARK/FRI verifier (`verify_stark_proof`), modular `ProofBackend` trait, `FoldedQuorumCert`, and `BlockProof`.
-- **`codec.rs`:** Canonical, bounds-checked little-endian binary `Encoder`/`Decoder` shared across `network/` and `storage/`.
+- **`hash.rs`:** Pure-Rust BLAKE3 verified against official vectors, domain-separated digests, `StateObject::commitment()` binding `(id, owner, invariant_id, ownership, version, payload)`, and indexed sparse Merkle accumulator.
+- **`pq_sig.rs`:** WOTS+ (`w = 16`, 67 chains) inside a Merkle Signature Scheme (MSS) with OS CSPRNG keygen, `sign_with_persist` (persists `next_leaf` **before** returning signature bytes), and `KeyRotationCert` (not yet wired into live chain state; see [`KEY_ROTATION.md`](KEY_ROTATION.md)).
+- **`predicate.rs`:** Source-bound `InvariantId::digest()` (`MOTE:INV:V2` via `include_bytes!`), deterministic predicates for `TokenConservation`, `AmmConstantProduct` (exact `U256`/384-bit symmetric fee checks), and `LpCooldownBond` (1-epoch cooldown, `slash_amount > 0`, `active_bond`/`unbonding_amount` monotonicity), plus differential property tests.
+- **`verifier.rs`:** Goldilocks field (`p = 2^64 - 2^32 + 1`), NTT/iNTT, BLAKE3 Fiat-Shamir `Transcript`, **non-production toy STARK verifier** (`16` queries, `4×` blowup — see [`PROOF_SYSTEM_MIGRATION.md`](PROOF_SYSTEM_MIGRATION.md)), v2 `verify_transition_with_context` (checks signature, owner/shared authorization, recomputed prior/next commitments, recomputed nullifier, `allow_lp_slash`, `expected_epoch`), and committee-verified `FoldedQuorumCert`.
+- **`codec.rs`:** Version-checked (`v2`) bounds-checked little-endian binary `Encoder`/`Decoder` with deterministic fuzz coverage.
 
-### 3.2 P2P Networking & Stateless Sync (`network/`)
-- **Multiaddr Support (`multiaddr.rs`):** Parses and formats `/ip4/<ip>/udp/<port>/quic-v1`, `/ip4/<ip>/tcp/<port>`, `/dns4/<host>/udp/<port>/quic-v1`, `/dns4/<host>/tcp/<port>`, and optional `/p2p/<id>`.
-- **Canonical GossipSub Topics (`messages.rs`):**
-  - `/mote/intents/v1` — Proof-Carrying State Transitions, causal nullifier announcements, and pending high-fee intents
-  - `/mote/blocks/v1` — Folded `BlockProof` envelopes, slot/epoch metadata, and finality latency
-  - `/mote/votes/v1` — Individual PQ votes, aggregated `FoldedQuorumCert`s, `EquivocationEvidence`, and `OmissionFraudProof`s
-- **Stateless Sync Protocol (`/mote/sync/v1`):**
-  - Request: `SyncRequest { chain_id, genesis_hash }`
-  - Response: `SyncResponse { chain_id, genesis_root, slot, epoch, state_root, latest_block_proof, peer_count, finality_ms }`
-  - Light nodes cryptographically verify `latest_block_proof` against `genesis_hash` immediately upon receipt.
-- **Session Framing & Backend (`transport.rs`):**
-  - Multiplexed channel IDs (`CH_HANDSHAKE = 0`, `CH_GOSSIP = 1`, `CH_SYNC_REQ = 2`, `CH_SYNC_RESP = 3`).
-  - Mutual `chain_id` verification and ephemeral nonce handshake deriving a per-peer 32-byte BLAKE3 keyed-MAC session key authenticating every gossip frame.
-  - Bounded `SeenCache` (`4,096` message IDs) prevents gossip loops/storms across the mesh.
-  - Optional UDP discovery beacon advertises `MOTE_BEACON|<chain_id>|<multiaddr>` on local subnets.
-  - Abstracted via `TransportBackend` so `libp2p` (QUIC + Noise + Yamux + GossipSub + Kademlia/mDNS) can drop in directly when external crates are enabled.
+### 3.2 P2P Networking & Sequential Sync (`network/`)
+- **Transport Protocol (`transport.rs`, `multiaddr.rs`):**
+  - **Authenticated plaintext TCP** (`mote-p2p-pq-authed-plaintext-tcp-v2`). Traffic is **NOT encrypted**.
+  - `TransportProto::QuicV1` is explicitly **rejected** by `start`, `dial`, and `sync_from_peer`. Use `/ip4/<ip>/tcp/<port>` or `/dns4/<host>/tcp/<port>`.
+  - Default bind address is `127.0.0.1`.
+- **v2 PQ Handshake (`CH_HANDSHAKE = 0`, `CH_HANDSHAKE_ACK`):**
+  - 3-message mutual WOTS+/MSS handshake (`HANDSHAKE_VERSION = 2`, `MAX_HANDSHAKE_BYTES = 4096`) proving possession of ephemeral/identity keys and binding `peer_id = identity_pk.key_hash()`.
+  - Pinned `/p2p/<id>` multiaddr suffixes are strictly verified; spoofed peer IDs are rejected.
+  - Per-peer BLAKE3 keyed-MAC session keys authenticate subsequent gossip/sync frames (no confidentiality).
+  - `MAX_CONNS_PER_IP = 16` via RAII `ConnGuard` + bounded `SeenCache` (`4,096` content IDs).
+- **Canonical Gossip Topics (`messages.rs`):**
+  - `/mote/intents/v1` — v2 `TransitionProof`s and causal nullifiers
+  - `/mote/blocks/v1` — v2 `BlockMessage::Proposal` and `BlockMessage::Finalized` (`Box<BlockProof>`, `MAX_BLOCK_TXS = 64`)
+  - `/mote/votes/v1` — v2 PQ `VoteMessage`s and `EquivocationEvidence` (omission slashing disabled)
+- **Sequential Sync Protocol (`/mote/sync/v1`):**
+  - Request: `SyncRequest` v2 (`chain_id`, `genesis_hash`, `from_height`)
+  - Response: `SyncResponse` v2 (`blocks: Vec<(BlockProof, Vec<TransitionProof>)>`, `MAX_SYNC_BLOCKS = 64`)
+  - Receivers verify every block sequentially with exact `expected_prev` height, parent proof hash, state root, QC committee signatures, and matching transaction counts.
 
 ### 3.3 Minimal Embedded Storage (`storage/`)
-Designed around `StorageBackend` (mirroring `redb` table semantics for drop-in upgrade):
-- **`state.db`:** Atomic temp-file + `sync_all()` + `rename()` snapshot with magic header `MOTE_DB2`, schema version `2`, and trailing 32-byte BLAKE3 integrity checksum.
-- **`wal.log`:** Append-only fsynced write-ahead log (`[len: u32][tag: u8][payload][blake3: 32]`). Torn or corrupted trailing records from a sudden crash are cleanly ignored during recovery.
-- **Minimal Stateless Tables:**
-  - `Meta`: `chain_id`, `genesis_root`, `slot`, `epoch`, `state_root`, `total_txs`, `causal_txs`, `finality_ms`, `slash_events`
-  - `LatestBlockProof`: single constant-size `BlockProof`
-  - `RecentSlotSummaries`: bounded ring buffer (`MAX_RETAINED_SUMMARIES = 64`) serving `GET /proof/:slot` without unbounded history growth
-  - `Nullifiers`: spent causal `Nullifier` set
-  - `Witnesses`: local client `StateObject` cache
-  - `Folders`: rolling 90-day `F_i` burned fees and active `B_i` LP bond/cooldown state
-  - `Faucet`: per-recipient testnet balance and cooldown timestamp
+- **`state.db`:** Atomic temp-file + `sync_all()` + `rename()` snapshot with magic `MOTE_DB3`, schema version `3`, and trailing 32-byte BLAKE3 integrity checksum.
+- **`wal.log`:** Append-only fsynced write-ahead log (`[len: u32][tag: u8][payload][blake3: 32]`), ignoring torn trailing records on crash recovery. Refuses symlinks (`O_NOFOLLOW`).
+- **Tables:**
+  - `Meta` (`chain_id`, `genesis_root`, `slot`, `epoch`, `state_root`, `total_txs`, `causal_txs`, `finality_ms`, `slash_events`)
+  - `LatestBlockProof` and `RecentBlocks` (tag `9`, bounded cap `64`, storing `(BlockProof, Vec<TransitionProof>)` for sequential catch-up)
+  - `RecentSlotSummaries` (bounded cap `64`)
+  - `Nullifiers` (spent nullifiers enforced across blocks, restarts, fast and ordered paths)
+  - `Witnesses` (local `StateObject` cache)
+  - `Folders` (rolling `F_i` burned fees and `B_i` LP bond/cooldown state)
+  - `SeenEquivocations` (tag `8`, `(height, folder_id)` set for replay-safe slashing)
+  - `Faucet` (per-recipient rate-limit records)
+- **`PersistentSigner` (`MOTE_KY1` v1):** `0o600` file opened with `O_NOFOLLOW`, atomic tmp+fsync+rename+dir fsync, drop zeroization, persisting `next_leaf` **before** releasing any signature.
 
 ### 3.4 HTTP/1.1, CORS, Faucet & WebSocket RPC (`rpc/`)
-- Built around `RpcHandler` (drop-in ready for `axum` when external crates are enabled).
-- Full CORS headers (`Access-Control-Allow-Origin: *`, `OPTIONS` preflight).
-- Verbatim pure-Rust **SHA-1** (RFC 3174) + **Base64** (RFC 4648) + **RFC 6455 WebSocket** upgrade (`GET /ws`) verified against the official RFC 6455 `Sec-WebSocket-Accept` vector.
-- `WsHub` pushes real-time JSON events (`connected`, `slot_finalized`, `proof_verified`, `faucet_grant`, `bond_updated`, `slashing_event`) to all connected clients, pruning disconnected sockets automatically.
+- Pure-Rust HTTP/1.1 + CORS + RFC 6455 WebSocket (`GET /ws`) behind `RpcHandler`.
+- Per-IP DoS limits: `MAX_RPC_CONNS_PER_IP = 16`, `MAX_RPC_REQS_PER_IP_PER_SEC = 32` (bounded 1,024-IP table, clean HTTP `429` drain before close).
+- `POST /intent` validates a serialized v2 `transition_hex` through the same `verify_and_stage_tx` path used by P2P gossip and block validation.
+- `POST /bond` returns `501 Not Implemented` (`"bonding requires a locked owned asset"`).
+- Deterministic fuzz tests cover `codec`, `network`, `rpc`, and `wasm` JSON/wire parsers.
 
-## 4. `v0.2.0-testnet` Offline Stack & Mainnet Roadmap
+## 4. Production Upgrade Path
 
-1. **Zero-dependency transport/storage/RPC:** Because `crates.io` is blocked in offline sandbox builds, `network/`, `storage/`, and `rpc/` ship real pure-Rust socket, WAL/snapshot, and HTTP/WS implementations behind modular traits (`TransportBackend`, `StorageBackend`, `RpcHandler`, `ProofBackend`).
-2. **In-circuit hashing & recursion:** Production builds upgrade `HashStarkBackend` to full Plonky3/Binius recursive IVC with arithmetized in-circuit PQ signature verification and mobile NPU acceleration.
-3. **Formal verification & audit:** Full equivalence proofs between Lean 4 specs and the Rust verifier kernel plus external cryptographic security audits precede mainnet.
+1. Replace plaintext MACed TCP with an authenticated **encrypted** transport (`libp2p` QUIC + Noise + Yamux).
+2. Migrate off the toy STARK backend ([`PROOF_SYSTEM_MIGRATION.md`](PROOF_SYSTEM_MIGRATION.md)).
+3. Implement multi-object tokens & atomic AMM swaps ([`MULTI_OBJECT_TOKENS.md`](MULTI_OBJECT_TOKENS.md)).
+4. Implement provable omission fraud proofs ([`OMISSION_PROOFS.md`](OMISSION_PROOFS.md)) and live `KeyRotationCert` rotation ([`KEY_ROTATION.md`](KEY_ROTATION.md)).
+5. Machine-check Lean 4 specs in CI and prove Lean↔Rust equivalence ([`FORMAL_VERIFICATION_GAP.md`](FORMAL_VERIFICATION_GAP.md)).

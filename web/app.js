@@ -291,7 +291,7 @@ function renderMetrics() {
   const statusText = document.getElementById("statusText");
   if (appState.genesis) {
     dot.classList.add("live");
-    statusText.textContent = appState.peers.length > 0 ? "MESH LIVE" : "VERIFIED SOLO";
+    statusText.textContent = appState.peers.length > 0 ? "MESH (DEMO)" : "DEMO SOLO";
   } else {
     dot.classList.remove("live");
     statusText.textContent = "BOOTING";
@@ -412,7 +412,7 @@ function openProofDrawer(proof) {
   appendKvRow(
     fields,
     "Status",
-    proof.valid ? "VERIFIED BY WASM KERNEL" : "REJECTED",
+    proof.valid ? "CHECKED BY DEMO WASM (TOY STARK)" : "REJECTED",
     proof.valid ? "#22C55E" : "#ECECEF"
   );
   appendKvRow(fields, "Origin", sanitizeShortText(proof.origin, 64));
@@ -565,8 +565,8 @@ function handleFoldBlock() {
 
     recordProof({
       kind: "BLOCK",
-      summary: `Folded AMM swap -> Slot ${appState.slot} (QC 3/3)`,
-      origin: "local-folder",
+      summary: `Folded demo AMM block -> Slot ${appState.slot} (sandbox QC 3/3)`,
+      origin: "local-sandbox",
       valid: true,
       verifyMs: verified.verify_ms,
       sizeKb: verified.tip_size_kb,
