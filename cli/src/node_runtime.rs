@@ -10,8 +10,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use mote_consensus::slashing::{
-    apply_censorship_slash, apply_equivocation_slash, EquivocationEvidence, GossipWitness,
-    IncludedTxRecord, OmissionFraudProof,
+    apply_equivocation_slash, EquivocationEvidence, GossipWitness, IncludedTxRecord,
+    OmissionFraudProof,
 };
 use mote_consensus::weights::{compute_fee_split, compute_weight, FolderState, DEFAULT_KAPPA};
 use mote_kernel::hash::{domain_hash, Digest, Nullifier, OwnershipMode, StateObject};
@@ -285,24 +285,6 @@ fn is_registered_committee_vote(v: &FolderVote, current_win: u64) -> bool {
         folder_keypair_for_name(name, w)
             .map(|k| k.public_key().verify(&msg, &v.signature).is_ok())
             .unwrap_or(false)
-    })
-}
-
-fn has_registered_witness(op: &OmissionFraudProof, current_win: u64) -> bool {
-    let Some(&first_slot) = op.omitted_slots.first() else {
-        return false;
-    };
-    let start = current_win.saturating_sub(4);
-    let end = current_win.saturating_add(1);
-    op.gossip_witnesses.iter().any(|gw| {
-        gw.observed_slot <= first_slot
-            && ["folder-1", "folder-2", "folder-3"].into_iter().any(|name| {
-                (0..=4u64).chain(start..=end).any(|w| {
-                    folder_keypair_for_name(name, w)
-                        .map(|k| k.public_key() == gw.witness_pk)
-                        .unwrap_or(false)
-                })
-            })
     })
 }
 
@@ -739,10 +721,6 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
         let mut seen_votes: BTreeMap<(u64, Digest), FolderVote> = BTreeMap::new();
         let mut seen_equivocations: std::collections::BTreeSet<(u64, Digest)> =
             std::collections::BTreeSet::new();
-        let mut seen_omissions: std::collections::BTreeSet<Digest> =
-            std::collections::BTreeSet::new();
-        let mut seen_omissions_order: std::collections::VecDeque<Digest> =
-            std::collections::VecDeque::new();
 
         while !loop_stop.load(Ordering::Relaxed) {
             // 1. Drain live P2P gossip events.
@@ -949,36 +927,12 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
                                         }
                                     }
                                     VoteMessage::OmissionProof(op) => {
-                                        if seen_omissions.contains(&op.intent_id)
-                                            || !has_registered_witness(&op, current_win)
-                                        {
-                                            continue;
-                                        }
-                                        let cid = folder_id_for_name("chaos");
-                                        let maybe_rep = loop_shared.folders.lock().ok().and_then(|mut fmap| {
-                                            let target = fmap.get_mut(&cid)?;
-                                            if target.lp_bond_b == 0 && target.burned_fee_f == 0 {
-                                                return None;
-                                            }
-                                            apply_censorship_slash(target, &op).ok()
-                                        });
-                                        if let Some(rep) = maybe_rep {
-                                            if seen_omissions.len() >= MAX_SEEN_VOTES {
-                                                if let Some(oldest) = seen_omissions_order.pop_front() {
-                                                    seen_omissions.remove(&oldest);
-                                                }
-                                            }
-                                            seen_omissions.insert(op.intent_id);
-                                            seen_omissions_order.push_back(op.intent_id);
-                                            loop_shared.record_slash_event(
-                                                "omission_censorship",
-                                                cid,
-                                                rep.bond_slashed,
-                                                rep.fee_credit_burned,
-                                                rep.remaining_bond_b,
-                                                rep.remaining_fee_f,
-                                            );
-                                        }
+                                        // Omission slashing is intentionally disabled pending provable
+                                        // receipt, timing, and proposer attribution (see docs/OMISSION_PROOFS.md).
+                                        eprintln!(
+                                            "[mote:{}] ignoring OmissionFraudProof for intent {} (live omission slashing disabled)",
+                                            loop_opts.folder_name, op.intent_id
+                                        );
                                     }
                                     VoteMessage::QuorumCert(_) => {}
                                 }
@@ -1051,7 +1005,7 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
                                 GossipTopic::Votes,
                                 VoteMessage::OmissionProof(proof).encode(),
                             );
-                            eprintln!("[mote:chaos] Broadcast OmissionFraudProof (4 consecutive omitted high-fee slots)!");
+                            eprintln!("[mote:chaos] Broadcast draft OmissionFraudProof (live omission slashing is disabled; see docs/OMISSION_PROOFS.md)");
                         }
                     }
                 }
@@ -1420,7 +1374,7 @@ mod tests {
     }
 
     #[test]
-    fn live_p2p_censorship_omission_fraud_proof_slashing() {
+    fn omission_proof_does_not_slash_without_receipt_and_timing() {
         let genesis = GenesisConfig::default_testnet().unwrap();
         let d1 = tmp("c_f1");
         let f1 = spawn_node(NodeOptions {
@@ -1458,22 +1412,30 @@ mod tests {
         })
         .unwrap();
 
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while f1.status().slash_events == 0 && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(30));
+        // Wait until peers connect, then allow chaos peer time to publish its OmissionFraudProof.
+        let conn_deadline = Instant::now() + Duration::from_secs(3);
+        while (f1.p2p.peer_count() == 0 || chaos.p2p.peer_count() == 0)
+            && Instant::now() < conn_deadline
+        {
+            thread::sleep(Duration::from_millis(20));
         }
-        assert!(
-            f1.status().slash_events >= 1,
-            "folder-1 must slash chaos node via live OmissionFraudProof (f1_peers={}, chaos_peers={}, chaos_state={:?})",
-            f1.p2p.peer_count(),
-            chaos.p2p.peer_count(),
-            f1.folder_state("chaos")
+        assert!(f1.p2p.peer_count() > 0 && chaos.p2p.peer_count() > 0);
+        let deadline = Instant::now() + Duration::from_millis(1200);
+        while Instant::now() < deadline {
+            if f1.status().slash_events > 0 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(25));
+        }
+        assert_eq!(
+            f1.status().slash_events,
+            0,
+            "OmissionFraudProof must NOT slash hard-coded 'chaos' without provable receipt and timing"
         );
         let st = f1.folder_state("chaos").unwrap();
-        assert!(st.slashed);
-        // 5% of 34,000,000 = 1,700,000 -> 32,300,000 remaining; F_i halved 600,000 -> 300,000.
-        assert_eq!(st.lp_bond_b, 32_300_000);
-        assert_eq!(st.burned_fee_f, 300_000);
+        assert!(!st.slashed);
+        assert_eq!(st.lp_bond_b, 34_000_000);
+        assert_eq!(st.burned_fee_f, 600_000);
 
         chaos.shutdown();
         f1.shutdown();

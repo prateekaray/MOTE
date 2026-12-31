@@ -184,7 +184,11 @@ impl GossipWitness {
     }
 }
 
-/// Omission Fraud Proof proving a Folder censored a high-fee valid intent.
+/// Draft structure for an Omission Fraud Proof (NOT wired into consensus slashing).
+///
+/// See `docs/OMISSION_PROOFS.md` for why self-asserted `omitted_slots`,
+/// `median_slot_fees`, `lower_fee_included`, and witness timestamps do not prove
+/// receipt, censorship timing, transaction validity, or culpable proposer identity.
 #[derive(Clone, Debug)]
 pub struct OmissionFraudProof {
     /// Censored intent identifier.
@@ -201,7 +205,12 @@ pub struct OmissionFraudProof {
     pub gossip_witnesses: Vec<GossipWitness>,
 }
 
-/// Strictly validates all censorship trigger conditions inside an [`OmissionFraudProof`].
+/// Unwired draft validator for [`OmissionFraudProof`] arithmetic checks.
+///
+/// **Warning:** Do NOT wire this directly into live slashing. It does not prove
+/// that the referenced transaction was valid, that it actually reached the block
+/// proposer before slot cutoff, that the referenced `median_slot_fees` or
+/// `lower_fee_included` match finalized blocks, or which proposer omitted it.
 pub fn verify_omission_fraud_proof(proof: &OmissionFraudProof) -> Result<(), SlashError> {
     if proof.omitted_slots.len() <= MIN_OMITTED_SLOTS_EXCLUSIVE {
         return Err(SlashError::InvalidOmissionProof(
