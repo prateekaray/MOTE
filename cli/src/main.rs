@@ -81,7 +81,7 @@ fn print_usage() {
     println!("  mote prove --invariant <token|amm|lp> --witness <json>");
     println!("  mote fold [--blocks <n>] [--txs-per-block <m>]");
     println!("  mote node --help");
-    println!("  mote node --genesis testnet/genesis.json --listen /ip4/0.0.0.0/udp/9000/quic-v1 --bootnodes <csv> --rpc-port 8545");
+    println!("  mote node --genesis testnet/genesis.json --listen /ip4/127.0.0.1/udp/9000/quic-v1 --bootnodes <csv> --rpc-port 8545");
     println!("  mote node --light --bootnodes <multiaddr> [--rpc-port 8546]");
     println!("  mote node --verify-from-genesis [--slots <n>]");
     println!("  mote faucet --rpc http://127.0.0.1:8545 --to <pubkey>");
@@ -99,7 +99,7 @@ fn print_node_help() {
     println!("  --verify-from-genesis      Run the fast in-process multi-slot genesis-to-tip verifier");
     println!();
     println!("NETWORK & RPC FLAGS:");
-    println!("  --listen <multiaddr>       Listen address (default: /ip4/0.0.0.0/udp/9000/quic-v1)");
+    println!("  --listen <multiaddr>       Listen address (default: /ip4/127.0.0.1/udp/9000/quic-v1)");
     println!("  --bootnodes <csv>          Comma-separated bootnode multiaddresses");
     println!("  --rpc-port <port>          Enable HTTP/1.1 + CORS + WebSocket RPC server");
     println!("  --rpc-host <host>          RPC bind host (default: 127.0.0.1)");
@@ -1243,7 +1243,7 @@ fn cmd_node(args: &[String]) -> Result<(), String> {
         Some(path) => GenesisConfig::load(Path::new(path))?,
         None => GenesisConfig::default_testnet()?,
     };
-    let listen_str = flag_value(args, "--listen").unwrap_or("/ip4/0.0.0.0/udp/9000/quic-v1");
+    let listen_str = flag_value(args, "--listen").unwrap_or("/ip4/127.0.0.1/udp/9000/quic-v1");
     let listen_multiaddr = Multiaddr::parse(listen_str).map_err(|e| e.to_string())?;
     let bootnodes_csv = flag_value(args, "--bootnodes").unwrap_or("");
     let bootnodes = Multiaddr::parse_list(bootnodes_csv).map_err(|e| e.to_string())?;
@@ -1635,5 +1635,36 @@ mod tests {
         // Case-insensitive scheme rejection in HTTP client.
         assert!(http_post_json("HTTPS://example.com", "/faucet", "{}").is_err());
         assert!(http_post_json("ftp://example.com", "/faucet", "{}").is_err());
+    }
+
+    #[test]
+    fn defaults_bind_to_localhost() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let repo_root = manifest_dir.parent().unwrap();
+        let dockerfile = fs::read_to_string(repo_root.join("Dockerfile")).unwrap();
+        let compose = fs::read_to_string(repo_root.join("docker-compose.testnet.yml")).unwrap();
+        let join_sh = fs::read_to_string(repo_root.join("scripts/join-testnet.sh")).unwrap();
+        let main_rs = fs::read_to_string(manifest_dir.join("src/main.rs")).unwrap();
+
+        assert!(
+            !dockerfile.contains("/ip4/0.0.0.0/") && !dockerfile.contains("\"0.0.0.0\""),
+            "Dockerfile defaults must bind to localhost, not 0.0.0.0"
+        );
+        assert!(
+            !compose.contains("/ip4/0.0.0.0/") && !compose.contains("\n      - 0.0.0.0\n"),
+            "docker-compose.testnet.yml defaults must bind to localhost, not 0.0.0.0"
+        );
+        assert!(
+            !join_sh.contains("/ip4/0.0.0.0/"),
+            "scripts/join-testnet.sh must default to localhost, not 0.0.0.0"
+        );
+        assert!(
+            main_rs.contains("unwrap_or(\"/ip4/127.0.0.1/udp/9000/quic-v1\")"),
+            "CLI --listen default must be /ip4/127.0.0.1/udp/9000/quic-v1"
+        );
+        assert!(
+            main_rs.contains("unwrap_or(\"127.0.0.1\")"),
+            "CLI --rpc-host default must be 127.0.0.1"
+        );
     }
 }

@@ -9,6 +9,10 @@
 # Trigger live Omission Fraud Proof censorship slashing:
 #   docker compose -f docker-compose.testnet.yml --profile censorship up --build
 
+# Default binds inside containers are localhost (127.0.0.1) for safety.
+# To allow multi-container bridge traffic / host port-forwarding explicitly:
+#   MOTE_P2P_HOST=0.0.0.0 MOTE_RPC_HOST=0.0.0.0 docker compose -f docker-compose.testnet.yml up --build
+
 x-hardening: &hardening
   cap_drop:
     - ALL
@@ -38,9 +42,9 @@ services:
       - --folder-id
       - folder-1
       - --listen
-      - /ip4/0.0.0.0/udp/9000/quic-v1
+      - /ip4/${MOTE_P2P_HOST:-127.0.0.1}/udp/9000/quic-v1
       - --rpc-host
-      - 0.0.0.0
+      - ${MOTE_RPC_HOST:-127.0.0.1}
       - --rpc-port
       - "8545"
       - --slot-ms
@@ -76,11 +80,11 @@ services:
       - folder-2
       - --no-produce
       - --listen
-      - /ip4/0.0.0.0/udp/9001/quic-v1
+      - /ip4/${MOTE_P2P_HOST:-127.0.0.1}/udp/9001/quic-v1
       - --bootnodes
       - /dns4/folder-1/udp/9000/quic-v1
       - --rpc-host
-      - 0.0.0.0
+      - ${MOTE_RPC_HOST:-127.0.0.1}
       - --rpc-port
       - "8546"
       - --data-dir
@@ -114,11 +118,11 @@ services:
       - folder-3
       - --no-produce
       - --listen
-      - /ip4/0.0.0.0/udp/9002/quic-v1
+      - /ip4/${MOTE_P2P_HOST:-127.0.0.1}/udp/9002/quic-v1
       - --bootnodes
       - /dns4/folder-1/udp/9000/quic-v1,/dns4/folder-2/udp/9001/quic-v1
       - --rpc-host
-      - 0.0.0.0
+      - ${MOTE_RPC_HOST:-127.0.0.1}
       - --rpc-port
       - "8547"
       - --data-dir
@@ -150,11 +154,11 @@ services:
       - --genesis
       - /etc/mote/genesis.json
       - --listen
-      - /ip4/0.0.0.0/udp/9003/quic-v1
+      - /ip4/${MOTE_P2P_HOST:-127.0.0.1}/udp/9003/quic-v1
       - --bootnodes
       - /dns4/folder-1/udp/9000/quic-v1
       - --rpc-host
-      - 0.0.0.0
+      - ${MOTE_RPC_HOST:-127.0.0.1}
       - --rpc-port
       - "8548"
       - --data-dir
@@ -189,7 +193,7 @@ services:
       - chaos
       - --chaos-equivocate
       - --listen
-      - /ip4/0.0.0.0/udp/9004/quic-v1
+      - /ip4/${MOTE_P2P_HOST:-127.0.0.1}/udp/9004/quic-v1
       - --bootnodes
       - /dns4/folder-1/udp/9000/quic-v1,/dns4/folder-2/udp/9001/quic-v1,/dns4/folder-3/udp/9002/quic-v1
       - --slot-ms
@@ -217,7 +221,7 @@ services:
       - chaos
       - --chaos-censor
       - --listen
-      - /ip4/0.0.0.0/udp/9005/quic-v1
+      - /ip4/${MOTE_P2P_HOST:-127.0.0.1}/udp/9005/quic-v1
       - --bootnodes
       - /dns4/folder-1/udp/9000/quic-v1,/dns4/folder-2/udp/9001/quic-v1,/dns4/folder-3/udp/9002/quic-v1
       - --slot-ms

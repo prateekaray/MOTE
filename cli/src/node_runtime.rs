@@ -211,7 +211,7 @@ pub struct NodeOptions {
     pub bootnodes: Vec<Multiaddr>,
     /// Optional HTTP/WS RPC port (e.g., `Some(8545)`).
     pub rpc_port: Option<u16>,
-    /// RPC bind host (default `"0.0.0.0"`).
+    /// RPC bind host (default `"127.0.0.1"`).
     pub rpc_host: String,
     /// Persistent storage directory.
     pub data_dir: PathBuf,
