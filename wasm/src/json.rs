@@ -369,4 +369,26 @@ mod tests {
         assert!(parse_json("{\"a\":\"\\uD83D\\u+E00\"}").is_err());
         assert!(parse_json("{\"a\":\"\\u0041\"}").is_ok());
     }
+
+    #[test]
+    fn fuzz_wasm_json_never_panics() {
+        let alphabet = b"{}[]:,\"\\0123456789truefalsn+-eE.uAbCdEf/ \t\r\n";
+        let mut state: u64 = 0x1337_C0DE_55AA_9988;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut s = String::new();
+        for _ in 0..2000 {
+            let len = (next_u64() as usize) % 128;
+            s.clear();
+            for _ in 0..len {
+                s.push(alphabet[(next_u64() as usize) % alphabet.len()] as char);
+            }
+            let _ = parse_json(&s);
+            let _ = escape_json(&s);
+        }
+    }
 }

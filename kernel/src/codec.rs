@@ -930,4 +930,35 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn fuzz_decoder_never_panics_on_arbitrary_bytes() {
+        let mut state: u64 = 0xDEAD_BEEF_CAFE_BABE;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut buf = Vec::new();
+        for i in 0..2000usize {
+            let len = (next_u64() as usize) % 256;
+            buf.clear();
+            if i % 4 == 0 && len > 0 {
+                buf.push(2); // steer into v2 decoders
+            }
+            while buf.len() < len {
+                buf.extend_from_slice(&next_u64().to_le_bytes());
+            }
+            buf.truncate(len);
+            let _ = Decoder::new(&buf).read_state_object();
+            let _ = Decoder::new(&buf).read_pq_public_key();
+            let _ = Decoder::new(&buf).read_pq_signature();
+            let _ = Decoder::new(&buf).read_transition_payload();
+            let _ = Decoder::new(&buf).read_stark_proof();
+            let _ = Decoder::new(&buf).read_transition_proof();
+            let _ = Decoder::new(&buf).read_quorum_cert();
+            let _ = Decoder::new(&buf).read_block_proof();
+        }
+    }
 }

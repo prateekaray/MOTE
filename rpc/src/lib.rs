@@ -18,9 +18,9 @@ pub mod ws;
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -32,26 +32,104 @@ use ws::{compute_accept_key, WsHub};
 const MAX_HTTP_BYTES: usize = 1024 * 1024;
 /// Maximum concurrent HTTP request handler threads.
 const MAX_CONCURRENT_RPC: usize = 128;
+/// Maximum concurrent HTTP connections allowed per source IP.
+const MAX_RPC_CONNS_PER_IP: usize = 16;
+/// Maximum HTTP requests allowed per source IP per second.
+const MAX_RPC_REQS_PER_IP_PER_SEC: u32 = 32;
+/// Bounded number of tracked source IPs in the rate-limit table.
+const MAX_TRACKED_RPC_IPS: usize = 1024;
 
-struct RpcConnGuard(Arc<AtomicUsize>);
+struct RpcLimits {
+    active: AtomicUsize,
+    conns_per_ip: Mutex<BTreeMap<IpAddr, usize>>,
+    reqs_per_ip: Mutex<BTreeMap<IpAddr, (Instant, u32)>>,
+}
 
-impl Drop for RpcConnGuard {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+impl RpcLimits {
+    fn new() -> Self {
+        Self {
+            active: AtomicUsize::new(0),
+            conns_per_ip: Mutex::new(BTreeMap::new()),
+            reqs_per_ip: Mutex::new(BTreeMap::new()),
+        }
+    }
+
+    fn allow_request(&self, ip: IpAddr) -> bool {
+        let Ok(mut map) = self.reqs_per_ip.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        if map.len() >= MAX_TRACKED_RPC_IPS && !map.contains_key(&ip) {
+            map.retain(|_, (win_start, _)| now.duration_since(*win_start) < Duration::from_secs(1));
+            if map.len() >= MAX_TRACKED_RPC_IPS {
+                return false;
+            }
+        }
+        let entry = map.entry(ip).or_insert((now, 0));
+        if now.duration_since(entry.0) >= Duration::from_secs(1) {
+            *entry = (now, 1);
+            true
+        } else {
+            entry.1 = entry.1.saturating_add(1);
+            entry.1 <= MAX_RPC_REQS_PER_IP_PER_SEC
+        }
     }
 }
 
-fn try_acquire_rpc(counter: &Arc<AtomicUsize>) -> Option<RpcConnGuard> {
-    let mut cur = counter.load(Ordering::Relaxed);
+struct RpcConnGuard {
+    limits: Arc<RpcLimits>,
+    ip: IpAddr,
+}
+
+impl Drop for RpcConnGuard {
+    fn drop(&mut self) {
+        self.limits.active.fetch_sub(1, Ordering::Relaxed);
+        if let Ok(mut map) = self.limits.conns_per_ip.lock() {
+            if let Some(cnt) = map.get_mut(&self.ip) {
+                if *cnt <= 1 {
+                    map.remove(&self.ip);
+                } else {
+                    *cnt -= 1;
+                }
+            }
+        }
+    }
+}
+
+fn try_acquire_rpc(limits: &Arc<RpcLimits>, ip: IpAddr) -> Option<RpcConnGuard> {
+    let mut cur = limits.active.load(Ordering::Relaxed);
     loop {
         if cur >= MAX_CONCURRENT_RPC {
             return None;
         }
-        match counter.compare_exchange_weak(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed) {
-            Ok(_) => return Some(RpcConnGuard(Arc::clone(counter))),
+        match limits
+            .active
+            .compare_exchange_weak(cur, cur + 1, Ordering::Relaxed, Ordering::Relaxed)
+        {
+            Ok(_) => break,
             Err(next) => cur = next,
         }
     }
+    let allowed = match limits.conns_per_ip.lock() {
+        Ok(mut map) => {
+            let cnt = map.entry(ip).or_insert(0);
+            if *cnt >= MAX_RPC_CONNS_PER_IP {
+                false
+            } else {
+                *cnt += 1;
+                true
+            }
+        }
+        Err(_) => false,
+    };
+    if !allowed {
+        limits.active.fetch_sub(1, Ordering::Relaxed);
+        return None;
+    }
+    Some(RpcConnGuard {
+        limits: Arc::clone(limits),
+        ip,
+    })
 }
 
 /// Snapshot served by `GET /status`.
@@ -156,20 +234,45 @@ impl RpcServer {
 
         let ws_hub = WsHub::new();
         let shutdown = Arc::new(AtomicBool::new(false));
-        let active = Arc::new(AtomicUsize::new(0));
+        let limits = Arc::new(RpcLimits::new());
         let accept_shutdown = Arc::clone(&shutdown);
         let accept_hub = ws_hub.clone();
 
         let handle = thread::spawn(move || {
             while !accept_shutdown.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((stream, _)) => {
-                        if let Some(guard) = try_acquire_rpc(&active) {
+                    Ok((mut stream, peer_addr)) => {
+                        let ip = peer_addr.ip();
+                        if !limits.allow_request(ip) {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(5)));
+                            let mut discard = [0u8; 1024];
+                            let _ = stream.read(&mut discard);
+                            send_http_response(
+                                &mut stream,
+                                429,
+                                "{\"error\":\"per-IP rate limit exceeded\"}",
+                            );
+                            let _ = stream.shutdown(std::net::Shutdown::Write);
+                            continue;
+                        }
+                        if let Some(guard) = try_acquire_rpc(&limits, ip) {
                             let h = Arc::clone(&handler);
                             let hub = accept_hub.clone();
                             thread::spawn(move || {
                                 handle_http_client(stream, h, hub, guard);
                             });
+                        } else {
+                            let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(5)));
+                            let mut discard = [0u8; 1024];
+                            let _ = stream.read(&mut discard);
+                            send_http_response(
+                                &mut stream,
+                                429,
+                                "{\"error\":\"connection limit exceeded\"}",
+                            );
+                            let _ = stream.shutdown(std::net::Shutdown::Write);
                         }
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -764,5 +867,52 @@ mod tests {
         );
 
         server.shutdown();
+    }
+
+    #[test]
+    fn per_ip_rate_limit_blocks_flood() {
+        let server = RpcServer::start(
+            "127.0.0.1:0",
+            Arc::new(MockHandler {
+                claimed: Mutex::new(false),
+            }),
+        )
+        .unwrap();
+        let addr = server.local_addr();
+        let mut got_429 = false;
+        for _ in 0..45 {
+            let r = raw_http(addr, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            if r.contains("429 Too Many Requests") {
+                got_429 = true;
+                break;
+            }
+        }
+        assert!(got_429, "RPC server must rate-limit repeated requests from one IP with 429");
+        server.shutdown();
+    }
+
+    #[test]
+    fn fuzz_json_and_ws_never_panic() {
+        let alphabet = b"{}[]:,\"\\0123456789truefalsn+-eE.uAbCdEf/ \t\r\n";
+        let mut state: u64 = 0xCAFE_BABE_1234_5678;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut s = String::new();
+        for _ in 0..2000 {
+            let len = (next_u64() as usize) % 160;
+            s.clear();
+            for _ in 0..len {
+                s.push(alphabet[(next_u64() as usize) % alphabet.len()] as char);
+            }
+            let _ = parse_json(&s);
+            let _ = escape_json(&s);
+            let _ = compute_accept_key(&s);
+            let frame = ws::encode_text_frame(&s);
+            assert!(frame.len() >= 2 + s.len());
+        }
     }
 }

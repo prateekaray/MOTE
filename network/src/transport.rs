@@ -3,7 +3,7 @@
 
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
@@ -42,6 +42,8 @@ const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
 const MAX_HANDSHAKE_BYTES: usize = 4096;
 /// Maximum concurrent peer handler threads (prevents FD/thread exhaustion DoS).
 const MAX_CONNECTIONS: usize = 128;
+/// Maximum concurrent peer connections allowed from a single source IP.
+const MAX_CONNS_PER_IP: usize = 16;
 /// Bounded deduplication cache size preventing memory growth on long-lived nodes.
 const MAX_SEEN_IDS: usize = 4096;
 
@@ -136,18 +138,31 @@ struct SharedState {
     event_tx: mpsc::SyncSender<NetworkEvent>,
     sync_provider: Mutex<Option<Arc<dyn SyncProvider>>>,
     active_conns: AtomicUsize,
+    conns_per_ip: Mutex<BTreeMap<IpAddr, usize>>,
     shutdown: AtomicBool,
 }
 
-struct ConnGuard(Arc<SharedState>);
+struct ConnGuard {
+    shared: Arc<SharedState>,
+    ip: IpAddr,
+}
 
 impl Drop for ConnGuard {
     fn drop(&mut self) {
-        self.0.active_conns.fetch_sub(1, Ordering::Relaxed);
+        self.shared.active_conns.fetch_sub(1, Ordering::Relaxed);
+        if let Ok(mut map) = self.shared.conns_per_ip.lock() {
+            if let Some(cnt) = map.get_mut(&self.ip) {
+                if *cnt <= 1 {
+                    map.remove(&self.ip);
+                } else {
+                    *cnt -= 1;
+                }
+            }
+        }
     }
 }
 
-fn try_acquire_conn(shared: &Arc<SharedState>) -> Option<ConnGuard> {
+fn try_acquire_conn(shared: &Arc<SharedState>, ip: IpAddr) -> Option<ConnGuard> {
     let mut cur = shared.active_conns.load(Ordering::Relaxed);
     loop {
         if cur >= MAX_CONNECTIONS {
@@ -159,10 +174,30 @@ fn try_acquire_conn(shared: &Arc<SharedState>) -> Option<ConnGuard> {
             Ordering::Relaxed,
             Ordering::Relaxed,
         ) {
-            Ok(_) => return Some(ConnGuard(Arc::clone(shared))),
+            Ok(_) => break,
             Err(next) => cur = next,
         }
     }
+    let allowed = match shared.conns_per_ip.lock() {
+        Ok(mut map) => {
+            let cnt = map.entry(ip).or_insert(0);
+            if *cnt >= MAX_CONNS_PER_IP {
+                false
+            } else {
+                *cnt += 1;
+                true
+            }
+        }
+        Err(_) => false,
+    };
+    if !allowed {
+        shared.active_conns.fetch_sub(1, Ordering::Relaxed);
+        return None;
+    }
+    Some(ConnGuard {
+        shared: Arc::clone(shared),
+        ip,
+    })
 }
 
 fn write_raw_frame(stream: &mut TcpStream, channel: u8, payload: &[u8]) -> Result<(), NetworkError> {
@@ -780,6 +815,7 @@ impl P2pNode {
             event_tx,
             sync_provider: Mutex::new(None),
             active_conns: AtomicUsize::new(0),
+            conns_per_ip: Mutex::new(BTreeMap::new()),
             shutdown: AtomicBool::new(false),
         });
 
@@ -788,7 +824,7 @@ impl P2pNode {
             while !accept_shared.shutdown.load(Ordering::Relaxed) {
                 match listener.accept() {
                     Ok((stream, addr)) => {
-                        if let Some(guard) = try_acquire_conn(&accept_shared) {
+                        if let Some(guard) = try_acquire_conn(&accept_shared, addr.ip()) {
                             let s = Arc::clone(&accept_shared);
                             thread::spawn(move || {
                                 handle_connection(s, stream, addr.to_string(), false, None, guard);
@@ -871,7 +907,7 @@ impl P2pNode {
         for target in targets {
             match TcpStream::connect_timeout(&target, Duration::from_secs(2)) {
                 Ok(stream) => {
-                    let Some(guard) = try_acquire_conn(&self.shared) else {
+                    let Some(guard) = try_acquire_conn(&self.shared, target.ip()) else {
                         return Err(NetworkError::InvalidFrame("max peer connections reached"));
                     };
                     let s = Arc::clone(&self.shared);
@@ -888,6 +924,11 @@ impl P2pNode {
         Err(NetworkError::Io(
             last_err.unwrap_or_else(|| "unable to connect to peer".to_string()),
         ))
+    }
+
+    /// Returns the number of currently active connection handler threads.
+    pub fn active_connection_count(&self) -> usize {
+        self.shared.active_conns.load(Ordering::Relaxed)
     }
 
     /// Lists currently connected peer identifiers.
@@ -1395,5 +1436,64 @@ mod tests {
             "server must reject invalid handshake ACK PQ signature"
         );
         server.shutdown();
+    }
+
+    #[test]
+    fn per_ip_conn_limit_blocks_single_ip_flood() {
+        let (server, _rx) = P2pNode::start(P2pConfig {
+            chain_id: "mote-testnet-0".to_string(),
+            identity: Some(PqKeypair::from_seed([0xF3u8; 32], 4).unwrap()),
+            listen_addr: Multiaddr::parse("/ip4/127.0.0.1/tcp/0").unwrap(),
+            bootnodes: vec![],
+            discovery_udp_port: None,
+        })
+        .unwrap();
+        let addr = server.local_addr();
+        let mut conns = Vec::new();
+        for _ in 0..24 {
+            if let Ok(s) = TcpStream::connect(addr) {
+                conns.push(s);
+            }
+        }
+        thread::sleep(Duration::from_millis(120));
+        assert!(
+            server.active_connection_count() <= 16,
+            "single IP must be capped at 16 concurrent P2P connections, got {}",
+            server.active_connection_count()
+        );
+        drop(conns);
+        server.shutdown();
+    }
+
+    #[test]
+    fn fuzz_wire_decoders_never_panic() {
+        use crate::messages::{BlockMessage, VoteMessage};
+        let mut state: u64 = 0x517C_C1B7_2722_0A95;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut buf = Vec::new();
+        for i in 0..2000usize {
+            let len = (next_u64() as usize) % 256;
+            buf.clear();
+            if i % 4 == 0 && len > 0 {
+                buf.push(HANDSHAKE_VERSION);
+            }
+            while buf.len() < len {
+                buf.extend_from_slice(&next_u64().to_le_bytes());
+            }
+            buf.truncate(len);
+            let _ = GossipFrame::decode(&buf);
+            let _ = BlockMessage::decode(&buf);
+            let _ = VoteMessage::decode(&buf);
+            let _ = SyncRequest::decode(&buf);
+            let _ = SyncResponse::decode(&buf);
+            let _ = decode_init_handshake(&buf);
+            let _ = decode_resp_handshake(&buf);
+            let _ = decode_handshake_ack(&buf);
+        }
     }
 }
