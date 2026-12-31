@@ -2,6 +2,8 @@
 
 **Invariants are Law.** · **`v0.2.0-testnet` (`mote-testnet-0`)**
 
+> **Note:** The hosted web app ([mote-fawn.vercel.app](https://mote-fawn.vercel.app)) is the **browser verifier and interactive testnet client** (`web/` + `mote-wasm`). For the native Rust node, see [github.com/prateekaray/mote-node](https://github.com/prateekaray/mote-node).
+
 Mote is a post-quantum, stateless blockchain protocol that deletes the on-chain virtual machine. Instead of deploying imperative bytecode that thousands of validators blindly re-execute, Mote contracts are pure **Lean 4 mathematical invariants**. Users and AI agents execute logic locally off-chain and submit tiny, hash-based STARK proofs showing their state transition obeys every touched invariant.
 
 > **Release Status:** `v0.2.0-testnet` (**Testnet-0**). Real multi-node P2P networking, persistent stateless storage, HTTP/WebSocket RPC + faucet, live adversarial slashing, and a 5-node Docker devnet. Experimental research software — do not use with real funds.

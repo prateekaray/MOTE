@@ -71,6 +71,30 @@
       text-transform: uppercase;
     }
 
+    .client-note {
+      border: 1px solid var(--border);
+      background: var(--surface);
+      padding: 6px 12px;
+      font-size: 10px;
+      color: var(--muted);
+      letter-spacing: 0.04em;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    .client-note a {
+      color: var(--text);
+      text-decoration: underline;
+      text-underline-offset: 2px;
+    }
+
+    .client-note a:hover {
+      color: var(--signal);
+    }
+
     .status-pill {
       display: inline-flex;
       align-items: center;
@@ -369,6 +393,11 @@
         <span id="statusText">BOOTING</span>
       </div>
     </header>
+
+    <div class="client-note">
+      <span>Browser verifier / interactive testnet client</span>
+      <span>Native Rust node: <a href="https://github.com/prateekaray/mote-node" target="_blank" rel="noopener noreferrer">github.com/prateekaray/mote-node</a></span>
+    </div>
 
     <nav class="tabs" role="tablist">
       <button type="button" data-tab="fold" class="active">Fold</button>
