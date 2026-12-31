@@ -47,6 +47,10 @@ pub enum PqError {
     InvalidSignature,
     /// Public key hash did not match the expected account/validator key hash.
     PublicKeyMismatch,
+    /// Durable persistence of `next_leaf` failed; signature was withheld to prevent OTS reuse.
+    PersistenceFailed,
+    /// OS cryptographic randomness source was unavailable.
+    EntropyUnavailable,
 }
 
 impl fmt::Display for PqError {
@@ -63,6 +67,10 @@ impl fmt::Display for PqError {
             }
             Self::InvalidSignature => write!(f, "post-quantum signature verification failed"),
             Self::PublicKeyMismatch => write!(f, "public key hash mismatch"),
+            Self::PersistenceFailed => {
+                write!(f, "failed to persist MSS next_leaf before signing")
+            }
+            Self::EntropyUnavailable => write!(f, "OS CSPRNG entropy unavailable"),
         }
     }
 }
@@ -296,14 +304,102 @@ impl Drop for PqKeypair {
     }
 }
 
+/// Reads 32 bytes from the OS CSPRNG (`/dev/urandom`), failing closed if unavailable.
+#[cfg(unix)]
+pub fn os_random_seed_32() -> Result<[u8; 32], PqError> {
+    use std::io::Read;
+    let mut f = std::fs::File::open("/dev/urandom").map_err(|_| PqError::EntropyUnavailable)?;
+    let mut seed = [0u8; 32];
+    f.read_exact(&mut seed)
+        .map_err(|_| PqError::EntropyUnavailable)?;
+    if seed == [0u8; 32] {
+        return Err(PqError::EntropyUnavailable);
+    }
+    Ok(seed)
+}
+
+/// Non-Unix fallback fails closed so weak seeds are never silently generated.
+#[cfg(not(unix))]
+pub fn os_random_seed_32() -> Result<[u8; 32], PqError> {
+    Err(PqError::EntropyUnavailable)
+}
+
+/// Signed certificate rotating a retiring MSS public key to a successor key before exhaustion.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct KeyRotationCert {
+    /// Hash of the retiring MSS public key.
+    pub old_pk_hash: Digest,
+    /// Successor MSS public key.
+    pub new_public_key: PqPublicKey,
+    /// Epoch at which the successor key becomes active.
+    pub effective_epoch: u64,
+    /// WOTS+/MSS signature produced by the retiring key over the canonical rotation message.
+    pub signature: PqSignature,
+}
+
+impl KeyRotationCert {
+    /// Canonical signing message for a key rotation certificate.
+    pub fn sign_message(
+        old_pk_hash: &Digest,
+        new_public_key: &PqPublicKey,
+        effective_epoch: u64,
+    ) -> Digest {
+        domain_hash(
+            b"MOTE:KEY_ROT:V1",
+            &[
+                old_pk_hash.as_bytes(),
+                &new_public_key.key_hash().0,
+                &effective_epoch.to_le_bytes(),
+            ],
+        )
+    }
+
+    /// Verifies that `old_public_key` authorized rotation to `self.new_public_key`.
+    pub fn verify(&self, old_public_key: &PqPublicKey) -> Result<(), PqError> {
+        if old_public_key.key_hash() != self.old_pk_hash {
+            return Err(PqError::PublicKeyMismatch);
+        }
+        if self.new_public_key.key_hash() == self.old_pk_hash {
+            return Err(PqError::InvalidSignature);
+        }
+        let msg = Self::sign_message(&self.old_pk_hash, &self.new_public_key, self.effective_epoch);
+        old_public_key.verify(&msg, &self.signature)
+    }
+}
+
 impl PqKeypair {
-    /// Deterministically derives an MSS keypair from a 32-byte secret seed.
+    /// Generates a fresh random MSS keypair using OS CSPRNG entropy.
+    pub fn generate_random(tree_height: u8) -> Result<Self, PqError> {
+        let mut seed = os_random_seed_32()?;
+        let res = Self::from_seed(seed, tree_height);
+        seed.fill(0);
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        let _ = core::hint::black_box(&seed);
+        res
+    }
+
+    /// Deterministically derives an MSS keypair starting at leaf `0` from a 32-byte secret seed.
     pub fn from_seed(seed: [u8; 32], tree_height: u8) -> Result<Self, PqError> {
+        Self::from_seed_at_leaf(seed, tree_height, 0)
+    }
+
+    /// Restores an MSS keypair resuming strictly at `next_leaf` to prevent OTS leaf reuse.
+    pub fn from_seed_at_leaf(
+        seed: [u8; 32],
+        tree_height: u8,
+        next_leaf: u32,
+    ) -> Result<Self, PqError> {
         if tree_height == 0 || tree_height > MAX_MSS_HEIGHT {
             return Err(PqError::InvalidTreeHeight(tree_height));
         }
-        let pub_seed = domain_hash(b"MOTE:MSS_PUBSEED:V1", &[&seed, &[tree_height]]);
         let leaf_count = 1u32 << tree_height;
+        if next_leaf > leaf_count {
+            return Err(PqError::InvalidLeafIndex {
+                leaf_index: next_leaf,
+                max_leaves: leaf_count,
+            });
+        }
+        let pub_seed = domain_hash(b"MOTE:MSS_PUBSEED:V1", &[&seed, &[tree_height]]);
         let mut leaves = Vec::with_capacity(leaf_count as usize);
         for i in 0..leaf_count {
             let pk = wots_leaf_pk(&seed, &pub_seed, i);
@@ -335,7 +431,7 @@ impl PqKeypair {
                 tree_height,
             },
             tree_layers,
-            next_leaf: 0,
+            next_leaf,
         })
     }
 
@@ -349,20 +445,40 @@ impl PqKeypair {
         self.pub_key.key_hash()
     }
 
+    /// Returns the next unused WOTS+ leaf index.
+    pub fn next_leaf(&self) -> u32 {
+        self.next_leaf
+    }
+
     /// Returns how many unused WOTS+ one-time signatures remain.
     pub fn remaining_signatures(&self) -> u32 {
         let total = 1u32 << self.pub_key.tree_height;
         total.saturating_sub(self.next_leaf)
     }
 
-    /// Signs `message` using the next unused WOTS+ leaf key.
-    pub fn sign(&mut self, message: &Digest) -> Result<PqSignature, PqError> {
+    /// Signs `message` using the next unused WOTS+ leaf key, persisting `new_next_leaf`
+    /// durably via `persist_next_leaf` **before** releasing the signature.
+    pub fn sign_with_persist<F>(
+        &mut self,
+        message: &Digest,
+        mut persist_next_leaf: F,
+    ) -> Result<PqSignature, PqError>
+    where
+        F: FnMut(u32) -> Result<(), String>,
+    {
         let max_leaves = 1u32 << self.pub_key.tree_height;
         if self.next_leaf >= max_leaves {
             return Err(PqError::KeyExhausted);
         }
         let leaf_index = self.next_leaf;
-        self.next_leaf += 1;
+        let updated_next = leaf_index
+            .checked_add(1)
+            .ok_or(PqError::KeyExhausted)?;
+        // Persist updated leaf counter BEFORE computing/releasing the OTS signature so a crash
+        // or disk failure can never cause two different messages to be signed with the same leaf.
+        persist_next_leaf(updated_next).map_err(|_| PqError::PersistenceFailed)?;
+        self.next_leaf = updated_next;
+
         let digits = message_digits(message);
         let mut wots_sig = [[0u8; 32]; WOTS_CHAINS];
         for (chain_idx, out) in wots_sig.iter_mut().enumerate() {
@@ -390,6 +506,33 @@ impl PqKeypair {
             leaf_index,
             wots_sig,
             auth_path,
+        })
+    }
+
+    /// Signs `message` in memory (for ephemeral tests/demos only; persistent validators must use
+    /// [`Self::sign_with_persist`]).
+    pub fn sign(&mut self, message: &Digest) -> Result<PqSignature, PqError> {
+        self.sign_with_persist(message, |_| Ok(()))
+    }
+
+    /// Signs a [`KeyRotationCert`] committing `new_public_key` before this key is exhausted.
+    pub fn sign_rotation_cert<F>(
+        &mut self,
+        new_public_key: PqPublicKey,
+        effective_epoch: u64,
+        persist_next_leaf: F,
+    ) -> Result<KeyRotationCert, PqError>
+    where
+        F: FnMut(u32) -> Result<(), String>,
+    {
+        let old_pk_hash = self.key_hash();
+        let msg = KeyRotationCert::sign_message(&old_pk_hash, &new_public_key, effective_epoch);
+        let signature = self.sign_with_persist(&msg, persist_next_leaf)?;
+        Ok(KeyRotationCert {
+            old_pk_hash,
+            new_public_key,
+            effective_epoch,
+            signature,
         })
     }
 }
@@ -441,5 +584,57 @@ mod tests {
         assert!(kp.sign(&msg1).is_ok());
         assert!(kp.sign(&msg2).is_ok());
         assert_eq!(kp.sign(&msg3), Err(PqError::KeyExhausted));
+    }
+
+    #[test]
+    fn persistent_ots_never_reuses_or_releases_on_persist_failure() {
+        let seed = [0x55u8; 32];
+        let mut kp = PqKeypair::from_seed_at_leaf(seed, 2, 0).unwrap();
+        let pk = kp.public_key();
+        let m1 = domain_hash(b"T", &[b"m1"]);
+        let m2 = domain_hash(b"T", &[b"m2"]);
+
+        // If persisting next_leaf fails, signing must fail closed without advancing next_leaf.
+        let err = kp.sign_with_persist(&m1, |_next| Err("disk full".to_string()));
+        assert_eq!(err, Err(PqError::PersistenceFailed));
+        assert_eq!(kp.next_leaf(), 0);
+
+        // When persistence succeeds, persisted value is leaf_index + 1 BEFORE signature release.
+        let mut persisted = 0u32;
+        let sig1 = kp
+            .sign_with_persist(&m1, |next| {
+                persisted = next;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(sig1.leaf_index, 0);
+        assert_eq!(persisted, 1);
+        assert_eq!(kp.next_leaf(), 1);
+        assert!(pk.verify(&m1, &sig1).is_ok());
+
+        // Simulate restart reloading from persisted next_leaf = 1.
+        let mut restarted = PqKeypair::from_seed_at_leaf(seed, 2, persisted).unwrap();
+        let sig2 = restarted
+            .sign_with_persist(&m2, |next| {
+                persisted = next;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(sig2.leaf_index, 1);
+        assert_eq!(persisted, 2);
+        assert_ne!(sig1.leaf_index, sig2.leaf_index);
+        assert!(pk.verify(&m2, &sig2).is_ok());
+
+        // Key rotation certificate signed by retiring key verifies cleanly.
+        let new_pk = PqKeypair::from_seed([0x66u8; 32], 2).unwrap().public_key();
+        let cert = restarted
+            .sign_rotation_cert(new_pk, 5, |next| {
+                persisted = next;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(persisted, 3);
+        assert!(cert.verify(&pk).is_ok());
+        assert!(cert.verify(&new_pk).is_err());
     }
 }
