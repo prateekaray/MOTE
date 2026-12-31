@@ -81,7 +81,7 @@ fn print_usage() {
     println!("  mote prove --invariant <token|amm|lp> --witness <json>");
     println!("  mote fold [--blocks <n>] [--txs-per-block <m>]");
     println!("  mote node --help");
-    println!("  mote node --genesis testnet/genesis.json --listen /ip4/127.0.0.1/udp/9000/quic-v1 --bootnodes <csv> --rpc-port 8545");
+    println!("  mote node --genesis testnet/genesis.json --listen /ip4/127.0.0.1/tcp/9000 --bootnodes <csv> --rpc-port 8545");
     println!("  mote node --light --bootnodes <multiaddr> [--rpc-port 8546]");
     println!("  mote node --verify-from-genesis [--slots <n>]");
     println!("  mote faucet --rpc http://127.0.0.1:8545 --to <pubkey>");
@@ -99,7 +99,7 @@ fn print_node_help() {
     println!("  --verify-from-genesis      Run the fast in-process multi-slot genesis-to-tip verifier");
     println!();
     println!("NETWORK & RPC FLAGS:");
-    println!("  --listen <multiaddr>       Listen address (default: /ip4/127.0.0.1/udp/9000/quic-v1)");
+    println!("  --listen <multiaddr>       Listen address (default: /ip4/127.0.0.1/tcp/9000)");
     println!("  --bootnodes <csv>          Comma-separated bootnode multiaddresses");
     println!("  --rpc-port <port>          Enable HTTP/1.1 + CORS + WebSocket RPC server");
     println!("  --rpc-host <host>          RPC bind host (default: 127.0.0.1)");
@@ -266,7 +266,7 @@ fn cmd_genesis_export(args: &[String]) -> Result<(), String> {
     }
     let gen = GenesisConfig::default_testnet()?;
     let json = format!(
-        "{{\n  \"chain_id\": \"{}\",\n  \"version\": \"{}\",\n  \"genesis_state_root\": \"{}\",\n  \"kappa\": {},\n  \"epoch_length_slots\": {},\n  \"lp_cooldown_epochs\": {},\n  \"faucet_tmote_amount\": {},\n  \"faucet_lp_amount\": {},\n  \"faucet_cooldown_secs\": {},\n  \"whitelisted_invariants\": {{\n    \"TokenConservation\": \"{}\",\n    \"AmmConstantProduct\": \"{}\",\n    \"LpCooldownBond\": \"{}\"\n  }},\n  \"bootnodes\": [\n    \"/dns4/folder-1/udp/9000/quic-v1\",\n    \"/dns4/folder-2/udp/9001/quic-v1\",\n    \"/dns4/folder-3/udp/9002/quic-v1\"\n  ]\n}}\n",
+        "{{\n  \"chain_id\": \"{}\",\n  \"version\": \"{}\",\n  \"genesis_state_root\": \"{}\",\n  \"kappa\": {},\n  \"epoch_length_slots\": {},\n  \"lp_cooldown_epochs\": {},\n  \"faucet_tmote_amount\": {},\n  \"faucet_lp_amount\": {},\n  \"faucet_cooldown_secs\": {},\n  \"whitelisted_invariants\": {{\n    \"TokenConservation\": \"{}\",\n    \"AmmConstantProduct\": \"{}\",\n    \"LpCooldownBond\": \"{}\"\n  }},\n  \"bootnodes\": [\n    \"/dns4/folder-1/tcp/9000\",\n    \"/dns4/folder-2/tcp/9001\",\n    \"/dns4/folder-3/tcp/9002\"\n  ]\n}}\n",
         escape_json(&gen.chain_id),
         escape_json(&gen.version),
         gen.genesis_state_root,
@@ -1234,7 +1234,7 @@ fn cmd_node(args: &[String]) -> Result<(), String> {
         Some(path) => GenesisConfig::load(Path::new(path))?,
         None => GenesisConfig::default_testnet()?,
     };
-    let listen_str = flag_value(args, "--listen").unwrap_or("/ip4/127.0.0.1/udp/9000/quic-v1");
+    let listen_str = flag_value(args, "--listen").unwrap_or("/ip4/127.0.0.1/tcp/9000");
     let listen_multiaddr = Multiaddr::parse(listen_str).map_err(|e| e.to_string())?;
     let bootnodes_csv = flag_value(args, "--bootnodes").unwrap_or("");
     let bootnodes = Multiaddr::parse_list(bootnodes_csv).map_err(|e| e.to_string())?;
@@ -1651,8 +1651,8 @@ mod tests {
             "scripts/join-testnet.sh must default to localhost, not 0.0.0.0"
         );
         assert!(
-            main_rs.contains("unwrap_or(\"/ip4/127.0.0.1/udp/9000/quic-v1\")"),
-            "CLI --listen default must be /ip4/127.0.0.1/udp/9000/quic-v1"
+            main_rs.contains("unwrap_or(\"/ip4/127.0.0.1/tcp/9000\")"),
+            "CLI --listen default must be /ip4/127.0.0.1/tcp/9000"
         );
         assert!(
             main_rs.contains("unwrap_or(\"127.0.0.1\")"),

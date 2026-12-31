@@ -191,7 +191,7 @@ impl GenesisConfig {
             epoch_length_slots: 10,
             lp_cooldown_epochs: COOLDOWN_EPOCHS,
             invariants,
-            bootnodes: vec!["/ip4/127.0.0.1/udp/9000/quic-v1".to_string()],
+            bootnodes: vec!["/ip4/127.0.0.1/tcp/9000".to_string()],
             faucet_tmote_amount: DEFAULT_FAUCET_TMOTE,
             faucet_lp_amount: DEFAULT_FAUCET_LP_BOND,
             faucet_cooldown_secs: DEFAULT_FAUCET_COOLDOWN_SECS,
@@ -552,12 +552,6 @@ impl Drop for RunningNode {
 
 /// Starts a real live Testnet-0 node (Folder, Light, or Chaos).
 pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
-    let peer_id = if opts.light_mode {
-        domain_hash(b"MOTE:LIGHT", &[opts.folder_name.as_bytes(), &opts.listen_multiaddr.port.to_le_bytes()])
-    } else {
-        folder_id_for_name(&opts.folder_name)
-    };
-
     let init_meta = ChainMeta::genesis(&opts.genesis.chain_id, opts.genesis.genesis_state_root);
     let store = MoteStore::open(&opts.data_dir, init_meta).map_err(|e| e.to_string())?;
 
@@ -574,7 +568,7 @@ pub fn spawn_node(opts: NodeOptions) -> Result<RunningNode, String> {
 
     let (p2p, event_rx) = P2pNode::start(P2pConfig {
         chain_id: opts.genesis.chain_id.clone(),
-        peer_id,
+        identity: None,
         listen_addr: opts.listen_multiaddr.clone(),
         bootnodes: opts.bootnodes.clone(),
         discovery_udp_port: None,

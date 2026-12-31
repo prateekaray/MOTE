@@ -42,7 +42,7 @@ services:
       - --folder-id
       - folder-1
       - --listen
-      - /ip4/${MOTE_P2P_HOST:-127.0.0.1}/udp/9000/quic-v1
+      - /ip4/${MOTE_P2P_HOST:-127.0.0.1}/tcp/9000
       - --rpc-host
       - ${MOTE_RPC_HOST:-127.0.0.1}
       - --rpc-port
@@ -80,9 +80,9 @@ services:
       - folder-2
       - --no-produce
       - --listen
-      - /ip4/${MOTE_P2P_HOST:-127.0.0.1}/udp/9001/quic-v1
+      - /ip4/${MOTE_P2P_HOST:-127.0.0.1}/tcp/9001
       - --bootnodes
-      - /dns4/folder-1/udp/9000/quic-v1
+      - /dns4/folder-1/tcp/9000
       - --rpc-host
       - ${MOTE_RPC_HOST:-127.0.0.1}
       - --rpc-port
@@ -118,9 +118,9 @@ services:
       - folder-3
       - --no-produce
       - --listen
-      - /ip4/${MOTE_P2P_HOST:-127.0.0.1}/udp/9002/quic-v1
+      - /ip4/${MOTE_P2P_HOST:-127.0.0.1}/tcp/9002
       - --bootnodes
-      - /dns4/folder-1/udp/9000/quic-v1,/dns4/folder-2/udp/9001/quic-v1
+      - /dns4/folder-1/tcp/9000,/dns4/folder-2/tcp/9001
       - --rpc-host
       - ${MOTE_RPC_HOST:-127.0.0.1}
       - --rpc-port
@@ -154,9 +154,9 @@ services:
       - --genesis
       - /etc/mote/genesis.json
       - --listen
-      - /ip4/${MOTE_P2P_HOST:-127.0.0.1}/udp/9003/quic-v1
+      - /ip4/${MOTE_P2P_HOST:-127.0.0.1}/tcp/9003
       - --bootnodes
-      - /dns4/folder-1/udp/9000/quic-v1
+      - /dns4/folder-1/tcp/9000
       - --rpc-host
       - ${MOTE_RPC_HOST:-127.0.0.1}
       - --rpc-port
@@ -193,9 +193,9 @@ services:
       - chaos
       - --chaos-equivocate
       - --listen
-      - /ip4/${MOTE_P2P_HOST:-127.0.0.1}/udp/9004/quic-v1
+      - /ip4/${MOTE_P2P_HOST:-127.0.0.1}/tcp/9004
       - --bootnodes
-      - /dns4/folder-1/udp/9000/quic-v1,/dns4/folder-2/udp/9001/quic-v1,/dns4/folder-3/udp/9002/quic-v1
+      - /dns4/folder-1/tcp/9000,/dns4/folder-2/tcp/9001,/dns4/folder-3/tcp/9002
       - --slot-ms
       - "1000"
       - --data-dir
@@ -221,9 +221,9 @@ services:
       - chaos
       - --chaos-censor
       - --listen
-      - /ip4/${MOTE_P2P_HOST:-127.0.0.1}/udp/9005/quic-v1
+      - /ip4/${MOTE_P2P_HOST:-127.0.0.1}/tcp/9005
       - --bootnodes
-      - /dns4/folder-1/udp/9000/quic-v1,/dns4/folder-2/udp/9001/quic-v1,/dns4/folder-3/udp/9002/quic-v1
+      - /dns4/folder-1/tcp/9000,/dns4/folder-2/tcp/9001,/dns4/folder-3/tcp/9002
       - --slot-ms
       - "1000"
       - --data-dir

@@ -5,9 +5,9 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 
 MODE="light"
-BOOTNODES="${MOTE_BOOTNODES:-/ip4/127.0.0.1/udp/9000/quic-v1}"
+BOOTNODES="${MOTE_BOOTNODES:-/ip4/127.0.0.1/tcp/9000}"
 GENESIS="${MOTE_GENESIS:-$REPO_ROOT/testnet/genesis.json}"
-LISTEN="${MOTE_LISTEN:-/ip4/127.0.0.1/udp/9010/quic-v1}"
+LISTEN="${MOTE_LISTEN:-/ip4/127.0.0.1/tcp/9010}"
 RPC_HOST="${MOTE_RPC_HOST:-127.0.0.1}"
 RPC_PORT="${MOTE_RPC_PORT:-8549}"
 DATA_DIR="${MOTE_DATA_DIR:-$REPO_ROOT/.mote/joined-node}"

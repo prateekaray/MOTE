@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use mote_kernel::codec::{Decoder, Encoder};
 use mote_kernel::hash::{blake3_keyed_hash, ct_eq, domain_hash, Digest};
+use mote_kernel::pq_sig::{PqKeypair, PqPublicKey, PqSignature};
 use mote_kernel::verifier::{verify_block_proof, CommitteeMember, ProofBackend};
 
 use crate::messages::{
@@ -27,11 +28,18 @@ const CH_GOSSIP: u8 = 1;
 const CH_SYNC_REQ: u8 = 2;
 /// Multiplexed stream channel identifier for `/mote/sync/v1` response.
 const CH_SYNC_RESP: u8 = 3;
+/// Multiplexed stream channel identifier for initiator PQ handshake signature confirmation.
+const CH_HANDSHAKE_ACK: u8 = 4;
+
+/// Handshake wire protocol version.
+const HANDSHAKE_VERSION: u8 = 2;
+/// Default MSS tree height for ephemeral P2P transport keys (`2^7 = 128` handshakes).
+const TRANSPORT_MSS_HEIGHT: u8 = 7;
 
 /// Maximum wire frame payload (`4 MiB`).
 const MAX_FRAME_BYTES: usize = 4 * 1024 * 1024;
-/// Tight cap on unauthenticated handshake frames (`1 KiB`).
-const MAX_HANDSHAKE_BYTES: usize = 1024;
+/// Cap on unauthenticated PQ handshake frames (`4 KiB`, fits `PqPublicKey` + height-<=8 `PqSignature`).
+const MAX_HANDSHAKE_BYTES: usize = 4096;
 /// Maximum concurrent peer handler threads (prevents FD/thread exhaustion DoS).
 const MAX_CONNECTIONS: usize = 128;
 /// Bounded deduplication cache size preventing memory growth on long-lived nodes.
@@ -47,15 +55,21 @@ pub trait SyncProvider: Send + Sync + 'static {
 }
 
 /// Configuration for a live [`P2pNode`].
-#[derive(Clone, Debug)]
+///
+/// **Transport Security Note:** This pure-std TCP transport authenticates peer
+/// identities (`peer_id = pk.key_hash()`) using post-quantum WOTS+/MSS
+/// signatures and MACs gossip frames with BLAKE3, but payload bytes are **NOT
+/// encrypted**. Do not transmit confidential data or expose to untrusted
+/// networks until replaced with an audited TLS 1.3 / Noise / QUIC stack.
 pub struct P2pConfig {
     /// Chain identifier (e.g., `"mote-testnet-0"`).
     pub chain_id: String,
-    /// Stable node/peer identifier.
-    pub peer_id: Digest,
-    /// Listen multiaddress (binds `host:port`; port `0` selects an ephemeral OS port).
+    /// Optional PQ transport identity keypair; if `None`, generates a fresh OS-random ephemeral keypair.
+    /// `peer_id` is always derived from `identity.public_key().key_hash()` (never self-declared).
+    pub identity: Option<PqKeypair>,
+    /// Listen multiaddress (must use `/tcp/<port>`; `/udp/.../quic-v1` is rejected).
     pub listen_addr: Multiaddr,
-    /// Bootnode multiaddresses to dial on startup.
+    /// Bootnode multiaddresses to dial on startup (must use `/tcp/<port>`).
     pub bootnodes: Vec<Multiaddr>,
     /// Optional UDP port for LAN peer-discovery beacons.
     pub discovery_udp_port: Option<u16>,
@@ -115,6 +129,8 @@ struct PeerConn {
 struct SharedState {
     chain_id: String,
     peer_id: Digest,
+    identity_pk: PqPublicKey,
+    identity_kp: Mutex<PqKeypair>,
     peers: Mutex<BTreeMap<Digest, PeerConn>>,
     seen: Mutex<SeenCache>,
     event_tx: mpsc::SyncSender<NetworkEvent>,
@@ -249,7 +265,33 @@ fn read_raw_frame(stream: &mut TcpStream) -> Result<(u8, Vec<u8>), NetworkError>
     read_raw_frame_capped(stream, MAX_FRAME_BYTES)
 }
 
-fn derive_session_key(local_id: &Digest, remote_id: &Digest, nonce_a: &Digest, nonce_b: &Digest) -> [u8; 32] {
+fn handshake_transcript(
+    chain_id: &str,
+    init_id: &Digest,
+    resp_id: &Digest,
+    nonce_a: &Digest,
+    nonce_b: &Digest,
+) -> Digest {
+    domain_hash(
+        b"MOTE:P2P_HS_AUTH:V2",
+        &[
+            chain_id.as_bytes(),
+            init_id.as_bytes(),
+            resp_id.as_bytes(),
+            nonce_a.as_bytes(),
+            nonce_b.as_bytes(),
+        ],
+    )
+}
+
+fn derive_session_mac_key(
+    local_id: &Digest,
+    remote_id: &Digest,
+    nonce_a: &Digest,
+    nonce_b: &Digest,
+    init_sig: &PqSignature,
+    resp_sig: &PqSignature,
+) -> [u8; 32] {
     let (first_id, second_id) = if local_id < remote_id {
         (local_id, remote_id)
     } else {
@@ -260,13 +302,21 @@ fn derive_session_key(local_id: &Digest, remote_id: &Digest, nonce_a: &Digest, n
     } else {
         (nonce_b, nonce_a)
     };
+    let mut enc_i = Encoder::new();
+    enc_i.write_pq_signature(init_sig);
+    let init_sig_hash = domain_hash(b"MOTE:HS_SIG:V2", &[&enc_i.finish()]);
+    let mut enc_r = Encoder::new();
+    enc_r.write_pq_signature(resp_sig);
+    let resp_sig_hash = domain_hash(b"MOTE:HS_SIG:V2", &[&enc_r.finish()]);
     domain_hash(
-        b"MOTE:P2P_SESSION:V1",
+        b"MOTE:P2P_MAC:V2",
         &[
             first_id.as_bytes(),
             second_id.as_bytes(),
             first_n.as_bytes(),
             second_n.as_bytes(),
+            init_sig_hash.as_bytes(),
+            resp_sig_hash.as_bytes(),
         ],
     )
     .0
@@ -296,21 +346,216 @@ fn verify_authed_gossip(session_key: &[u8; 32], wrapped: &[u8]) -> Result<Gossip
     Ok(GossipFrame::decode(frame_bytes)?)
 }
 
-fn encode_handshake(chain_id: &str, peer_id: &Digest, nonce: &Digest) -> Vec<u8> {
+fn encode_init_handshake(
+    chain_id: &str,
+    peer_id: &Digest,
+    pk: &PqPublicKey,
+    nonce: &Digest,
+) -> Vec<u8> {
     let mut enc = Encoder::new();
+    enc.write_u8(HANDSHAKE_VERSION);
     enc.write_str(chain_id);
     enc.write_digest(peer_id);
+    enc.write_pq_public_key(pk);
     enc.write_digest(nonce);
     enc.finish()
 }
 
-fn decode_handshake(bytes: &[u8]) -> Result<(String, Digest, Digest), NetworkError> {
+fn decode_init_handshake(bytes: &[u8]) -> Result<(String, Digest, PqPublicKey, Digest), NetworkError> {
     let mut dec = Decoder::new(bytes);
+    let ver = dec.read_u8()?;
+    if ver != HANDSHAKE_VERSION {
+        return Err(NetworkError::HandshakeRejected(format!(
+            "unsupported handshake version {ver}"
+        )));
+    }
     let chain_id = dec.read_str()?;
     let peer_id = dec.read_digest()?;
+    let pk = dec.read_pq_public_key()?;
     let nonce = dec.read_digest()?;
     dec.ensure_finished()?;
-    Ok((chain_id, peer_id, nonce))
+    if pk.key_hash() != peer_id {
+        return Err(NetworkError::HandshakeRejected(
+            "claimed peer_id does not match PQ public key hash".to_string(),
+        ));
+    }
+    Ok((chain_id, peer_id, pk, nonce))
+}
+
+fn encode_resp_handshake(
+    chain_id: &str,
+    peer_id: &Digest,
+    pk: &PqPublicKey,
+    nonce: &Digest,
+    sig: &PqSignature,
+) -> Vec<u8> {
+    let mut enc = Encoder::new();
+    enc.write_u8(HANDSHAKE_VERSION);
+    enc.write_str(chain_id);
+    enc.write_digest(peer_id);
+    enc.write_pq_public_key(pk);
+    enc.write_digest(nonce);
+    enc.write_pq_signature(sig);
+    enc.finish()
+}
+
+fn decode_resp_handshake(
+    bytes: &[u8],
+) -> Result<(String, Digest, PqPublicKey, Digest, PqSignature), NetworkError> {
+    let mut dec = Decoder::new(bytes);
+    let ver = dec.read_u8()?;
+    if ver != HANDSHAKE_VERSION {
+        return Err(NetworkError::HandshakeRejected(format!(
+            "unsupported handshake version {ver}"
+        )));
+    }
+    let chain_id = dec.read_str()?;
+    let peer_id = dec.read_digest()?;
+    let pk = dec.read_pq_public_key()?;
+    let nonce = dec.read_digest()?;
+    let sig = dec.read_pq_signature()?;
+    dec.ensure_finished()?;
+    if pk.key_hash() != peer_id {
+        return Err(NetworkError::HandshakeRejected(
+            "claimed peer_id does not match PQ public key hash".to_string(),
+        ));
+    }
+    Ok((chain_id, peer_id, pk, nonce, sig))
+}
+
+fn encode_handshake_ack(sig: &PqSignature) -> Vec<u8> {
+    let mut enc = Encoder::new();
+    enc.write_u8(HANDSHAKE_VERSION);
+    enc.write_pq_signature(sig);
+    enc.finish()
+}
+
+fn decode_handshake_ack(bytes: &[u8]) -> Result<PqSignature, NetworkError> {
+    let mut dec = Decoder::new(bytes);
+    let ver = dec.read_u8()?;
+    if ver != HANDSHAKE_VERSION {
+        return Err(NetworkError::HandshakeRejected(format!(
+            "unsupported handshake ack version {ver}"
+        )));
+    }
+    let sig = dec.read_pq_signature()?;
+    dec.ensure_finished()?;
+    Ok(sig)
+}
+
+fn sign_with_identity(shared: &SharedState, msg: &Digest) -> Result<PqSignature, NetworkError> {
+    let mut kp = shared
+        .identity_kp
+        .lock()
+        .map_err(|_| NetworkError::HandshakeRejected("identity key lock poisoned".to_string()))?;
+    kp.sign(msg)
+        .map_err(|e| NetworkError::HandshakeRejected(format!("transport sign failed: {e}")))
+}
+
+fn perform_outbound_handshake(
+    shared: &SharedState,
+    stream: &mut TcpStream,
+    expected_peer_id: Option<&str>,
+) -> Result<(Digest, [u8; 32]), NetworkError> {
+    let local_nonce = make_nonce(&shared.peer_id, 1);
+    let init_bytes = encode_init_handshake(
+        &shared.chain_id,
+        &shared.peer_id,
+        &shared.identity_pk,
+        &local_nonce,
+    );
+    write_raw_frame(stream, CH_HANDSHAKE, &init_bytes)?;
+    let (ch, payload) = read_raw_frame_capped(stream, MAX_HANDSHAKE_BYTES)?;
+    if ch != CH_HANDSHAKE {
+        return Err(NetworkError::HandshakeRejected("expected handshake response".to_string()));
+    }
+    let (remote_chain, remote_id, remote_pk, remote_nonce, resp_sig) =
+        decode_resp_handshake(&payload)?;
+    if remote_chain != shared.chain_id {
+        return Err(NetworkError::HandshakeRejected(format!(
+            "chain mismatch: {remote_chain} != {}",
+            shared.chain_id
+        )));
+    }
+    if let Some(pin) = expected_peer_id {
+        if remote_id.to_hex() != pin.to_ascii_lowercase() {
+            return Err(NetworkError::HandshakeRejected(
+                "remote peer_id does not match pinned multiaddr /p2p/ id".to_string(),
+            ));
+        }
+    }
+    let transcript = handshake_transcript(
+        &shared.chain_id,
+        &shared.peer_id,
+        &remote_id,
+        &local_nonce,
+        &remote_nonce,
+    );
+    remote_pk
+        .verify(&transcript, &resp_sig)
+        .map_err(|e| NetworkError::HandshakeRejected(format!("invalid remote PQ sig: {e}")))?;
+    let init_sig = sign_with_identity(shared, &transcript)?;
+    write_raw_frame(stream, CH_HANDSHAKE_ACK, &encode_handshake_ack(&init_sig))?;
+    let mac_key = derive_session_mac_key(
+        &shared.peer_id,
+        &remote_id,
+        &local_nonce,
+        &remote_nonce,
+        &init_sig,
+        &resp_sig,
+    );
+    Ok((remote_id, mac_key))
+}
+
+fn perform_inbound_handshake(
+    shared: &SharedState,
+    stream: &mut TcpStream,
+) -> Result<(Digest, [u8; 32]), NetworkError> {
+    let (ch, payload) = read_raw_frame_capped(stream, MAX_HANDSHAKE_BYTES)?;
+    if ch != CH_HANDSHAKE {
+        return Err(NetworkError::HandshakeRejected("expected handshake".to_string()));
+    }
+    let (remote_chain, remote_id, remote_pk, remote_nonce) = decode_init_handshake(&payload)?;
+    if remote_chain != shared.chain_id {
+        return Err(NetworkError::HandshakeRejected(format!(
+            "chain mismatch: {remote_chain} != {}",
+            shared.chain_id
+        )));
+    }
+    let local_nonce = make_nonce(&shared.peer_id, 0);
+    let transcript = handshake_transcript(
+        &shared.chain_id,
+        &remote_id,
+        &shared.peer_id,
+        &remote_nonce,
+        &local_nonce,
+    );
+    let resp_sig = sign_with_identity(shared, &transcript)?;
+    let out_hs = encode_resp_handshake(
+        &shared.chain_id,
+        &shared.peer_id,
+        &shared.identity_pk,
+        &local_nonce,
+        &resp_sig,
+    );
+    write_raw_frame(stream, CH_HANDSHAKE, &out_hs)?;
+    let (ack_ch, ack_payload) = read_raw_frame_capped(stream, MAX_HANDSHAKE_BYTES)?;
+    if ack_ch != CH_HANDSHAKE_ACK {
+        return Err(NetworkError::HandshakeRejected("expected handshake ack".to_string()));
+    }
+    let init_sig = decode_handshake_ack(&ack_payload)?;
+    remote_pk
+        .verify(&transcript, &init_sig)
+        .map_err(|e| NetworkError::HandshakeRejected(format!("invalid initiator PQ sig: {e}")))?;
+    let mac_key = derive_session_mac_key(
+        &shared.peer_id,
+        &remote_id,
+        &local_nonce,
+        &remote_nonce,
+        &init_sig,
+        &resp_sig,
+    );
+    Ok((remote_id, mac_key))
 }
 
 fn make_nonce(peer_id: &Digest, salt: u64) -> Digest {
@@ -371,53 +616,19 @@ fn handle_connection(
     mut stream: TcpStream,
     addr_label: String,
     is_outbound: bool,
+    expected_peer_id: Option<String>,
     _guard: ConnGuard,
 ) {
     let _ = stream.set_nonblocking(false);
     let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let local_nonce = make_nonce(&shared.peer_id, u64::from(is_outbound));
 
-    let hs_result = (|| -> Result<(Digest, [u8; 32]), NetworkError> {
-        if is_outbound {
-            let out_hs = encode_handshake(&shared.chain_id, &shared.peer_id, &local_nonce);
-            write_raw_frame(&mut stream, CH_HANDSHAKE, &out_hs)?;
-            let (ch, payload) = read_raw_frame_capped(&mut stream, MAX_HANDSHAKE_BYTES)?;
-            if ch != CH_HANDSHAKE {
-                return Err(NetworkError::HandshakeRejected("expected handshake".to_string()));
-            }
-            let (remote_chain, remote_id, remote_nonce) = decode_handshake(&payload)?;
-            if remote_chain != shared.chain_id {
-                return Err(NetworkError::HandshakeRejected(format!(
-                    "chain mismatch: {remote_chain} != {}",
-                    shared.chain_id
-                )));
-            }
-            Ok((
-                remote_id,
-                derive_session_key(&shared.peer_id, &remote_id, &local_nonce, &remote_nonce),
-            ))
-        } else {
-            let (ch, payload) = read_raw_frame_capped(&mut stream, MAX_HANDSHAKE_BYTES)?;
-            if ch != CH_HANDSHAKE {
-                return Err(NetworkError::HandshakeRejected("expected handshake".to_string()));
-            }
-            let (remote_chain, remote_id, remote_nonce) = decode_handshake(&payload)?;
-            if remote_chain != shared.chain_id {
-                return Err(NetworkError::HandshakeRejected(format!(
-                    "chain mismatch: {remote_chain} != {}",
-                    shared.chain_id
-                )));
-            }
-            let out_hs = encode_handshake(&shared.chain_id, &shared.peer_id, &local_nonce);
-            write_raw_frame(&mut stream, CH_HANDSHAKE, &out_hs)?;
-            Ok((
-                remote_id,
-                derive_session_key(&shared.peer_id, &remote_id, &local_nonce, &remote_nonce),
-            ))
-        }
-    })();
+    let hs_result = if is_outbound {
+        perform_outbound_handshake(&shared, &mut stream, expected_peer_id.as_deref())
+    } else {
+        perform_inbound_handshake(&shared, &mut stream)
+    };
 
     let (remote_id, session_key) = match hs_result {
         Ok(res) => res,
@@ -534,6 +745,20 @@ impl P2pNode {
     /// Starts a live P2P listener, optionally binds a UDP discovery beacon, and returns
     /// `(node, event_receiver)`.
     pub fn start(config: P2pConfig) -> Result<(Self, Receiver<NetworkEvent>), NetworkError> {
+        if config.listen_addr.proto != TransportProto::Tcp {
+            return Err(NetworkError::InvalidMultiaddr(format!(
+                "TCP transport refuses '{}' (use /tcp/<port>; QUIC is not implemented)",
+                config.listen_addr
+            )));
+        }
+        let identity_kp = match config.identity {
+            Some(kp) => kp,
+            None => PqKeypair::generate_random(TRANSPORT_MSS_HEIGHT)
+                .map_err(|e| NetworkError::HandshakeRejected(format!("transport keygen failed: {e}")))?,
+        };
+        let identity_pk = identity_kp.public_key();
+        let peer_id = identity_pk.key_hash();
+
         let listener = TcpListener::bind(config.listen_addr.bind_addr())
             .map_err(|e| NetworkError::Io(format!("bind {}: {e}", config.listen_addr.bind_addr())))?;
         listener
@@ -542,12 +767,14 @@ impl P2pNode {
         let local_addr = listener
             .local_addr()
             .map_err(|e| NetworkError::Io(e.to_string()))?;
-        let listen_multiaddr = Multiaddr::from_socket_addr(local_addr, config.listen_addr.proto);
+        let listen_multiaddr = Multiaddr::from_socket_addr(local_addr, TransportProto::Tcp);
 
         let (event_tx, event_rx) = mpsc::sync_channel(1024);
         let shared = Arc::new(SharedState {
             chain_id: config.chain_id.clone(),
-            peer_id: config.peer_id,
+            peer_id,
+            identity_pk,
+            identity_kp: Mutex::new(identity_kp),
             peers: Mutex::new(BTreeMap::new()),
             seen: Mutex::new(SeenCache::new()),
             event_tx,
@@ -564,7 +791,7 @@ impl P2pNode {
                         if let Some(guard) = try_acquire_conn(&accept_shared) {
                             let s = Arc::clone(&accept_shared);
                             thread::spawn(move || {
-                                handle_connection(s, stream, addr.to_string(), false, guard);
+                                handle_connection(s, stream, addr.to_string(), false, None, guard);
                             });
                         }
                     }
@@ -621,18 +848,24 @@ impl P2pNode {
         self.local_addr
     }
 
-    /// Canonical multiaddress of this node (preserving `quic-v1` or `tcp` label).
+    /// Canonical TCP multiaddress of this node.
     pub fn listen_multiaddr(&self) -> &Multiaddr {
         &self.listen_multiaddr
     }
 
-    /// Stable peer identifier.
+    /// Cryptographically bound peer identifier (`identity_pk.key_hash()`).
     pub fn peer_id(&self) -> Digest {
         self.shared.peer_id
     }
 
-    /// Dials a peer by multiaddress and attaches it to the GossipSub mesh.
+    /// Dials a peer by `/tcp/<port>` multiaddress and attaches it to the GossipSub mesh.
     pub fn dial(&self, addr: &Multiaddr) -> Result<(), NetworkError> {
+        if addr.proto != TransportProto::Tcp {
+            return Err(NetworkError::InvalidMultiaddr(format!(
+                "TCP transport refuses '{}' (use /tcp/<port>)",
+                addr
+            )));
+        }
         let targets = addr.resolve_socket_addrs()?;
         let mut last_err = None;
         for target in targets {
@@ -643,8 +876,9 @@ impl P2pNode {
                     };
                     let s = Arc::clone(&self.shared);
                     let label = addr.to_string();
+                    let pin = addr.peer_id.clone();
                     thread::spawn(move || {
-                        handle_connection(s, stream, label, true, guard);
+                        handle_connection(s, stream, label, true, pin, guard);
                     });
                     return Ok(());
                 }
@@ -668,8 +902,8 @@ impl P2pNode {
     /// Performs a direct `/mote/sync/v1` request-response handshake against `peer_addr`,
     /// returning `(SyncResponse, verify_time_ms)`.
     ///
-    /// If `latest_block_proof` is present, cryptographically verifies it against `genesis_hash`
-    /// using `backend` before returning!
+    /// Authenticates the remote peer using PQ WOTS+/MSS handshake signatures and verifies
+    /// any returned `BlockProof` against `genesis_hash` and `committee` before returning.
     pub fn sync_from_peer<B: ProofBackend>(
         &self,
         peer_addr: &Multiaddr,
@@ -677,6 +911,12 @@ impl P2pNode {
         committee: &[CommitteeMember],
         backend: &B,
     ) -> Result<(SyncResponse, f64), NetworkError> {
+        if peer_addr.proto != TransportProto::Tcp {
+            return Err(NetworkError::InvalidMultiaddr(format!(
+                "TCP transport refuses '{}' (use /tcp/<port>)",
+                peer_addr
+            )));
+        }
         let target = peer_addr
             .resolve_socket_addrs()?
             .into_iter()
@@ -689,21 +929,46 @@ impl P2pNode {
         let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
         let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 
-        // Handshake first.
-        let nonce = make_nonce(&self.shared.peer_id, 42);
-        let sync_ephemeral_id = domain_hash(b"MOTE:SYNC_CLIENT", &[self.shared.peer_id.as_bytes()]);
-        let out_hs = encode_handshake(&self.shared.chain_id, &sync_ephemeral_id, &nonce);
-        write_raw_frame(&mut stream, CH_HANDSHAKE, &out_hs)?;
+        // PQ-authenticated 3-message handshake using a fresh ephemeral client keypair.
+        let mut client_kp = PqKeypair::generate_random(2)
+            .map_err(|e| NetworkError::HandshakeRejected(format!("sync keygen failed: {e}")))?;
+        let client_pk = client_kp.public_key();
+        let client_id = client_pk.key_hash();
+        let local_nonce = make_nonce(&client_id, 42);
+        let init_bytes = encode_init_handshake(&self.shared.chain_id, &client_id, &client_pk, &local_nonce);
+        write_raw_frame(&mut stream, CH_HANDSHAKE, &init_bytes)?;
         let (ch, hs_payload) = read_raw_frame_capped(&mut stream, MAX_HANDSHAKE_BYTES)?;
         if ch != CH_HANDSHAKE {
             return Err(NetworkError::HandshakeRejected("sync expected handshake".to_string()));
         }
-        let (remote_chain, _, _) = decode_handshake(&hs_payload)?;
+        let (remote_chain, remote_id, remote_pk, remote_nonce, resp_sig) =
+            decode_resp_handshake(&hs_payload)?;
         if remote_chain != self.shared.chain_id {
             return Err(NetworkError::HandshakeRejected(format!(
                 "sync chain mismatch: {remote_chain}"
             )));
         }
+        if let Some(pin) = peer_addr.peer_id.as_deref() {
+            if remote_id.to_hex() != pin.to_ascii_lowercase() {
+                return Err(NetworkError::HandshakeRejected(
+                    "sync peer_id does not match pinned /p2p/ id".to_string(),
+                ));
+            }
+        }
+        let transcript = handshake_transcript(
+            &self.shared.chain_id,
+            &client_id,
+            &remote_id,
+            &local_nonce,
+            &remote_nonce,
+        );
+        remote_pk
+            .verify(&transcript, &resp_sig)
+            .map_err(|e| NetworkError::HandshakeRejected(format!("sync remote PQ sig invalid: {e}")))?;
+        let init_sig = client_kp
+            .sign(&transcript)
+            .map_err(|e| NetworkError::HandshakeRejected(format!("sync sign failed: {e}")))?;
+        write_raw_frame(&mut stream, CH_HANDSHAKE_ACK, &encode_handshake_ack(&init_sig))?;
 
         // Send /mote/sync/v1 request.
         let req = SyncRequest {
@@ -775,13 +1040,13 @@ impl P2pNode {
         self.shared.shutdown.store(true, Ordering::Relaxed);
     }
 
-    /// Convenience helper creating a local loopback multiaddr with `QuicV1` label.
+    /// Convenience helper creating a local loopback `/ip4/127.0.0.1/tcp/<port>` multiaddr.
     pub fn loopback_multiaddr(port: u16) -> Multiaddr {
         Multiaddr {
             host: "127.0.0.1".to_string(),
             is_dns: false,
             port,
-            proto: TransportProto::QuicV1,
+            proto: TransportProto::Tcp,
             peer_id: None,
         }
     }
@@ -789,7 +1054,7 @@ impl P2pNode {
 
 impl TransportBackend for P2pNode {
     fn backend_name(&self) -> &'static str {
-        "mote-p2p-framed-tcp-blake3-v0.2"
+        "mote-p2p-pq-authed-plaintext-tcp-v2"
     }
 
     fn publish(&self, topic: GossipTopic, payload: Vec<u8>) -> Result<Digest, NetworkError> {
@@ -843,7 +1108,7 @@ mod tests {
     fn three_node_gossip_mesh_relay_and_dedup() {
         let cfg_a = P2pConfig {
             chain_id: "mote-testnet-0".to_string(),
-            peer_id: domain_hash(b"PEER", &[b"A"]),
+            identity: Some(PqKeypair::from_seed([0xA1u8; 32], 4).unwrap()),
             listen_addr: P2pNode::loopback_multiaddr(0),
             bootnodes: vec![],
             discovery_udp_port: None,
@@ -852,7 +1117,7 @@ mod tests {
 
         let cfg_b = P2pConfig {
             chain_id: "mote-testnet-0".to_string(),
-            peer_id: domain_hash(b"PEER", &[b"B"]),
+            identity: Some(PqKeypair::from_seed([0xB2u8; 32], 4).unwrap()),
             listen_addr: P2pNode::loopback_multiaddr(0),
             bootnodes: vec![node_a.listen_multiaddr().clone()],
             discovery_udp_port: None,
@@ -861,7 +1126,7 @@ mod tests {
 
         let cfg_c = P2pConfig {
             chain_id: "mote-testnet-0".to_string(),
-            peer_id: domain_hash(b"PEER", &[b"C"]),
+            identity: Some(PqKeypair::from_seed([0xC3u8; 32], 4).unwrap()),
             listen_addr: P2pNode::loopback_multiaddr(0),
             bootnodes: vec![node_b.listen_multiaddr().clone()],
             discovery_udp_port: None,
@@ -1002,7 +1267,7 @@ mod tests {
 
         let (folder, _rx_f) = P2pNode::start(P2pConfig {
             chain_id: "mote-testnet-0".to_string(),
-            peer_id: val_id,
+            identity: Some(PqKeypair::from_seed([0xD4u8; 32], 4).unwrap()),
             listen_addr: P2pNode::loopback_multiaddr(0),
             bootnodes: vec![],
             discovery_udp_port: None,
@@ -1023,7 +1288,7 @@ mod tests {
 
         let (light, _rx_l) = P2pNode::start(P2pConfig {
             chain_id: "mote-testnet-0".to_string(),
-            peer_id: domain_hash(b"LIGHT", &[b"1"]),
+            identity: Some(PqKeypair::from_seed([0xE5u8; 32], 4).unwrap()),
             listen_addr: P2pNode::loopback_multiaddr(0),
             bootnodes: vec![],
             discovery_udp_port: None,
@@ -1047,6 +1312,12 @@ mod tests {
         assert!(light
             .sync_from_peer(folder.listen_multiaddr(), genesis_root, &[], &backend)
             .is_err());
+        // Wrong pinned /p2p/ id must be rejected!
+        let mut wrong_pin = folder.listen_multiaddr().clone();
+        wrong_pin.peer_id = Some(domain_hash(b"WRONG", &[b"pin"]).to_hex());
+        assert!(light
+            .sync_from_peer(&wrong_pin, genesis_root, &validators, &backend)
+            .is_err());
 
         folder.shutdown();
         light.shutdown();
@@ -1059,5 +1330,70 @@ mod tests {
         let c = gossip_content_id(GossipTopic::Votes, b"payload-1");
         assert_eq!(a, b);
         assert_ne!(a, c);
+    }
+
+    #[test]
+    fn quic_v1_label_is_rejected_by_tcp_transport() {
+        let quic_addr = Multiaddr::parse("/ip4/127.0.0.1/udp/0/quic-v1").unwrap();
+        let res = P2pNode::start(P2pConfig {
+            chain_id: "mote-testnet-0".to_string(),
+            identity: Some(PqKeypair::from_seed([0xF1u8; 32], 3).unwrap()),
+            listen_addr: quic_addr,
+            bootnodes: vec![],
+            discovery_udp_port: None,
+        });
+        assert!(
+            res.is_err(),
+            "TCP transport must refuse /udp/.../quic-v1 multiaddr label"
+        );
+    }
+
+    #[test]
+    fn spoofed_peer_id_handshake_is_rejected() {
+        let (server, _rx) = P2pNode::start(P2pConfig {
+            chain_id: "mote-testnet-0".to_string(),
+            identity: Some(PqKeypair::from_seed([0xF2u8; 32], 4).unwrap()),
+            listen_addr: Multiaddr::parse("/ip4/127.0.0.1/tcp/0").unwrap(),
+            bootnodes: vec![],
+            discovery_udp_port: None,
+        })
+        .unwrap();
+
+        // 1. Mismatched peer_id vs PQ public key must be rejected immediately.
+        let mut stream = TcpStream::connect(server.local_addr()).unwrap();
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+        let attacker_kp = PqKeypair::from_seed([0x99u8; 32], 3).unwrap();
+        let spoof_id = domain_hash(b"SPOOF", &[b"attacker"]);
+        let nonce = domain_hash(b"NONCE", &[b"1"]);
+        let hs = encode_init_handshake(
+            "mote-testnet-0",
+            &spoof_id,
+            &attacker_kp.public_key(),
+            &nonce,
+        );
+        let _ = write_raw_frame(&mut stream, CH_HANDSHAKE, &hs);
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(server.peer_count(), 0);
+
+        // 2. Valid key_hash but forged ack signature must be rejected.
+        let mut stream2 = TcpStream::connect(server.local_addr()).unwrap();
+        let _ = stream2.set_read_timeout(Some(Duration::from_millis(500)));
+        let mut atk2 = PqKeypair::from_seed([0x98u8; 32], 3).unwrap();
+        let atk2_pk = atk2.public_key();
+        let atk2_id = atk2_pk.key_hash();
+        let hs2 = encode_init_handshake("mote-testnet-0", &atk2_id, &atk2_pk, &nonce);
+        write_raw_frame(&mut stream2, CH_HANDSHAKE, &hs2).unwrap();
+        let (ch, resp_bytes) = read_raw_frame_capped(&mut stream2, MAX_HANDSHAKE_BYTES).unwrap();
+        assert_eq!(ch, CH_HANDSHAKE);
+        assert!(decode_resp_handshake(&resp_bytes).is_ok());
+        let bad_sig = atk2.sign(&domain_hash(b"WRONG", &[b"msg"])).unwrap();
+        let _ = write_raw_frame(&mut stream2, CH_HANDSHAKE_ACK, &encode_handshake_ack(&bad_sig));
+        thread::sleep(Duration::from_millis(120));
+        assert_eq!(
+            server.peer_count(),
+            0,
+            "server must reject invalid handshake ACK PQ signature"
+        );
+        server.shutdown();
     }
 }

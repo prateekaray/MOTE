@@ -14,8 +14,8 @@
     "LpCooldownBond": "45120040b8826572866bdd1dcdcfb9e971d8589e6c328f4ce3956a6bf8be808c"
   },
   "bootnodes": [
-    "/dns4/folder-1/udp/9000/quic-v1",
-    "/dns4/folder-2/udp/9001/quic-v1",
-    "/dns4/folder-3/udp/9002/quic-v1"
+    "/dns4/folder-1/tcp/9000",
+    "/dns4/folder-2/tcp/9001",
+    "/dns4/folder-3/tcp/9002"
   ]
 }

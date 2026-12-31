@@ -32,4 +32,4 @@ WORKDIR /data
 EXPOSE 9000/udp 9000/tcp 8545/tcp
 
 ENTRYPOINT ["mote"]
-CMD ["node", "--genesis", "/etc/mote/genesis.json", "--listen", "/ip4/127.0.0.1/udp/9000/quic-v1", "--rpc-host", "127.0.0.1", "--rpc-port", "8545", "--data-dir", "/data"]
+CMD ["node", "--genesis", "/etc/mote/genesis.json", "--listen", "/ip4/127.0.0.1/tcp/9000", "--rpc-host", "127.0.0.1", "--rpc-port", "8545", "--data-dir", "/data"]
