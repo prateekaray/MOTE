@@ -95,7 +95,10 @@ pub fn erasure_encode(
     if data_shards == 0 || parity_shards == 0 || data_shards + parity_shards > 255 {
         return Err(DaError::InvalidParams("require k>=1, m>=1, k+m<=255"));
     }
-    let framed_len = data.len() + 8;
+    let framed_len = data
+        .len()
+        .checked_add(8)
+        .ok_or(DaError::InvalidParams("input length overflow"))?;
     let shard_len = framed_len.div_ceil(data_shards);
     let mut framed = Vec::with_capacity(shard_len * data_shards);
     framed.extend_from_slice(&(data.len() as u64).to_le_bytes());
@@ -159,22 +162,31 @@ pub fn erasure_decode(
     if data_shards == 0 || parity_shards == 0 || data_shards + parity_shards > 255 {
         return Err(DaError::InvalidParams("require k>=1, m>=1, k+m<=255"));
     }
-    if available.len() < data_shards {
-        return Err(DaError::InsufficientShards);
-    }
-    let chosen = &available[..data_shards];
-    let shard_len = chosen[0].1.len();
-    for (idx, s) in chosen {
-        if *idx >= data_shards + parity_shards {
+    let mut unique: Vec<&(usize, Vec<u8>)> = Vec::with_capacity(data_shards);
+    let mut seen_idx = std::collections::BTreeSet::new();
+    for entry in available {
+        if entry.0 >= data_shards + parity_shards {
             return Err(DaError::InvalidParams("shard index out of range"));
         }
+        if seen_idx.insert(entry.0) {
+            unique.push(entry);
+            if unique.len() == data_shards {
+                break;
+            }
+        }
+    }
+    if unique.len() < data_shards {
+        return Err(DaError::InsufficientShards);
+    }
+    let shard_len = unique[0].1.len();
+    for (_, s) in &unique {
         if s.len() != shard_len {
             return Err(DaError::ShardLenMismatch);
         }
     }
 
     let mut mat = vec![vec![0u8; data_shards]; data_shards];
-    for (r, (shard_idx, _)) in chosen.iter().enumerate() {
+    for (r, (shard_idx, _)) in unique.iter().enumerate() {
         for (c, cell) in mat[r].iter_mut().enumerate().take(data_shards) {
             *cell = encode_coeff(*shard_idx, c, data_shards)?;
         }
@@ -184,7 +196,7 @@ pub fn erasure_decode(
     for row in &inv {
         let mut decoded_shard = vec![0u8; shard_len];
         for (c, &coeff) in row.iter().enumerate() {
-            for (dst, &src) in decoded_shard.iter_mut().zip(chosen[c].1.iter()) {
+            for (dst, &src) in decoded_shard.iter_mut().zip(unique[c].1.iter()) {
                 *dst ^= gf_mul(coeff, src);
             }
         }
@@ -196,8 +208,9 @@ pub fn erasure_decode(
     let mut len_b = [0u8; 8];
     len_b.copy_from_slice(&out[..8]);
     let orig_len = u64::from_le_bytes(len_b) as usize;
-    if 8 + orig_len > out.len() {
+    let end = orig_len.checked_add(8).ok_or(DaError::InsufficientShards)?;
+    if end > out.len() {
         return Err(DaError::InsufficientShards);
     }
-    Ok(out[8..8 + orig_len].to_vec())
+    Ok(out[8..end].to_vec())
 }

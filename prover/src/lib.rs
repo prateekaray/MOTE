@@ -6,20 +6,18 @@
 
 use mote_kernel::hash::{domain_hash, Digest};
 use mote_kernel::object::{verify_transition, KernelError, Transition, VerifyContext};
-use mote_kernel::proof::{
-    ChainProof, FinalityCert, ProofBackend, ProofError, ResearchHashProof,
-};
+use mote_kernel::proof::{ChainProof, FinalityCert, ProofBackend, ProofError, ResearchHashProof};
 
 /// Client-side proof-carrying transaction envelope keeping SLH-DSA signatures
 /// out of the public serialized body (`witness_commitment` commits to signatures).
 #[derive(Clone, Debug)]
-pub struct ProvedTransition {
+pub struct ProvedTransition<P = ResearchHashProof> {
     /// Public transition digest (`tx_id`, independent of raw signatures).
     pub tx_id: Digest,
     /// Public input/output/fee payload with signatures stripped for compact blocks.
     pub public_body_hash: Digest,
-    /// Hash-based proof envelope (non-production research backend).
-    pub proof: ResearchHashProof,
+    /// Proof envelope (non-production research backend by default).
+    pub proof: P,
 }
 
 /// Verifies all 5 kernel checks off-chain and produces a [`ProvedTransition`]
@@ -27,8 +25,7 @@ pub struct ProvedTransition {
 pub fn prove_transition(
     tx: &Transition,
     ctx: &VerifyContext<'_>,
-) -> Result<ProvedTransition, KernelError> {
-    // Check kernel rules locally first (fail closed).
+) -> Result<ProvedTransition<ResearchHashProof>, KernelError> {
     verify_transition(tx, ctx)?;
     let tx_id = tx.tx_id();
     let public_body_hash = tx.signing_message();
@@ -51,17 +48,17 @@ pub fn prove_transition(
     })
 }
 
-/// Verifies a [`ProvedTransition`] envelope against a [`ProofBackend`].
-pub fn verify_proved_transition(
-    proved: &ProvedTransition,
-    backend: &dyn ProofBackend,
+/// Verifies a [`ProvedTransition`] envelope against any [`ProofBackend`].
+pub fn verify_proved_transition<B: ProofBackend>(
+    proved: &ProvedTransition<B::Proof>,
+    backend: &B,
 ) -> Result<(), ProofError> {
     backend.verify_proof(&proved.tx_id, &proved.proof)
 }
 
 /// Folds a batch of proved transitions and the prior block root into a compact [`ChainProof`].
 #[allow(clippy::too_many_arguments)]
-pub fn fold_chain_proof(
+pub fn fold_chain_proof<B: ProofBackend<Proof = ResearchHashProof>>(
     genesis_root: Digest,
     height: u64,
     epoch: u64,
@@ -70,9 +67,9 @@ pub fn fold_chain_proof(
     da_root: Digest,
     fast_path_root: Digest,
     inclusion_list_root: Digest,
-    tx_proofs: &[ProvedTransition],
-    backend: &dyn ProofBackend,
-) -> Result<ChainProof, ProofError> {
+    tx_proofs: &[ProvedTransition<ResearchHashProof>],
+    backend: &B,
+) -> Result<ChainProof<ResearchHashProof>, ProofError> {
     for tp in tx_proofs {
         backend.verify_proof(&tp.tx_id, &tp.proof)?;
     }
@@ -117,7 +114,6 @@ pub struct CompressedCert {
 }
 
 /// Compresses a validated [`FinalityCert`] into a constant-size [`CompressedCert`] envelope.
-/// Any node may perform this aggregation without holding voting power.
 pub fn compress_certificate(cert: &FinalityCert) -> CompressedCert {
     let mut parts: Vec<Vec<u8>> = Vec::with_capacity(cert.votes.len());
     for (vid, sig) in &cert.votes {
@@ -163,7 +159,7 @@ pub struct FoldingBid {
 pub struct FoldingAuction {
     /// Target block height.
     pub height: u64,
-    /// Deadline tick by which the winning folder must submit a valid proof.
+    /// Deadline tick by which bids close and the winning folder must submit a valid proof.
     pub deadline_tick: u64,
     /// Winning bid selected from open auction (if any).
     pub winner: Option<FoldingBid>,
@@ -185,14 +181,21 @@ impl FoldingAuction {
         }
     }
 
-    /// Registers a bid; selects the lowest fee bid (ties broken by deterministic ID order).
-    pub fn submit_bid(&mut self, bid: FoldingBid) -> bool {
-        if bid.height != self.height || self.accepted_folder.is_some() || self.open_fallback {
+    /// Registers a bid before `deadline_tick`; selects the lowest fee bid.
+    pub fn submit_bid(&mut self, bid: FoldingBid, current_tick: u64) -> bool {
+        if current_tick >= self.deadline_tick
+            || bid.height != self.height
+            || self.accepted_folder.is_some()
+            || self.open_fallback
+        {
             return false;
         }
         let replace = match &self.winner {
             None => true,
-            Some(cur) => bid.fee_bid < cur.fee_bid || (bid.fee_bid == cur.fee_bid && bid.folder < cur.folder),
+            Some(cur) => {
+                bid.fee_bid < cur.fee_bid
+                    || (bid.fee_bid == cur.fee_bid && bid.folder < cur.folder)
+            }
         };
         if replace {
             self.winner = Some(bid);
@@ -210,18 +213,19 @@ impl FoldingAuction {
     }
 
     /// Accepts a proof submission only if verified AND submitted by the auction winner
-    /// (or by anyone once `open_fallback` is active). Bad proofs are always rejected.
-    pub fn submit_proof(
+    /// (or by anyone once `open_fallback` is active). Empty auctions cannot be bypassed
+    /// before the deadline.
+    pub fn submit_proof<B: ProofBackend>(
         &mut self,
         submitter: Digest,
-        chain_proof: &ChainProof,
-        backend: &dyn ProofBackend,
+        chain_proof: &ChainProof<B::Proof>,
+        backend: &B,
     ) -> Result<(), ProofError> {
         if self.accepted_folder.is_some() || chain_proof.height != self.height {
             return Err(ProofError::InvalidChainLink);
         }
         let authorized = self.open_fallback
-            || self.winner.as_ref().is_none_or(|w| w.folder == submitter);
+            || self.winner.as_ref().is_some_and(|w| w.folder == submitter);
         if !authorized {
             return Err(ProofError::InvalidVote(submitter));
         }
@@ -236,37 +240,36 @@ impl FoldingAuction {
 mod tests {
     use super::*;
     use mote_kernel::hash::chain_id_hash;
-    use mote_kernel::invariant::{InvariantKind, TokenPayload};
-    use mote_kernel::object::{AssetId, DeclaredFee, InputAuth, Ownership, ResourceLimits, VersionedObject};
+    use mote_kernel::invariant::{AssetId, InvariantKind, TokenPayload};
+    use mote_kernel::object::{DeclaredFee, InputAuth, Ownership, ResourceLimits, VersionedObject};
     use mote_kernel::proof::ResearchHashBackend;
     use mote_kernel::slh_dsa::SlhKeypair;
     use std::collections::{BTreeMap, BTreeSet};
 
     #[test]
-    fn folding_auction_enforces_winner_and_falls_back_on_missed_deadline() {
+    fn folding_auction_blocks_empty_bypass_and_late_bids_and_falls_back() {
         let mut auction = FoldingAuction::new(1, 100);
         let f1 = domain_hash(b"F", &[b"1"]);
         let f2 = domain_hash(b"F", &[b"2"]);
         let f3 = domain_hash(b"F", &[b"3"]);
 
-        assert!(auction.submit_bid(FoldingBid { folder: f1, height: 1, fee_bid: 500 }));
-        assert!(auction.submit_bid(FoldingBid { folder: f2, height: 1, fee_bid: 300 }));
-        assert!(!auction.submit_bid(FoldingBid { folder: f3, height: 1, fee_bid: 400 }));
-        assert_eq!(auction.winner.as_ref().unwrap().folder, f2);
-
         let cp = fold_chain_proof(
-            Digest::ZERO,
-            1,
-            0,
-            Digest::ZERO,
+            Digest::ZERO, 1, 0, Digest::ZERO,
             domain_hash(b"S", &[b"1"]),
             domain_hash(b"D", &[b"1"]),
-            Digest::ZERO,
-            Digest::ZERO,
-            &[],
-            &ResearchHashBackend,
+            Digest::ZERO, Digest::ZERO, &[], &ResearchHashBackend,
         )
         .unwrap();
+
+        // Empty auction cannot be bypassed before deadline.
+        assert!(auction.submit_proof(f1, &cp, &ResearchHashBackend).is_err());
+        // Late bid at or after deadline rejected.
+        assert!(!auction.submit_bid(FoldingBid { folder: f1, height: 1, fee_bid: 500 }, 100));
+
+        assert!(auction.submit_bid(FoldingBid { folder: f1, height: 1, fee_bid: 500 }, 10));
+        assert!(auction.submit_bid(FoldingBid { folder: f2, height: 1, fee_bid: 300 }, 20));
+        assert!(!auction.submit_bid(FoldingBid { folder: f3, height: 1, fee_bid: 400 }, 30));
+        assert_eq!(auction.winner.as_ref().unwrap().folder, f2);
 
         // Non-winner cannot hijack before deadline.
         assert!(auction.submit_proof(f1, &cp, &ResearchHashBackend).is_err());
@@ -304,7 +307,6 @@ mod tests {
             inputs: vec![inp],
             outputs: vec![out],
             fee: DeclaredFee { base_fee: 200, service_fee: 100 },
-            pool_assets: None,
             expiry_height: 5,
             authorizations: BTreeMap::new(),
         };

@@ -1,18 +1,14 @@
 //! Durable atomic persistence for Mote v0.3 storage nodes and validators (§5, §6).
 //!
-//! Stores:
-//! - Chain metadata (`chain_id`, `height`, `epoch`, `state_root`, `last_block_hash`)
-//! - Spent `(object_id, version)` set for replay protection across restarts (§2.3)
-//! - Shared state objects for witness serving (§5)
-//! - BFT vote log persisted **before** releasing any vote signature (§6)
-//! - Fast-path spend log persisted **before** releasing any FastPay signature (§6)
-//!
-//! Every mutation commits via `write tmp -> fsync tmp -> atomic rename -> fsync dir`,
-//! protected by a BLAKE3 integrity checksum.
+//! Splits state into two files:
+//! - `state.v3.snap` — atomic checksummed snapshot (`write tmp -> fsync -> rename -> fsync dir`)
+//!   storing chain metadata, spent-object set, and live shared objects (with spent objects pruned).
+//! - `votes.v3.wal` — small append-only BLAKE3-checksummed log storing pre-sign BFT votes and
+//!   FastPay spend approvals so every vote persists durably **without** rewriting the full snapshot.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 
 use mote_kernel::hash::{blake3_hash, Digest};
@@ -20,15 +16,19 @@ use mote_kernel::object::{AssetId, Ownership, VersionedObject};
 use mote_kernel::proof::BftPhase;
 
 const SNAPSHOT_MAGIC: &[u8; 8] = b"MOTEV3DB";
-const SNAPSHOT_VERSION: u32 = 3;
+const SNAPSHOT_VERSION: u32 = 4;
+const WAL_TAG_BFT_VOTE: u8 = 1;
+const WAL_TAG_FASTPAY: u8 = 2;
 
 /// Errors returned by [`NodeStore`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StorageError {
     /// Filesystem I/O failure.
     Io(String),
-    /// Snapshot magic, version, checksum, or decoding failure.
+    /// Snapshot or WAL magic, version, checksum, or decoding failure.
     Corrupt(String),
+    /// Attempted to commit a non-monotonic block height.
+    NonMonotonicHeight,
     /// Conflicting vote attempted for the same `(height, view, phase)`.
     ConflictingVote,
     /// Conflicting fast-path spend attempted for the same `(object_id, version)`.
@@ -39,7 +39,8 @@ impl core::fmt::Display for StorageError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Io(s) => write!(f, "storage I/O error: {s}"),
-            Self::Corrupt(s) => write!(f, "corrupt storage snapshot: {s}"),
+            Self::Corrupt(s) => write!(f, "corrupt storage data: {s}"),
+            Self::NonMonotonicHeight => write!(f, "block height must increase strictly"),
             Self::ConflictingVote => write!(f, "refusing conflicting BFT vote"),
             Self::ConflictingFastPathSpend => write!(f, "refusing conflicting fast-path spend"),
         }
@@ -48,7 +49,7 @@ impl core::fmt::Display for StorageError {
 
 impl std::error::Error for StorageError {}
 
-/// Full persisted state of a v0.3 node/storage snapshot.
+/// Full in-memory view of a v0.3 node/storage state.
 #[derive(Clone, Debug)]
 pub struct SnapshotData {
     /// Chain identifier string.
@@ -63,12 +64,16 @@ pub struct SnapshotData {
     pub last_block_hash: Digest,
     /// Spent `(object_id, version)` set (§2.3).
     pub spent_versions: BTreeSet<(Digest, u64)>,
-    /// Stored live objects (for storage-node witness serving, §5).
+    /// Stored live objects (spent objects pruned on commit).
     pub objects: BTreeMap<Digest, VersionedObject>,
-    /// Pre-sign BFT vote log: `(height, view, phase_u8) -> block_hash`.
+    /// Pre-sign BFT vote log (persisted in `votes.v3.wal`): `(height, view, phase_u8) -> block_hash`.
     pub bft_votes: BTreeMap<(u64, u64, u8), Digest>,
-    /// Pre-sign fast-path spend log: `(object_id, version) -> tx_id`.
+    /// Pre-sign fast-path spend log (persisted in `votes.v3.wal`): `(object_id, version) -> tx_id`.
     pub fast_path_spends: BTreeMap<(Digest, u64), Digest>,
+}
+
+fn len_u32(n: usize) -> Result<u32, StorageError> {
+    u32::try_from(n).map_err(|_| StorageError::Corrupt("length exceeds u32::MAX".to_string()))
 }
 
 impl SnapshotData {
@@ -87,26 +92,26 @@ impl SnapshotData {
         }
     }
 
-    fn encode(&self) -> Vec<u8> {
+    fn encode(&self) -> Result<Vec<u8>, StorageError> {
         let mut buf = Vec::new();
         buf.extend_from_slice(SNAPSHOT_MAGIC);
         buf.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
 
         let cid = self.chain_id.as_bytes();
-        buf.extend_from_slice(&(cid.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&len_u32(cid.len())?.to_le_bytes());
         buf.extend_from_slice(cid);
         buf.extend_from_slice(&self.height.to_le_bytes());
         buf.extend_from_slice(&self.epoch.to_le_bytes());
         buf.extend_from_slice(self.state_root.as_bytes());
         buf.extend_from_slice(self.last_block_hash.as_bytes());
 
-        buf.extend_from_slice(&(self.spent_versions.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&len_u32(self.spent_versions.len())?.to_le_bytes());
         for (id, ver) in &self.spent_versions {
             buf.extend_from_slice(id.as_bytes());
             buf.extend_from_slice(&ver.to_le_bytes());
         }
 
-        buf.extend_from_slice(&(self.objects.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&len_u32(self.objects.len())?.to_le_bytes());
         for obj in self.objects.values() {
             buf.extend_from_slice(obj.id.as_bytes());
             buf.extend_from_slice(&obj.version.to_le_bytes());
@@ -131,28 +136,13 @@ impl SnapshotData {
                     buf.extend_from_slice(&[0u8; 32]);
                 }
             }
-            buf.extend_from_slice(&(obj.payload.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&len_u32(obj.payload.len())?.to_le_bytes());
             buf.extend_from_slice(&obj.payload);
-        }
-
-        buf.extend_from_slice(&(self.bft_votes.len() as u32).to_le_bytes());
-        for ((h, v, p), bh) in &self.bft_votes {
-            buf.extend_from_slice(&h.to_le_bytes());
-            buf.extend_from_slice(&v.to_le_bytes());
-            buf.push(*p);
-            buf.extend_from_slice(bh.as_bytes());
-        }
-
-        buf.extend_from_slice(&(self.fast_path_spends.len() as u32).to_le_bytes());
-        for ((id, ver), tx_id) in &self.fast_path_spends {
-            buf.extend_from_slice(id.as_bytes());
-            buf.extend_from_slice(&ver.to_le_bytes());
-            buf.extend_from_slice(tx_id.as_bytes());
         }
 
         let cksum = blake3_hash(&buf);
         buf.extend_from_slice(cksum.as_bytes());
-        buf
+        Ok(buf)
     }
 
     fn decode(bytes: &[u8]) -> Result<Self, StorageError> {
@@ -250,25 +240,6 @@ impl SnapshotData {
             );
         }
 
-        let vote_n = read_u32(&mut pos)? as usize;
-        let mut bft_votes = BTreeMap::new();
-        for _ in 0..vote_n {
-            let h = read_u64(&mut pos)?;
-            let v = read_u64(&mut pos)?;
-            let p = take(&mut pos, 1)?[0];
-            let bh = read_digest(&mut pos)?;
-            bft_votes.insert((h, v, p), bh);
-        }
-
-        let fp_n = read_u32(&mut pos)? as usize;
-        let mut fast_path_spends = BTreeMap::new();
-        for _ in 0..fp_n {
-            let id = read_digest(&mut pos)?;
-            let v = read_u64(&mut pos)?;
-            let tx = read_digest(&mut pos)?;
-            fast_path_spends.insert((id, v), tx);
-        }
-
         if pos != body.len() {
             return Err(StorageError::Corrupt("trailing snapshot bytes".to_string()));
         }
@@ -281,25 +252,100 @@ impl SnapshotData {
             last_block_hash,
             spent_versions,
             objects,
-            bft_votes,
-            fast_path_spends,
+            bft_votes: BTreeMap::new(),
+            fast_path_spends: BTreeMap::new(),
         })
     }
 }
 
-/// Persistent atomic store backed by a single checksummed snapshot file.
+fn sync_dir(dir: &Path) -> Result<(), StorageError> {
+    let dir_f = File::open(dir).map_err(|e| StorageError::Io(e.to_string()))?;
+    match dir_f.sync_all() {
+        Ok(()) => Ok(()),
+        Err(e) if matches!(e.kind(), ErrorKind::Unsupported | ErrorKind::InvalidInput) => Ok(()),
+        Err(e) => Err(StorageError::Io(e.to_string())),
+    }
+}
+
+fn replay_vote_wal(
+    bytes: &[u8],
+    bft_votes: &mut BTreeMap<(u64, u64, u8), Digest>,
+    fast_path_spends: &mut BTreeMap<(Digest, u64), Digest>,
+) -> Result<(), StorageError> {
+    // Record layout: tag(1) + payload_len(4) + payload + blake3(32).
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if bytes.len() - pos < 5 + 32 {
+            return Err(StorageError::Corrupt("truncated vote WAL record".to_string()));
+        }
+        let tag = bytes[pos];
+        let mut lb = [0u8; 4];
+        lb.copy_from_slice(&bytes[pos + 1..pos + 5]);
+        let plen = u32::from_le_bytes(lb) as usize;
+        let rec_end = pos
+            .checked_add(5)
+            .and_then(|v| v.checked_add(plen))
+            .and_then(|v| v.checked_add(32))
+            .ok_or_else(|| StorageError::Corrupt("vote WAL offset overflow".to_string()))?;
+        if rec_end > bytes.len() {
+            return Err(StorageError::Corrupt("incomplete vote WAL record".to_string()));
+        }
+        let body = &bytes[pos..pos + 5 + plen];
+        let cksum = blake3_hash(body);
+        if &bytes[pos + 5 + plen..rec_end] != cksum.as_bytes() {
+            return Err(StorageError::Corrupt("vote WAL checksum mismatch".to_string()));
+        }
+        let payload = &bytes[pos + 5..pos + 5 + plen];
+        match tag {
+            WAL_TAG_BFT_VOTE => {
+                if payload.len() != 8 + 8 + 1 + 32 {
+                    return Err(StorageError::Corrupt("bad BFT vote WAL payload".to_string()));
+                }
+                let mut h = [0u8; 8];
+                let mut v = [0u8; 8];
+                let mut bh = [0u8; 32];
+                h.copy_from_slice(&payload[0..8]);
+                v.copy_from_slice(&payload[8..16]);
+                let p = payload[16];
+                bh.copy_from_slice(&payload[17..49]);
+                bft_votes.insert((u64::from_le_bytes(h), u64::from_le_bytes(v), p), Digest(bh));
+            }
+            WAL_TAG_FASTPAY => {
+                if payload.len() != 32 + 8 + 32 {
+                    return Err(StorageError::Corrupt("bad FastPay WAL payload".to_string()));
+                }
+                let mut id = [0u8; 32];
+                let mut ver = [0u8; 8];
+                let mut tx = [0u8; 32];
+                id.copy_from_slice(&payload[0..32]);
+                ver.copy_from_slice(&payload[32..40]);
+                tx.copy_from_slice(&payload[40..72]);
+                fast_path_spends.insert((Digest(id), u64::from_le_bytes(ver)), Digest(tx));
+            }
+            _ => return Err(StorageError::Corrupt("unknown vote WAL tag".to_string())),
+        }
+        pos = rec_end;
+    }
+    Ok(())
+}
+
+/// Persistent atomic store backed by a checksummed snapshot + dedicated vote WAL.
 pub struct NodeStore {
     dir: PathBuf,
     path: PathBuf,
+    wal_path: PathBuf,
     data: SnapshotData,
 }
 
 impl NodeStore {
-    /// Opens an existing snapshot or initializes a fresh genesis snapshot atomically.
+    /// Opens an existing snapshot + vote WAL (without rewriting the snapshot),
+    /// or initializes a fresh genesis snapshot atomically.
     pub fn open(dir: &Path, genesis: SnapshotData) -> Result<Self, StorageError> {
         fs::create_dir_all(dir).map_err(|e| StorageError::Io(e.to_string()))?;
         let path = dir.join("state.v3.snap");
-        let data = if path.exists() {
+        let wal_path = dir.join("votes.v3.wal");
+        let existed = path.exists();
+        let mut data = if existed {
             let raw = fs::read(&path).map_err(|e| StorageError::Io(e.to_string()))?;
             let loaded = SnapshotData::decode(&raw)?;
             if loaded.chain_id != genesis.chain_id {
@@ -309,8 +355,19 @@ impl NodeStore {
         } else {
             genesis
         };
-        let store = Self { dir: dir.to_path_buf(), path, data };
-        store.flush_atomic(&store.data)?;
+        if wal_path.exists() {
+            let wal_bytes = fs::read(&wal_path).map_err(|e| StorageError::Io(e.to_string()))?;
+            replay_vote_wal(&wal_bytes, &mut data.bft_votes, &mut data.fast_path_spends)?;
+        }
+        let store = Self {
+            dir: dir.to_path_buf(),
+            path,
+            wal_path,
+            data,
+        };
+        if !existed {
+            store.flush_atomic(&store.data)?;
+        }
         Ok(store)
     }
 
@@ -320,7 +377,7 @@ impl NodeStore {
     }
 
     fn flush_atomic(&self, next: &SnapshotData) -> Result<(), StorageError> {
-        let bytes = next.encode();
+        let bytes = next.encode()?;
         let tmp = self.dir.join("state.v3.snap.tmp");
         {
             let mut f = OpenOptions::new()
@@ -336,13 +393,33 @@ impl NodeStore {
             let _ = fs::remove_file(&tmp);
             StorageError::Io(e.to_string())
         })?;
-        if let Ok(dir_f) = File::open(&self.dir) {
-            let _ = dir_f.sync_all();
+        sync_dir(&self.dir)
+    }
+
+    fn append_wal(&self, tag: u8, payload: &[u8]) -> Result<(), StorageError> {
+        let plen = len_u32(payload.len())?;
+        let mut frame = Vec::with_capacity(5 + payload.len() + 32);
+        frame.push(tag);
+        frame.extend_from_slice(&plen.to_le_bytes());
+        frame.extend_from_slice(payload);
+        let cksum = blake3_hash(&frame);
+        frame.extend_from_slice(cksum.as_bytes());
+
+        let existed = self.wal_path.exists();
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.wal_path)
+            .map_err(|e| StorageError::Io(e.to_string()))?;
+        f.write_all(&frame).map_err(|e| StorageError::Io(e.to_string()))?;
+        f.sync_all().map_err(|e| StorageError::Io(e.to_string()))?;
+        if !existed {
+            sync_dir(&self.dir)?;
         }
         Ok(())
     }
 
-    /// Durably persists a BFT vote **before** the caller releases the SLH-DSA signature.
+    /// Durably appends a BFT vote to `votes.v3.wal` **before** releasing the SLH-DSA signature.
     pub fn record_bft_vote_before_sign(
         &mut self,
         height: u64,
@@ -357,14 +434,17 @@ impl NodeStore {
             }
             return Ok(());
         }
-        let mut next = self.data.clone();
-        next.bft_votes.insert(key, block_hash);
-        self.flush_atomic(&next)?;
-        self.data = next;
+        let mut payload = Vec::with_capacity(49);
+        payload.extend_from_slice(&height.to_le_bytes());
+        payload.extend_from_slice(&view.to_le_bytes());
+        payload.push(phase as u8);
+        payload.extend_from_slice(block_hash.as_bytes());
+        self.append_wal(WAL_TAG_BFT_VOTE, &payload)?;
+        self.data.bft_votes.insert(key, block_hash);
         Ok(())
     }
 
-    /// Durably persists a fast-path spend approval **before** releasing the signature.
+    /// Durably appends a fast-path spend approval to `votes.v3.wal` **before** releasing the signature.
     pub fn record_fast_path_before_sign(
         &mut self,
         object_id: Digest,
@@ -378,14 +458,16 @@ impl NodeStore {
             }
             return Ok(());
         }
-        let mut next = self.data.clone();
-        next.fast_path_spends.insert(key, tx_id);
-        self.flush_atomic(&next)?;
-        self.data = next;
+        let mut payload = Vec::with_capacity(72);
+        payload.extend_from_slice(object_id.as_bytes());
+        payload.extend_from_slice(&version.to_le_bytes());
+        payload.extend_from_slice(tx_id.as_bytes());
+        self.append_wal(WAL_TAG_FASTPAY, &payload)?;
+        self.data.fast_path_spends.insert(key, tx_id);
         Ok(())
     }
 
-    /// Atomically commits a finalized block (metadata + spent versions + updated objects).
+    /// Atomically commits a finalized block with strict monotonic height and prunes spent objects.
     pub fn commit_block_atomic(
         &mut self,
         height: u64,
@@ -395,13 +477,19 @@ impl NodeStore {
         spent: &[(Digest, u64)],
         upserts: &[VersionedObject],
     ) -> Result<(), StorageError> {
+        if height <= self.data.height {
+            return Err(StorageError::NonMonotonicHeight);
+        }
         let mut next = self.data.clone();
         next.height = height;
         next.epoch = epoch;
         next.state_root = state_root;
         next.last_block_hash = block_hash;
-        for &s in spent {
-            next.spent_versions.insert(s);
+        for &(id, ver) in spent {
+            next.spent_versions.insert((id, ver));
+            if next.objects.get(&id).is_some_and(|o| o.version <= ver) {
+                next.objects.remove(&id);
+            }
         }
         for obj in upserts {
             next.objects.insert(obj.id, obj.clone());
@@ -417,10 +505,10 @@ impl NodeStore {
 mod tests {
     use super::*;
     use mote_kernel::hash::domain_hash;
-    use mote_kernel::invariant::{InvariantKind, TokenPayload};
+    use mote_kernel::invariant::{AssetId, InvariantKind, TokenPayload};
 
     #[test]
-    fn atomic_commit_vote_lock_and_checksum_recovery() {
+    fn decoupled_wal_monotonic_height_pruning_and_checksum_recovery() {
         let dir = std::env::temp_dir().join(format!("mote_v3_store_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let gen_root = domain_hash(b"GEN", &[b"0"]);
@@ -433,6 +521,23 @@ mod tests {
             store.record_bft_vote_before_sign(1, 0, BftPhase::Notarize, bh2),
             Err(StorageError::ConflictingVote)
         );
+        // Vote WAL exists separately from snapshot and persists even before block commit.
+        assert!(dir.join("votes.v3.wal").exists());
+
+        let dead_obj = VersionedObject {
+            id: domain_hash(b"OBJ", &[b"dead"]),
+            version: 0,
+            invariant_id: InvariantKind::Token.digest(),
+            ownership: Ownership::Shared,
+            asset: Some(AssetId::mote()),
+            payload: TokenPayload { amount: 10 }.encode(),
+        };
+        store.commit_block_atomic(1, 0, bh1, bh1, &[], std::slice::from_ref(&dead_obj)).unwrap();
+        // Non-monotonic height rejected.
+        assert_eq!(
+            store.commit_block_atomic(1, 0, bh2, bh2, &[], &[]),
+            Err(StorageError::NonMonotonicHeight)
+        );
 
         let obj = VersionedObject {
             id: domain_hash(b"OBJ", &[b"1"]),
@@ -443,22 +548,23 @@ mod tests {
             payload: TokenPayload { amount: 42 }.encode(),
         };
         store
-            .commit_block_atomic(1, 0, bh2, bh1, &[(obj.id, 0)], std::slice::from_ref(&obj))
+            .commit_block_atomic(2, 0, bh2, bh1, &[(dead_obj.id, 0), (obj.id, 0)], std::slice::from_ref(&obj))
             .unwrap();
+        assert!(!store.state().objects.contains_key(&dead_obj.id)); // spent object pruned!
         drop(store);
 
-        // Reopen and verify all records persisted across restart.
         let reopened = NodeStore::open(&dir, SnapshotData::genesis("mote-v0.3-devnet", gen_root)).unwrap();
-        assert_eq!(reopened.state().height, 1);
-        assert!(reopened.state().spent_versions.contains(&(obj.id, 0)));
+        assert_eq!(reopened.state().height, 2);
+        assert!(reopened.state().spent_versions.contains(&(dead_obj.id, 0)));
+        assert!(!reopened.state().objects.contains_key(&dead_obj.id));
         assert_eq!(reopened.state().objects.get(&obj.id), Some(&obj));
         assert_eq!(reopened.state().bft_votes.get(&(1, 0, BftPhase::Notarize as u8)), Some(&bh1));
 
-        // Corrupt a single byte and confirm fail-closed rejection.
-        let p = dir.join("state.v3.snap");
-        let mut raw = fs::read(&p).unwrap();
-        raw[10] ^= 0xff;
-        fs::write(&p, raw).unwrap();
+        // Corrupt vote WAL fails closed.
+        let wp = dir.join("votes.v3.wal");
+        let mut wraw = fs::read(&wp).unwrap();
+        wraw[6] ^= 0xff;
+        fs::write(&wp, wraw).unwrap();
         assert!(matches!(
             NodeStore::open(&dir, SnapshotData::genesis("mote-v0.3-devnet", gen_root)),
             Err(StorageError::Corrupt(_))

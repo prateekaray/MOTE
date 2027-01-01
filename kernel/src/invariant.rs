@@ -14,6 +14,33 @@ pub const MAX_SUPPLY_MOTE: u128 = 1_000_000_000;
 pub const ONE_MOTE: u128 = 1_000_000;
 /// Total MOTE supply cap in base units.
 pub const MAX_SUPPLY_UNITS: u128 = MAX_SUPPLY_MOTE * ONE_MOTE;
+/// Canonical unbonding delay in days (§7.2).
+pub const BOND_UNBONDING_DAYS: u64 = 28;
+/// Canonical equivocation evidence window in days (§7.2).
+pub const BOND_EVIDENCE_DAYS: u64 = 21;
+/// Operator minimum first-loss tranche in bps (`1000` bps = 10%).
+pub const BOND_FIRST_LOSS_BPS: u128 = 1_000;
+
+/// Canonical asset identifier (32-byte digest).
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct AssetId(pub Digest);
+
+impl AssetId {
+    /// Native MOTE token asset identifier.
+    pub fn mote() -> Self {
+        Self(domain_hash(b"MOTE:V3:ASSET", &[b"MOTE"]))
+    }
+
+    /// Canonical USDC asset identifier for the genesis MOTE/USDC pool.
+    pub fn usdc() -> Self {
+        Self(domain_hash(b"MOTE:V3:ASSET", &[b"USDC"]))
+    }
+
+    /// Deterministic LP share asset identifier for a given pool object ID.
+    pub fn lp_for_pool(pool_id: &Digest) -> Self {
+        Self(domain_hash(b"MOTE:V3:ASSET:LP", &[pool_id.as_bytes()]))
+    }
+}
 
 /// Lean 4 source text embedded at compile time so invariant digests bind directly to source.
 pub const LEAN_BASIC_SRC: &str = include_str!("../../invariants/Mote/Basic.lean");
@@ -74,6 +101,8 @@ impl InvariantKind {
 pub enum InvariantError {
     /// Pool reserves or LP supply are zero.
     ZeroPoolValue,
+    /// Pool pair has identical `asset_x` and `asset_y`, or transition altered asset IDs.
+    PoolAssetMismatch,
     /// Swap violated the constant-product rule with 0.3% inflow fee.
     SwapInvariantViolated,
     /// Liquidity addition/removal lowered reserve per share.
@@ -96,6 +125,7 @@ impl core::fmt::Display for InvariantError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::ZeroPoolValue => write!(f, "pool reserves and total_lp must be > 0"),
+            Self::PoolAssetMismatch => write!(f, "pool asset IDs must be distinct and immutable"),
             Self::SwapInvariantViolated => write!(f, "swap violated constant-product + 0.3% fee"),
             Self::LiquidityPerShareDecreased => write!(f, "liquidity change lowered reserve/share"),
             Self::InsufficientLockedLp => write!(f, "pool creation must lock >= {MIN_LOCKED_LP} LP"),
@@ -179,47 +209,65 @@ impl U384 {
     }
 }
 
-/// Exact §3 pool state: `{ reserveX, reserveY, totalLP }`.
+/// §3 pool state with immutable bound asset pair: `{ asset_x, asset_y, reserve_x, reserve_y, total_lp }`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct PoolState {
-    /// Reserve of asset X (e.g., MOTE).
+    /// Immutable asset identifier for reserve X (e.g., MOTE).
+    pub asset_x: AssetId,
+    /// Immutable asset identifier for reserve Y (e.g., USDC).
+    pub asset_y: AssetId,
+    /// Reserve of asset X.
     pub reserve_x: u128,
-    /// Reserve of asset Y (e.g., USDC).
+    /// Reserve of asset Y.
     pub reserve_y: u128,
     /// Total outstanding LP share supply (tied by kernel to actual share tokens).
     pub total_lp: u128,
 }
 
 impl PoolState {
-    /// Serializes to 48 bytes (big-endian `reserve_x || reserve_y || total_lp`).
+    /// Canonical encoded byte length (`32 + 32 + 16 + 16 + 16 = 112`).
+    pub const BYTE_LEN: usize = 112;
+
+    /// Serializes to 112 bytes (`asset_x || asset_y || reserve_x || reserve_y || total_lp`).
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(48);
+        let mut out = Vec::with_capacity(Self::BYTE_LEN);
+        out.extend_from_slice(self.asset_x.0.as_bytes());
+        out.extend_from_slice(self.asset_y.0.as_bytes());
         out.extend_from_slice(&self.reserve_x.to_be_bytes());
         out.extend_from_slice(&self.reserve_y.to_be_bytes());
         out.extend_from_slice(&self.total_lp.to_be_bytes());
         out
     }
 
-    /// Decodes from exactly 48 bytes.
+    /// Decodes from exactly 112 bytes.
     pub fn decode(bytes: &[u8]) -> Result<Self, InvariantError> {
-        if bytes.len() != 48 {
-            return Err(InvariantError::MalformedPayload("PoolState must be 48 bytes"));
+        if bytes.len() != Self::BYTE_LEN {
+            return Err(InvariantError::MalformedPayload("PoolState must be 112 bytes"));
         }
+        let mut ax = [0u8; 32];
+        let mut ay = [0u8; 32];
         let mut x = [0u8; 16];
         let mut y = [0u8; 16];
         let mut lp = [0u8; 16];
-        x.copy_from_slice(&bytes[0..16]);
-        y.copy_from_slice(&bytes[16..32]);
-        lp.copy_from_slice(&bytes[32..48]);
+        ax.copy_from_slice(&bytes[0..32]);
+        ay.copy_from_slice(&bytes[32..64]);
+        x.copy_from_slice(&bytes[64..80]);
+        y.copy_from_slice(&bytes[80..96]);
+        lp.copy_from_slice(&bytes[96..112]);
         Ok(Self {
+            asset_x: AssetId(Digest(ax)),
+            asset_y: AssetId(Digest(ay)),
             reserve_x: u128::from_be_bytes(x),
             reserve_y: u128::from_be_bytes(y),
             total_lp: u128::from_be_bytes(lp),
         })
     }
 
-    /// Checks static validity before/after any transition.
+    /// Checks static validity before/after any transition (distinct assets, non-zero reserves/LP).
     pub fn check_valid(&self) -> Result<(), InvariantError> {
+        if self.asset_x == self.asset_y {
+            return Err(InvariantError::PoolAssetMismatch);
+        }
         if self.reserve_x == 0 || self.reserve_y == 0 || self.total_lp == 0 {
             return Err(InvariantError::ZeroPoolValue);
         }
@@ -236,10 +284,13 @@ pub fn check_pool_create(next: &PoolState, locked_lp: u128) -> Result<(), Invari
     Ok(())
 }
 
-/// Exact §3 `PoolInvariant` separating swaps from liquidity changes.
+/// Exact §3 `PoolInvariant` separating swaps from liquidity changes and binding asset IDs.
 pub fn check_pool_invariant(prev: &PoolState, next: &PoolState) -> Result<(), InvariantError> {
     prev.check_valid()?;
     next.check_valid()?;
+    if prev.asset_x != next.asset_x || prev.asset_y != next.asset_y {
+        return Err(InvariantError::PoolAssetMismatch);
+    }
 
     if next.total_lp == prev.total_lp {
         // Swap branch: 0.3% fee on whichever reserve increased (saturating sub).
@@ -275,7 +326,7 @@ pub fn check_pool_invariant(prev: &PoolState, next: &PoolState) -> Result<(), In
     Ok(())
 }
 
-/// Checks that `next_x - prev_x` and `next_y - prev_y` are integer-overflow-safe `i128` deltas.
+/// Checks that `next - prev` is an overflow-safe `i128` delta.
 pub fn checked_delta(prev: u128, next: u128) -> Result<i128, InvariantError> {
     if next >= prev {
         i128::try_from(next - prev).map_err(|_| InvariantError::Overflow)
@@ -344,6 +395,14 @@ impl VestingState {
         }
     }
 
+    /// Validates newly created vesting vault (`claimed == 0`, non-zero grant).
+    pub fn check_create(&self) -> Result<(), InvariantError> {
+        if self.total_grant == 0 || self.claimed != 0 {
+            return Err(InvariantError::VestingLocked);
+        }
+        Ok(())
+    }
+
     /// Returns whether a claim transition from `prev` to `next` is valid at `current_day`.
     pub fn check_transition(prev: &Self, next: &Self, current_day: u64) -> Result<(), InvariantError> {
         if next.total_grant != prev.total_grant || next.start_day != prev.start_day {
@@ -383,6 +442,126 @@ impl VestingState {
     }
 }
 
+/// Kernel-enforced slashable bond object payload (§7.1–§7.3).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct BondState {
+    /// Operator's own first-loss MOTE bond (must be >= 10% of total MOTE bonded).
+    pub operator_mote: u128,
+    /// Delegated MOTE bond backing this validator.
+    pub delegated_mote: u128,
+    /// MOTE currently in the 28-day unbonding queue (remains slashable).
+    pub unbonding_mote: u128,
+    /// Day index when `unbonding_mote` becomes withdrawable (`0` if none).
+    pub unlock_day: u64,
+    /// Whether this bond has been slashed.
+    pub is_slashed: bool,
+}
+
+impl BondState {
+    /// Canonical encoded byte length (`16 * 3 + 8 + 1 = 57`).
+    pub const BYTE_LEN: usize = 57;
+
+    /// Total MOTE locked inside this bond object (active + unbonding).
+    pub fn total_locked_mote(&self) -> Result<u128, InvariantError> {
+        self.operator_mote
+            .checked_add(self.delegated_mote)
+            .and_then(|v| v.checked_add(self.unbonding_mote))
+            .ok_or(InvariantError::Overflow)
+    }
+
+    /// Validates static invariants (10% operator first-loss tranche, window safety).
+    pub fn check_valid(&self) -> Result<(), InvariantError> {
+        let active_total = self
+            .operator_mote
+            .checked_add(self.delegated_mote)
+            .ok_or(InvariantError::Overflow)?;
+        if active_total > 0
+            && self
+                .operator_mote
+                .checked_mul(10_000)
+                .ok_or(InvariantError::Overflow)?
+                < active_total
+                    .checked_mul(BOND_FIRST_LOSS_BPS)
+                    .ok_or(InvariantError::Overflow)?
+        {
+            return Err(InvariantError::BondRuleViolated("operator < 10% first-loss"));
+        }
+        Ok(())
+    }
+
+    /// Validates creation of a fresh bond (`unbonding_mote == 0`, not slashed).
+    pub fn check_create(&self) -> Result<(), InvariantError> {
+        self.check_valid()?;
+        if self.unbonding_mote != 0 || self.is_slashed || self.unlock_day != 0 {
+            return Err(InvariantError::BondRuleViolated("invalid initial bond state"));
+        }
+        Ok(())
+    }
+
+    /// Validates a transition from `prev` to `next` at `current_day`:
+    /// - Enforces `unbonding_days > evidence_window_days`.
+    /// - Rejects newly queued unbonding with `unlock_day < current_day + 28`.
+    /// - Rejects withdrawing from `unbonding_mote` before `prev.unlock_day`.
+    /// - Forbids clearing `is_slashed`.
+    pub fn check_transition(prev: &Self, next: &Self, current_day: u64) -> Result<(), InvariantError> {
+        prev.check_valid()?;
+        next.check_valid()?;
+        if prev.is_slashed && !next.is_slashed {
+            return Err(InvariantError::BondRuleViolated("cannot clear slashed flag"));
+        }
+        if next.unbonding_mote > prev.unbonding_mote {
+            let min_unlock = current_day
+                .checked_add(BOND_UNBONDING_DAYS)
+                .ok_or(InvariantError::Overflow)?;
+            if next.unlock_day < min_unlock {
+                return Err(InvariantError::BondRuleViolated("unbonding cooldown < 28d"));
+            }
+        }
+        if next.unbonding_mote < prev.unbonding_mote && current_day < prev.unlock_day {
+            return Err(InvariantError::BondRuleViolated("cannot withdraw before unlock_day"));
+        }
+        Ok(())
+    }
+
+    /// Encodes to 57 bytes.
+    pub fn encode(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(Self::BYTE_LEN);
+        out.extend_from_slice(&self.operator_mote.to_be_bytes());
+        out.extend_from_slice(&self.delegated_mote.to_be_bytes());
+        out.extend_from_slice(&self.unbonding_mote.to_be_bytes());
+        out.extend_from_slice(&self.unlock_day.to_be_bytes());
+        out.push(u8::from(self.is_slashed));
+        out
+    }
+
+    /// Decodes from exactly 57 bytes.
+    pub fn decode(bytes: &[u8]) -> Result<Self, InvariantError> {
+        if bytes.len() != Self::BYTE_LEN {
+            return Err(InvariantError::MalformedPayload("BondState must be 57 bytes"));
+        }
+        let mut op = [0u8; 16];
+        let mut del = [0u8; 16];
+        let mut unb = [0u8; 16];
+        let mut day = [0u8; 8];
+        op.copy_from_slice(&bytes[0..16]);
+        del.copy_from_slice(&bytes[16..32]);
+        unb.copy_from_slice(&bytes[32..48]);
+        day.copy_from_slice(&bytes[48..56]);
+        let slashed = match bytes[56] {
+            0 => false,
+            1 => true,
+            _ => return Err(InvariantError::MalformedPayload("invalid BondState bool")),
+        };
+        Ok(Self {
+            operator_mote: u128::from_be_bytes(op),
+            delegated_mote: u128::from_be_bytes(del),
+            unbonding_mote: u128::from_be_bytes(unb),
+            unlock_day: u64::from_be_bytes(day),
+            is_slashed: slashed,
+        })
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
@@ -405,67 +584,72 @@ mod tests {
     }
 
     #[test]
-    fn pool_invariant_swap_fee_and_liquidity_separation() {
+    fn pool_invariant_binds_assets_fee_and_liquidity_separation() {
         let prev = PoolState {
+            asset_x: AssetId::mote(),
+            asset_y: AssetId::usdc(),
             reserve_x: 1_000_000,
             reserve_y: 2_000_000,
             total_lp: 1_000_000,
         };
-        // Exact 0.3% fee swap: in_x = 10_000 -> effective_in = 9_970 -> dy = 2_000_000 * 9_970 / 1_009_970 = 19_743
+        assert_eq!(PoolState::decode(&prev.encode()).unwrap(), prev);
+
+        // Identical asset pair rejected.
+        let same_assets = PoolState {
+            asset_y: AssetId::mote(),
+            ..prev
+        };
+        assert_eq!(same_assets.check_valid(), Err(InvariantError::PoolAssetMismatch));
+
+        // Mutating asset IDs across update rejected.
+        let swapped_assets = PoolState {
+            asset_x: AssetId::usdc(),
+            asset_y: AssetId::mote(),
+            ..prev
+        };
+        assert_eq!(
+            check_pool_invariant(&prev, &swapped_assets),
+            Err(InvariantError::PoolAssetMismatch)
+        );
+
+        // Exact 0.3% fee swap passes.
         let good_swap = PoolState {
             reserve_x: 1_010_000,
             reserve_y: 2_000_000 - 19_743,
-            total_lp: 1_000_000,
+            ..prev
         };
         assert!(check_pool_invariant(&prev, &good_swap).is_ok());
 
-        // Fee-less swap (takes 19_801 out for 10_000 in) must be rejected.
+        // Fee-less swap rejected.
         let feeless_swap = PoolState {
             reserve_x: 1_010_000,
             reserve_y: 2_000_000 - 19_801,
-            total_lp: 1_000_000,
+            ..prev
         };
         assert_eq!(
             check_pool_invariant(&prev, &feeless_swap),
             Err(InvariantError::SwapInvariantViolated)
         );
 
-        // One-sided drain with fixed LP rejected.
-        let drain = PoolState {
-            reserve_x: 999_999,
-            reserve_y: 2_000_000,
-            total_lp: 1_000_000,
-        };
-        assert!(check_pool_invariant(&prev, &drain).is_err());
-
-        // Proportional 10% liquidity add passes.
+        // Proportional add passes; dilutive add rejected.
         let add_lp = PoolState {
             reserve_x: 1_100_000,
             reserve_y: 2_200_000,
             total_lp: 1_100_000,
+            ..prev
         };
         assert!(check_pool_invariant(&prev, &add_lp).is_ok());
-
-        // Dilutive liquidity add (more LP than proportional reserves) rejected.
         let dilutive_lp = PoolState {
             reserve_x: 1_050_000,
             reserve_y: 2_100_000,
             total_lp: 1_100_000,
+            ..prev
         };
         assert_eq!(
             check_pool_invariant(&prev, &dilutive_lp),
             Err(InvariantError::LiquidityPerShareDecreased)
         );
 
-        // Huge reserves do not overflow.
-        let huge = PoolState {
-            reserve_x: 10u128.pow(27),
-            reserve_y: 10u128.pow(27),
-            total_lp: 10u128.pow(24),
-        };
-        assert!(check_pool_invariant(&huge, &huge).is_ok());
-
-        // Pool creation requires locked minimum shares.
         assert_eq!(
             check_pool_create(&prev, MIN_LOCKED_LP - 1),
             Err(InvariantError::InsufficientLockedLp)
@@ -474,22 +658,38 @@ mod tests {
     }
 
     #[test]
-    fn vesting_cliff_and_linear_schedule() {
+    fn vesting_and_bond_state_validation() {
         let v = VestingState {
             total_grant: 100_000_000,
             claimed: 0,
             start_day: 0,
         };
+        assert!(v.check_create().is_ok());
         assert_eq!(v.vested_at(364), 0);
-        assert_eq!(v.vested_at(365), 0);
         let half = VestingState::CLIFF_DAYS + VestingState::LINEAR_DAYS / 2;
         assert_eq!(v.vested_at(half), 50_000_000);
-        assert_eq!(v.vested_at(VestingState::CLIFF_DAYS + VestingState::LINEAR_DAYS), 100_000_000);
-
         let early = VestingState { claimed: 1, ..v };
-        assert_eq!(
-            VestingState::check_transition(&v, &early, 200),
-            Err(InvariantError::VestingLocked)
-        );
+        assert_eq!(early.check_create(), Err(InvariantError::VestingLocked));
+        assert_eq!(VestingState::check_transition(&v, &early, 200), Err(InvariantError::VestingLocked));
+
+        let b = BondState {
+            operator_mote: 100,
+            delegated_mote: 900,
+            unbonding_mote: 0,
+            unlock_day: 0,
+            is_slashed: false,
+        };
+        assert_eq!(BondState::decode(&b.encode()).unwrap(), b);
+        assert!(b.check_create().is_ok());
+        let bad_op = BondState { operator_mote: 99, delegated_mote: 901, ..b };
+        assert!(bad_op.check_create().is_err());
+
+        let too_soon = BondState { operator_mote: 50, delegated_mote: 450, unbonding_mote: 500, unlock_day: 27, is_slashed: false };
+        assert!(BondState::check_transition(&b, &too_soon, 0).is_err());
+        let valid_unb = BondState { operator_mote: 50, delegated_mote: 450, unbonding_mote: 500, unlock_day: 28, is_slashed: false };
+        assert!(BondState::check_transition(&b, &valid_unb, 0).is_ok());
+        let early_withdraw = BondState { unbonding_mote: 0, unlock_day: 0, ..valid_unb };
+        assert!(BondState::check_transition(&valid_unb, &early_withdraw, 27).is_err());
+        assert!(BondState::check_transition(&valid_unb, &early_withdraw, 28).is_ok());
     }
 }

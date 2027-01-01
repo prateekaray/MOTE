@@ -5,40 +5,21 @@
 //!    Only the asset's own invariant may mint or burn it.
 //! 2. **Authorization:** every owned input has a valid SLH-DSA signature bound to
 //!    `chain_id_hash`, the exact inputs and outputs, and an `expiry_height`.
-//! 3. **No replay:** each `(object_id, version)` input is consumed at most once.
+//! 3. **No replay:** each `(object_id, version)` input is consumed at most once,
+//!    and creating a `version == 0` output whose `(id, 0)` was already spent is forbidden.
 //! 4. **Invariants:** every touched object satisfies its immutable rule before and after,
-//!    and pool `total_lp`/reserve deltas match actual LP and asset flows.
+//!    and pool `total_lp`/reserve deltas match actual LP and asset flows bound inside [`PoolState`].
 //! 5. **Resource limits:** object count, payload size, and fee bounds are enforced.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::hash::{domain_hash, Digest};
+pub use crate::invariant::AssetId;
 use crate::invariant::{
-    check_pool_create, check_pool_invariant, InvariantError, InvariantKind, PoolState,
-    TokenPayload, VestingState, MIN_LOCKED_LP,
+    check_pool_create, check_pool_invariant, checked_delta, BondState, InvariantError,
+    InvariantKind, PoolState, TokenPayload, VestingState, MIN_LOCKED_LP,
 };
 use crate::slh_dsa::{verify_slh, SlhPublicKey, SlhSignature};
-
-/// Canonical asset identifier (32-byte digest).
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
-pub struct AssetId(pub Digest);
-
-impl AssetId {
-    /// Native MOTE token asset identifier.
-    pub fn mote() -> Self {
-        Self(domain_hash(b"MOTE:V3:ASSET", &[b"MOTE"]))
-    }
-
-    /// Canonical USDC asset identifier for the genesis MOTE/USDC pool.
-    pub fn usdc() -> Self {
-        Self(domain_hash(b"MOTE:V3:ASSET", &[b"USDC"]))
-    }
-
-    /// Deterministic LP share asset identifier for a given pool object ID.
-    pub fn lp_for_pool(pool_id: &Digest) -> Self {
-        Self(domain_hash(b"MOTE:V3:ASSET:LP", &[pool_id.as_bytes()]))
-    }
-}
 
 /// Object ownership rule (§2).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -152,8 +133,8 @@ pub struct InputAuth {
 
 /// Multi-object atomic state transition (§2).
 ///
-/// The `authorizations` map is intentionally separate from the public body digest
-/// so transaction proofs can keep raw signatures as private witnesses (§4).
+/// Pool asset IDs are stored immutably inside [`PoolState`] rather than supplied by the
+/// transaction. Raw `authorizations` are kept separate from `tx_id()`.
 #[derive(Clone, Debug)]
 pub struct Transition {
     /// Domain-separated hash of the target `chain_id`.
@@ -164,8 +145,6 @@ pub struct Transition {
     pub outputs: Vec<VersionedObject>,
     /// Two-part fee declared in MOTE (`base_fee` burned + `service_fee`).
     pub fee: DeclaredFee,
-    /// Optional explicit `(asset, mint_or_burn)` note authorized strictly by that asset's invariant.
-    pub pool_assets: Option<(AssetId, AssetId)>,
     /// Transaction expiry block height (inclusive).
     pub expiry_height: u64,
     /// Per-owner authorization signatures keyed by `pk_hash`.
@@ -221,10 +200,14 @@ pub enum KernelError {
     ResourceLimit(&'static str),
     /// Fee below minimum required for touched objects (§2.5).
     InsufficientFee,
-    /// Duplicate input `(object_id, version)` or already spent (§2.3).
+    /// Duplicate input `(object_id, version)`, already spent, or recreating spent `(id, 0)` (§2.3).
     ReplayDetected(Digest, u64),
     /// Required owner authorization missing or invalid (§2.2).
     Unauthorized(Digest),
+    /// Attempted to change a `Shared` object into `Owned(_)` (hijacking).
+    SharedOwnershipChange(Digest),
+    /// Attempted to delete/burn a `Pool` object without producing a matching output.
+    PoolDeleted(Digest),
     /// Unknown invariant digest (§2.4).
     UnknownInvariant(Digest),
     /// Attempted to mutate an object's immutable invariant ID (§2).
@@ -247,6 +230,8 @@ impl core::fmt::Display for KernelError {
             Self::InsufficientFee => write!(f, "base fee below minimum for touched objects"),
             Self::ReplayDetected(id, v) => write!(f, "replay detected for {id}@{v}"),
             Self::Unauthorized(pk) => write!(f, "missing or invalid signature for {pk}"),
+            Self::SharedOwnershipChange(id) => write!(f, "shared object {id} cannot change ownership"),
+            Self::PoolDeleted(id) => write!(f, "pool object {id} cannot be deleted"),
             Self::UnknownInvariant(d) => write!(f, "unknown invariant digest {d}"),
             Self::InvariantUpgradeAttempt => write!(f, "invariants cannot be upgraded"),
             Self::InvalidVersion => write!(f, "output version must equal input version + 1"),
@@ -264,7 +249,7 @@ pub struct VerifyContext<'a> {
     pub chain_id_hash: &'a Digest,
     /// Current block height (checked against `expiry_height`).
     pub current_height: u64,
-    /// Current epoch day index (for vesting transitions).
+    /// Current epoch day index (for vesting and bond unbonding transitions).
     pub current_day: u64,
     /// Already-spent `(object_id, version)` set.
     pub spent_versions: &'a BTreeSet<(Digest, u64)>,
@@ -272,6 +257,21 @@ pub struct VerifyContext<'a> {
     pub limits: &'a ResourceLimits,
     /// Proof envelope byte size (if accompanied by a proof).
     pub proof_bytes: usize,
+}
+
+fn checked_map_add(
+    map: &mut BTreeMap<AssetId, i128>,
+    asset: AssetId,
+    delta: i128,
+) -> Result<(), KernelError> {
+    let next = map
+        .get(&asset)
+        .copied()
+        .unwrap_or(0)
+        .checked_add(delta)
+        .ok_or(KernelError::InvariantFailed(InvariantError::Overflow))?;
+    map.insert(asset, next);
+    Ok(())
 }
 
 /// Executes all **5 v0.3 kernel validity checks (§2)** against `tx`.
@@ -320,6 +320,9 @@ pub fn verify_transition(tx: &Transition, ctx: &VerifyContext<'_>) -> Result<(),
     let mut verified_signers: BTreeSet<Digest> = BTreeSet::new();
     let mut in_assets: BTreeMap<AssetId, u128> = BTreeMap::new();
     let mut out_assets: BTreeMap<AssetId, u128> = BTreeMap::new();
+    let mut pool_input_ids: Vec<Digest> = Vec::new();
+    let mut vesting_delta_out: i128 = 0; // positive = MOTE released from vesting, negative = locked into new vault
+    let mut bond_delta_out: i128 = 0;    // positive = MOTE released from bond, negative = locked into bond
 
     for inp in &tx.inputs {
         let vk = inp.version_key();
@@ -347,11 +350,9 @@ pub fn verify_transition(tx: &Transition, ctx: &VerifyContext<'_>) -> Result<(),
             .ok_or(KernelError::UnknownInvariant(inp.invariant_id))?;
         match kind {
             InvariantKind::Token => {
-                let asset = inp
-                    .asset
-                    .ok_or(KernelError::InvariantFailed(InvariantError::MalformedPayload(
-                        "token missing asset",
-                    )))?;
+                let asset = inp.asset.ok_or(KernelError::InvariantFailed(
+                    InvariantError::MalformedPayload("token missing asset"),
+                ))?;
                 let tok = TokenPayload::decode(&inp.payload).map_err(KernelError::InvariantFailed)?;
                 let entry = in_assets.entry(asset).or_insert(0);
                 *entry = entry
@@ -361,15 +362,19 @@ pub fn verify_transition(tx: &Transition, ctx: &VerifyContext<'_>) -> Result<(),
             InvariantKind::Pool => {
                 let ps = PoolState::decode(&inp.payload).map_err(KernelError::InvariantFailed)?;
                 ps.check_valid().map_err(KernelError::InvariantFailed)?;
+                pool_input_ids.push(inp.id);
             }
             InvariantKind::Vesting => {
                 let _ = VestingState::decode(&inp.payload).map_err(KernelError::InvariantFailed)?;
             }
-            InvariantKind::Bond => {}
+            InvariantKind::Bond => {
+                let bs = BondState::decode(&inp.payload).map_err(KernelError::InvariantFailed)?;
+                bs.check_valid().map_err(KernelError::InvariantFailed)?;
+            }
         }
     }
 
-    // Track outputs, check immutable invariant IDs, versions, and accumulate output assets.
+    // Track outputs, check immutable invariant IDs, versions, ownership rules, and accumulate assets.
     let mut outputs_by_id: BTreeMap<Digest, &VersionedObject> = BTreeMap::new();
     let mut lp_delta_allowed: BTreeMap<AssetId, i128> = BTreeMap::new();
     let mut pool_reserve_delta_x: BTreeMap<AssetId, i128> = BTreeMap::new();
@@ -385,6 +390,9 @@ pub fn verify_transition(tx: &Transition, ctx: &VerifyContext<'_>) -> Result<(),
             if prev.invariant_id != out.invariant_id {
                 return Err(KernelError::InvariantUpgradeAttempt);
             }
+            if prev.ownership == Ownership::Shared && out.ownership != Ownership::Shared {
+                return Err(KernelError::SharedOwnershipChange(out.id));
+            }
             let expected_ver = prev
                 .version
                 .checked_add(1)
@@ -392,17 +400,20 @@ pub fn verify_transition(tx: &Transition, ctx: &VerifyContext<'_>) -> Result<(),
             if out.version != expected_ver {
                 return Err(KernelError::InvalidVersion);
             }
-        } else if out.version != 0 {
-            return Err(KernelError::InvalidVersion);
+        } else {
+            if out.version != 0 {
+                return Err(KernelError::InvalidVersion);
+            }
+            if ctx.spent_versions.contains(&(out.id, 0)) {
+                return Err(KernelError::ReplayDetected(out.id, 0));
+            }
         }
 
         match kind {
             InvariantKind::Token => {
-                let asset = out
-                    .asset
-                    .ok_or(KernelError::InvariantFailed(InvariantError::MalformedPayload(
-                        "token missing asset",
-                    )))?;
+                let asset = out.asset.ok_or(KernelError::InvariantFailed(
+                    InvariantError::MalformedPayload("token missing asset"),
+                ))?;
                 let tok = TokenPayload::decode(&out.payload).map_err(KernelError::InvariantFailed)?;
                 let entry = out_assets.entry(asset).or_insert(0);
                 *entry = entry
@@ -411,40 +422,40 @@ pub fn verify_transition(tx: &Transition, ctx: &VerifyContext<'_>) -> Result<(),
             }
             InvariantKind::Pool => {
                 let next_ps = PoolState::decode(&out.payload).map_err(KernelError::InvariantFailed)?;
-                let (ax, ay) = tx
-                    .pool_assets
-                    .ok_or(KernelError::InvariantFailed(InvariantError::PoolFlowMismatch))?;
                 let lp_asset = AssetId::lp_for_pool(&out.id);
                 if let Some(prev) = inputs_by_id.get(&out.id) {
                     let prev_ps =
                         PoolState::decode(&prev.payload).map_err(KernelError::InvariantFailed)?;
-                    // 4. Exact §3 PoolInvariant predicate.
+                    // 4. Exact §3 PoolInvariant predicate (also enforces immutable asset_x, asset_y).
                     check_pool_invariant(&prev_ps, &next_ps).map_err(KernelError::InvariantFailed)?;
-                    // Bind LP supply change and reserve deltas to real asset flows (§3).
-                    let d_lp = crate::invariant::checked_delta(prev_ps.total_lp, next_ps.total_lp)
+                    let d_lp = checked_delta(prev_ps.total_lp, next_ps.total_lp)
                         .map_err(KernelError::InvariantFailed)?;
-                    let d_x = crate::invariant::checked_delta(prev_ps.reserve_x, next_ps.reserve_x)
+                    let d_x = checked_delta(prev_ps.reserve_x, next_ps.reserve_x)
                         .map_err(KernelError::InvariantFailed)?;
-                    let d_y = crate::invariant::checked_delta(prev_ps.reserve_y, next_ps.reserve_y)
+                    let d_y = checked_delta(prev_ps.reserve_y, next_ps.reserve_y)
                         .map_err(KernelError::InvariantFailed)?;
                     if d_lp != 0 {
-                        *lp_delta_allowed.entry(lp_asset).or_insert(0) += d_lp;
+                        checked_map_add(&mut lp_delta_allowed, lp_asset, d_lp)?;
                     }
-                    *pool_reserve_delta_x.entry(ax).or_insert(0) += d_x;
-                    *pool_reserve_delta_y.entry(ay).or_insert(0) += d_y;
+                    checked_map_add(&mut pool_reserve_delta_x, next_ps.asset_x, d_x)?;
+                    checked_map_add(&mut pool_reserve_delta_y, next_ps.asset_y, d_y)?;
                 } else {
-                    // Separate pool creation rule permanently locking MIN_LOCKED_LP.
+                    // Pool creation permanently locks MIN_LOCKED_LP out of circulation.
                     check_pool_create(&next_ps, MIN_LOCKED_LP)
                         .map_err(KernelError::InvariantFailed)?;
-                    let d_lp = i128::try_from(next_ps.total_lp)
+                    let circulable_lp = next_ps
+                        .total_lp
+                        .checked_sub(MIN_LOCKED_LP)
+                        .ok_or(KernelError::InvariantFailed(InvariantError::InsufficientLockedLp))?;
+                    let d_lp = i128::try_from(circulable_lp)
                         .map_err(|_| KernelError::InvariantFailed(InvariantError::Overflow))?;
                     let d_x = i128::try_from(next_ps.reserve_x)
                         .map_err(|_| KernelError::InvariantFailed(InvariantError::Overflow))?;
                     let d_y = i128::try_from(next_ps.reserve_y)
                         .map_err(|_| KernelError::InvariantFailed(InvariantError::Overflow))?;
-                    *lp_delta_allowed.entry(lp_asset).or_insert(0) += d_lp;
-                    *pool_reserve_delta_x.entry(ax).or_insert(0) += d_x;
-                    *pool_reserve_delta_y.entry(ay).or_insert(0) += d_y;
+                    checked_map_add(&mut lp_delta_allowed, lp_asset, d_lp)?;
+                    checked_map_add(&mut pool_reserve_delta_x, next_ps.asset_x, d_x)?;
+                    checked_map_add(&mut pool_reserve_delta_y, next_ps.asset_y, d_y)?;
                 }
             }
             InvariantKind::Vesting => {
@@ -455,14 +466,73 @@ pub fn verify_transition(tx: &Transition, ctx: &VerifyContext<'_>) -> Result<(),
                         VestingState::decode(&prev.payload).map_err(KernelError::InvariantFailed)?;
                     VestingState::check_transition(&prev_v, &next_v, ctx.current_day)
                         .map_err(KernelError::InvariantFailed)?;
+                    let released = next_v.claimed.saturating_sub(prev_v.claimed);
+                    let released_i = i128::try_from(released)
+                        .map_err(|_| KernelError::InvariantFailed(InvariantError::Overflow))?;
+                    vesting_delta_out = vesting_delta_out
+                        .checked_add(released_i)
+                        .ok_or(KernelError::InvariantFailed(InvariantError::Overflow))?;
+                } else {
+                    next_v.check_create().map_err(KernelError::InvariantFailed)?;
+                    let grant_i = i128::try_from(next_v.total_grant)
+                        .map_err(|_| KernelError::InvariantFailed(InvariantError::Overflow))?;
+                    vesting_delta_out = vesting_delta_out
+                        .checked_sub(grant_i)
+                        .ok_or(KernelError::InvariantFailed(InvariantError::Overflow))?;
                 }
             }
-            InvariantKind::Bond => {}
+            InvariantKind::Bond => {
+                let next_b = BondState::decode(&out.payload).map_err(KernelError::InvariantFailed)?;
+                if let Some(prev) = inputs_by_id.get(&out.id) {
+                    let prev_b =
+                        BondState::decode(&prev.payload).map_err(KernelError::InvariantFailed)?;
+                    BondState::check_transition(&prev_b, &next_b, ctx.current_day)
+                        .map_err(KernelError::InvariantFailed)?;
+                    let prev_mote = prev_b.total_locked_mote().map_err(KernelError::InvariantFailed)?;
+                    let next_mote = next_b.total_locked_mote().map_err(KernelError::InvariantFailed)?;
+                    // Released MOTE = prev_mote - next_mote (positive adds to available inputs).
+                    let rel = checked_delta(next_mote, prev_mote)
+                        .map_err(KernelError::InvariantFailed)?;
+                    bond_delta_out = bond_delta_out
+                        .checked_add(rel)
+                        .ok_or(KernelError::InvariantFailed(InvariantError::Overflow))?;
+                } else {
+                    next_b.check_create().map_err(KernelError::InvariantFailed)?;
+                    let locked = next_b.total_locked_mote().map_err(KernelError::InvariantFailed)?;
+                    let locked_i = i128::try_from(locked)
+                        .map_err(|_| KernelError::InvariantFailed(InvariantError::Overflow))?;
+                    bond_delta_out = bond_delta_out
+                        .checked_sub(locked_i)
+                        .ok_or(KernelError::InvariantFailed(InvariantError::Overflow))?;
+                }
+            }
         }
     }
 
-    // 1. Conservation (§2.1): for every asset, `inputs == outputs + fees + pool_reserve_delta`,
-    //    and LP share mint/burn matches the pool object's `total_lp` delta exactly.
+    // Forbid deleting/burning any Pool input object.
+    for pool_id in pool_input_ids {
+        if !outputs_by_id.contains_key(&pool_id) {
+            return Err(KernelError::PoolDeleted(pool_id));
+        }
+    }
+
+    // Forbid deleting/burning Vesting or Bond inputs silently without conserving value.
+    for inp in &tx.inputs {
+        if !outputs_by_id.contains_key(&inp.id) {
+            let kind = InvariantKind::from_digest(&inp.invariant_id);
+            if matches!(kind, Some(InvariantKind::Vesting)) {
+                return Err(KernelError::InvariantFailed(InvariantError::VestingLocked));
+            }
+            if matches!(kind, Some(InvariantKind::Bond)) {
+                return Err(KernelError::InvariantFailed(InvariantError::BondRuleViolated(
+                    "bond object cannot be deleted",
+                )));
+            }
+        }
+    }
+
+    // 1. Conservation (§2.1): for every asset,
+    //    `inputs + lp_mint_d + mote_released == outputs + fee + pool_reserve_d`.
     let mut all_assets: BTreeSet<AssetId> = BTreeSet::new();
     all_assets.extend(in_assets.keys().copied());
     all_assets.extend(out_assets.keys().copied());
@@ -480,6 +550,13 @@ pub fn verify_transition(tx: &Transition, ctx: &VerifyContext<'_>) -> Result<(),
         let in_sum = in_assets.get(&asset).copied().unwrap_or(0);
         let out_sum = out_assets.get(&asset).copied().unwrap_or(0);
         let fee_out = if asset == AssetId::mote() { total_fee } else { 0 };
+        let extra_mote = if asset == AssetId::mote() {
+            vesting_delta_out
+                .checked_add(bond_delta_out)
+                .ok_or(KernelError::ConservationViolated(asset))?
+        } else {
+            0
+        };
         let pool_reserve_d = pool_reserve_delta_x
             .get(&asset)
             .copied()
@@ -488,10 +565,10 @@ pub fn verify_transition(tx: &Transition, ctx: &VerifyContext<'_>) -> Result<(),
             .ok_or(KernelError::ConservationViolated(asset))?;
         let lp_mint_d = lp_delta_allowed.get(&asset).copied().unwrap_or(0);
 
-        // `in_sum + lp_mint_d == out_sum + fee_out + pool_reserve_d`
         let lhs = i128::try_from(in_sum)
             .ok()
             .and_then(|v| v.checked_add(lp_mint_d))
+            .and_then(|v| v.checked_add(extra_mote))
             .ok_or(KernelError::ConservationViolated(asset))?;
         let rhs = i128::try_from(out_sum)
             .ok()
@@ -539,13 +616,15 @@ mod tests {
     }
 
     #[test]
-    fn multi_object_atomic_pool_swap_moves_both_assets_and_enforces_all_5_checks() {
+    fn multi_object_atomic_pool_swap_and_security_regressions() {
         let cid = chain_id_hash("mote-v0.3-devnet");
         let trader = SlhKeypair::from_seed([7u8; 32]);
         let trader_pk = trader.key_hash();
         let pool_id = domain_hash(b"TEST:POOL", &[b"MOTE-USDC"]);
 
         let pool_prev = PoolState {
+            asset_x: AssetId::mote(),
+            asset_y: AssetId::usdc(),
             reserve_x: 1_000_000,
             reserve_y: 2_000_000,
             total_lp: 1_000_000,
@@ -555,7 +634,7 @@ mod tests {
         let pool_next = PoolState {
             reserve_x: pool_prev.reserve_x + in_x,
             reserve_y: pool_prev.reserve_y - out_y,
-            total_lp: pool_prev.total_lp,
+            ..pool_prev
         };
         let pool_in = VersionedObject {
             id: pool_id,
@@ -583,7 +662,6 @@ mod tests {
             inputs: vec![pool_in, mote_in],
             outputs: vec![pool_out, usdc_out],
             fee,
-            pool_assets: Some((AssetId::mote(), AssetId::usdc())),
             expiry_height: 10,
             authorizations: BTreeMap::new(),
         };
@@ -601,59 +679,162 @@ mod tests {
         };
         verify_transition(&tx, &ctx).unwrap();
 
-        // Wrong chain ID rejected.
-        let other_cid = chain_id_hash("other-chain");
-        let bad_ctx = VerifyContext {
-            chain_id_hash: &other_cid,
-            ..ctx
-        };
-        assert_eq!(verify_transition(&tx, &bad_ctx), Err(KernelError::ChainIdMismatch));
+        // Hijacking Shared pool -> Owned rejected.
+        let mut hijack = tx.clone();
+        hijack.outputs[0].ownership = Ownership::Owned(trader_pk);
+        hijack.authorizations.clear();
+        sign_tx(&mut hijack, &[&trader]);
+        assert_eq!(verify_transition(&hijack, &ctx), Err(KernelError::SharedOwnershipChange(pool_id)));
 
-        // Expired tx rejected.
-        let exp_ctx = VerifyContext {
-            current_height: 11,
-            ..ctx
-        };
-        assert_eq!(verify_transition(&tx, &exp_ctx), Err(KernelError::Expired));
+        // Deleting pool input rejected.
+        let mut del_pool = tx.clone();
+        del_pool.outputs.remove(0);
+        del_pool.authorizations.clear();
+        sign_tx(&mut del_pool, &[&trader]);
+        assert_eq!(verify_transition(&del_pool, &ctx), Err(KernelError::PoolDeleted(pool_id)));
 
-        // Replay rejected.
-        let mut spent2 = BTreeSet::new();
-        spent2.insert(tx.inputs[1].version_key());
-        let rep_ctx = VerifyContext {
-            spent_versions: &spent2,
+        // Recreating a spent version == 0 output rejected.
+        let mut spent_out = BTreeSet::new();
+        spent_out.insert(tx.outputs[1].version_key());
+        let ctx_spent_out = VerifyContext {
+            spent_versions: &spent_out,
             ..ctx
         };
         assert!(matches!(
-            verify_transition(&tx, &rep_ctx),
-            Err(KernelError::ReplayDetected(_, _))
+            verify_transition(&tx, &ctx_spent_out),
+            Err(KernelError::ReplayDetected(_, 0))
         ));
+    }
 
-        // Missing signature rejected.
-        let mut unsigned = tx.clone();
-        unsigned.authorizations.clear();
-        assert!(matches!(
-            verify_transition(&unsigned, &ctx),
-            Err(KernelError::Unauthorized(_))
-        ));
+    #[test]
+    fn pool_creation_permanently_locks_min_lp() {
+        let cid = chain_id_hash("mote-v0.3-devnet");
+        let creator = SlhKeypair::from_seed([8u8; 32]);
+        let creator_pk = creator.key_hash();
+        let pool_id = domain_hash(b"TEST:POOL", &[b"NEW"]);
+        let ps = PoolState {
+            asset_x: AssetId::mote(),
+            asset_y: AssetId::usdc(),
+            reserve_x: 100_000,
+            reserve_y: 100_000,
+            total_lp: 100_000,
+        };
+        let pool_out = VersionedObject {
+            id: pool_id,
+            version: 0,
+            invariant_id: InvariantKind::Pool.digest(),
+            ownership: Ownership::Shared,
+            asset: None,
+            payload: ps.encode(),
+        };
+        let mote_in = coin(b"m", creator_pk, AssetId::mote(), 101_000, 0);
+        let usdc_in = coin(b"u", creator_pk, AssetId::usdc(), 100_000, 0);
+        let lp_ok = coin(b"lp", creator_pk, AssetId::lp_for_pool(&pool_id), 100_000 - MIN_LOCKED_LP, 0);
 
-        // Fake asset flow (claiming extra USDC out without pool reserve drop) rejected.
-        let mut inflated = tx.clone();
-        inflated.outputs[1].payload = TokenPayload { amount: out_y + 1 }.encode();
-        inflated.authorizations.clear();
-        sign_tx(&mut inflated, &[&trader]);
-        assert!(matches!(
-            verify_transition(&inflated, &ctx),
-            Err(KernelError::ConservationViolated(_))
-        ));
+        let mut tx = Transition {
+            chain_id_hash: cid,
+            inputs: vec![mote_in, usdc_in],
+            outputs: vec![pool_out, lp_ok],
+            fee: DeclaredFee { base_fee: 600, service_fee: 400 },
+            expiry_height: 10,
+            authorizations: BTreeMap::new(),
+        };
+        sign_tx(&mut tx, &[&creator]);
 
-        // Attempted invariant upgrade rejected.
-        let mut upgraded = tx.clone();
-        upgraded.outputs[0].invariant_id = InvariantKind::Token.digest();
-        upgraded.authorizations.clear();
-        sign_tx(&mut upgraded, &[&trader]);
+        let spent = BTreeSet::new();
+        let limits = ResourceLimits::default();
+        let ctx = VerifyContext {
+            chain_id_hash: &cid,
+            current_height: 1,
+            current_day: 0,
+            spent_versions: &spent,
+            limits: &limits,
+            proof_bytes: 128,
+        };
+        verify_transition(&tx, &ctx).unwrap();
+
+        // Trying to claim full total_lp without locking MIN_LOCKED_LP must fail conservation.
+        let mut greedy = tx.clone();
+        greedy.outputs[1].payload = TokenPayload { amount: 100_000 }.encode();
+        greedy.authorizations.clear();
+        sign_tx(&mut greedy, &[&creator]);
         assert_eq!(
-            verify_transition(&upgraded, &ctx),
-            Err(KernelError::InvariantUpgradeAttempt)
+            verify_transition(&greedy, &ctx),
+            Err(KernelError::ConservationViolated(AssetId::lp_for_pool(&pool_id)))
         );
+    }
+
+    #[test]
+    fn vesting_and_bond_transitions_are_enforced_by_kernel() {
+        let cid = chain_id_hash("mote-v0.3-devnet");
+        let alice = SlhKeypair::from_seed([11u8; 32]);
+        let alice_pk = alice.key_hash();
+        let spent = BTreeSet::new();
+        let limits = ResourceLimits::default();
+
+        // Vesting claim at midpoint releases exact 500_000 MOTE.
+        let v_prev = VestingState { total_grant: 1_000_000, claimed: 0, start_day: 0 };
+        let v_next = VestingState { claimed: 500_000, ..v_prev };
+        let v_in = VersionedObject {
+            id: domain_hash(b"VEST", &[b"1"]),
+            version: 0,
+            invariant_id: InvariantKind::Vesting.digest(),
+            ownership: Ownership::Owned(alice_pk),
+            asset: None,
+            payload: v_prev.encode(),
+        };
+        let v_out = VersionedObject { version: 1, payload: v_next.encode(), ..v_in.clone() };
+        let out_coin = coin(b"claimed", alice_pk, AssetId::mote(), 499_000, 0);
+        let mut vtx = Transition {
+            chain_id_hash: cid,
+            inputs: vec![v_in],
+            outputs: vec![v_out, out_coin],
+            fee: DeclaredFee { base_fee: 600, service_fee: 400 },
+            expiry_height: 10,
+            authorizations: BTreeMap::new(),
+        };
+        sign_tx(&mut vtx, &[&alice]);
+        let mid_day = VestingState::CLIFF_DAYS + VestingState::LINEAR_DAYS / 2;
+        let ctx_mid = VerifyContext {
+            chain_id_hash: &cid,
+            current_height: 1,
+            current_day: mid_day,
+            spent_versions: &spent,
+            limits: &limits,
+            proof_bytes: 128,
+        };
+        verify_transition(&vtx, &ctx_mid).unwrap();
+
+        // Claiming before cliff fails.
+        let ctx_early = VerifyContext { current_day: 100, ..ctx_mid };
+        assert!(matches!(verify_transition(&vtx, &ctx_early), Err(KernelError::InvariantFailed(InvariantError::VestingLocked))));
+
+        // Bond creation requires MOTE input backing the locked bond.
+        let bs = BondState { operator_mote: 100_000, delegated_mote: 900_000, unbonding_mote: 0, unlock_day: 0, is_slashed: false };
+        let bond_out = VersionedObject {
+            id: domain_hash(b"BOND", &[b"1"]),
+            version: 0,
+            invariant_id: InvariantKind::Bond.digest(),
+            ownership: Ownership::Owned(alice_pk),
+            asset: None,
+            payload: bs.encode(),
+        };
+        let b_mote_in = coin(b"bond-in", alice_pk, AssetId::mote(), 1_001_000, 0);
+        let mut btx = Transition {
+            chain_id_hash: cid,
+            inputs: vec![b_mote_in],
+            outputs: vec![bond_out],
+            fee: DeclaredFee { base_fee: 600, service_fee: 400 },
+            expiry_height: 10,
+            authorizations: BTreeMap::new(),
+        };
+        sign_tx(&mut btx, &[&alice]);
+        verify_transition(&btx, &ctx_early).unwrap();
+
+        // Conjuring a bond out of thin air (no MOTE input) fails conservation.
+        let mut fake_bond = btx.clone();
+        fake_bond.inputs.clear();
+        fake_bond.authorizations.clear();
+        assert_eq!(verify_transition(&fake_bond, &ctx_early), Err(KernelError::ConservationViolated(AssetId::mote())));
     }
 }

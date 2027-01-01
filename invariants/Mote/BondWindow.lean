@@ -18,9 +18,10 @@ theorem unbonding_exceeds_evidence_window :
 def LpWeightAllowed (lpWeight totalWeight : Nat) : Prop :=
   lpWeight * MaxLpWeightDen ≤ totalWeight * MaxLpWeightNum
 
-/-- Operator must post at least 10% first-loss capital of delegated backing. -/
-def OperatorTrancheValid (operatorBond delegatedTotal : Nat) : Prop :=
-  operatorBond * 10000 ≥ delegatedTotal * OperatorFirstLossBps
+/-- Operator must post at least 10% first-loss capital of total bonded weight
+    (`totalBond = operator_mote + delegated_mote + lp_mote_equivalent`). -/
+def OperatorTrancheValid (operatorBond totalBond : Nat) : Prop :=
+  operatorBond * 10000 ≥ totalBond * OperatorFirstLossBps
 
 /-- Correlated equivocation penalty numerator out of `denom`: min(denom, 3 * equivWeight). -/
 def equivocationSlash (bond equivWeight totalWeight : Nat) : Nat :=

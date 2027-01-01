@@ -12,11 +12,14 @@
 use crate::hash::{domain_hash, Digest};
 use crate::slh_dsa::{verify_slh, SlhPublicKey, SlhSignature};
 
-/// Modular proof backend trait so a production hash-based STARK/FRI prover can replace
-/// [`ResearchHashProof`] without altering kernel or consensus interfaces.
+/// Modular proof backend trait using an associated `Proof` type so a production
+/// hash-based STARK/FRI prover can replace [`ResearchHashProof`] cleanly.
 pub trait ProofBackend {
+    /// Concrete proof representation verified by this backend.
+    type Proof;
+
     /// Verifies a transition or folded chain proof envelope against its public statement digest.
-    fn verify_proof(&self, statement: &Digest, proof: &ResearchHashProof) -> Result<(), ProofError>;
+    fn verify_proof(&self, statement: &Digest, proof: &Self::Proof) -> Result<(), ProofError>;
 }
 
 /// Errors produced during proof or light-client verification.
@@ -91,7 +94,9 @@ impl ResearchHashProof {
 pub struct ResearchHashBackend;
 
 impl ProofBackend for ResearchHashBackend {
-    fn verify_proof(&self, statement: &Digest, proof: &ResearchHashProof) -> Result<(), ProofError> {
+    type Proof = ResearchHashProof;
+
+    fn verify_proof(&self, statement: &Digest, proof: &Self::Proof) -> Result<(), ProofError> {
         if &proof.statement != statement {
             return Err(ProofError::InvalidProof);
         }
@@ -124,10 +129,17 @@ pub struct CommitteeMember {
     pub weight: u128,
 }
 
-/// Canonical root digest over a sorted committee snapshot.
+/// Sums committee weights safely without overflowing `u128`.
+pub fn checked_total_weight(committee: &[CommitteeMember]) -> Option<u128> {
+    committee.iter().try_fold(0u128, |acc, m| acc.checked_add(m.weight))
+}
+
+/// Canonical order-independent root digest over a committee snapshot (sorted by `id`).
 pub fn committee_root(committee: &[CommitteeMember]) -> Digest {
-    let mut parts: Vec<Vec<u8>> = Vec::with_capacity(committee.len());
-    for m in committee {
+    let mut sorted: Vec<&CommitteeMember> = committee.iter().collect();
+    sorted.sort_by_key(|m| m.id);
+    let mut parts: Vec<Vec<u8>> = Vec::with_capacity(sorted.len());
+    for m in sorted {
         let mut buf = Vec::with_capacity(80);
         buf.extend_from_slice(m.id.as_bytes());
         buf.extend_from_slice(&m.public_key.to_bytes());
@@ -213,7 +225,8 @@ impl FinalityCert {
         if self.committee_root != actual_root {
             return Err(ProofError::InsufficientQuorum);
         }
-        let actual_total: u128 = committee.iter().map(|m| m.weight).sum();
+        let actual_total =
+            checked_total_weight(committee).ok_or(ProofError::InsufficientQuorum)?;
         if actual_total == 0 || actual_total != self.total_weight {
             return Err(ProofError::InsufficientQuorum);
         }
@@ -237,12 +250,13 @@ impl FinalityCert {
                 .ok_or(ProofError::InvalidVote(*vid))?;
             verify_slh(&member.public_key, msg.as_bytes(), sig)
                 .map_err(|_| ProofError::InvalidVote(*vid))?;
-            signed = signed.saturating_add(member.weight);
+            signed = signed
+                .checked_add(member.weight)
+                .ok_or(ProofError::InsufficientQuorum)?;
         }
         if signed != self.signed_weight {
             return Err(ProofError::InsufficientQuorum);
         }
-        // Strict > 2/3 quorum: signed * 3 > total * 2 (via u128 -> widening safe helper).
         if !gt_two_thirds(signed, actual_total) {
             return Err(ProofError::InsufficientQuorum);
         }
@@ -263,7 +277,7 @@ pub fn gt_two_thirds(signed: u128, total: u128) -> bool {
 
 /// Compact recursive-style chain proof envelope pairing state transition validity with header metadata.
 #[derive(Clone, Debug)]
-pub struct ChainProof {
+pub struct ChainProof<P = ResearchHashProof> {
     /// Genesis state root.
     pub genesis_root: Digest,
     /// Block height (`0` for first block after genesis).
@@ -280,11 +294,11 @@ pub struct ChainProof {
     pub fast_path_root: Digest,
     /// Inclusion-list root honored by this block (§7.4).
     pub inclusion_list_root: Digest,
-    /// Hash-based chain proof envelope (placeholder backend).
-    pub proof: ResearchHashProof,
+    /// Proof envelope verified by [`ProofBackend`].
+    pub proof: P,
 }
 
-impl ChainProof {
+impl<P> ChainProof<P> {
     /// Canonical header digest signed by validators in BFT.
     pub fn header_hash(&self) -> Digest {
         let h = self.height.to_le_bytes();
@@ -323,12 +337,12 @@ pub struct TrustedCheckpoint {
 
 /// Light-client verification (§4): a valid chain proof alone does NOT establish canonicality;
 /// the client MUST also verify a `Finalize` certificate against a recent trusted checkpoint.
-pub fn verify_light_client(
+pub fn verify_light_client<B: ProofBackend>(
     chain_id_hash: &Digest,
-    chain_proof: &ChainProof,
+    chain_proof: &ChainProof<B::Proof>,
     finalize_cert: &FinalityCert,
     checkpoint: &TrustedCheckpoint,
-    backend: &dyn ProofBackend,
+    backend: &B,
 ) -> Result<(), ProofError> {
     if chain_proof.epoch < checkpoint.epoch
         || chain_proof.epoch > checkpoint.epoch.saturating_add(checkpoint.max_epoch_age)
@@ -355,18 +369,32 @@ mod tests {
     use crate::slh_dsa::SlhKeypair;
 
     #[test]
+    fn committee_root_is_order_independent_and_overflow_checked() {
+        let kps: Vec<SlhKeypair> = (0..3).map(|i| SlhKeypair::from_seed([i + 10; 32])).collect();
+        let c1: Vec<CommitteeMember> = kps
+            .iter()
+            .map(|kp| CommitteeMember { id: kp.key_hash(), public_key: kp.public_key(), weight: 100 })
+            .collect();
+        let mut c2 = c1.clone();
+        c2.reverse();
+        assert_eq!(committee_root(&c1), committee_root(&c2));
+
+        let ov = vec![
+            CommitteeMember { weight: u128::MAX, ..c1[0] },
+            CommitteeMember { weight: 1, ..c1[1] },
+        ];
+        assert_eq!(checked_total_weight(&ov), None);
+    }
+
+    #[test]
     fn light_client_requires_both_valid_proof_finality_cert_and_recent_checkpoint() {
         let cid = chain_id_hash("mote-v0.3-devnet");
         let kps: Vec<SlhKeypair> = (0..3).map(|i| SlhKeypair::from_seed([i + 10; 32])).collect();
         let committee: Vec<CommitteeMember> = kps
             .iter()
-            .map(|kp| CommitteeMember {
-                id: kp.key_hash(),
-                public_key: kp.public_key(),
-                weight: 100,
-            })
+            .map(|kp| CommitteeMember { id: kp.key_hash(), public_key: kp.public_key(), weight: 100 })
             .collect();
-        let cp = ChainProof {
+        let mut cp = ChainProof {
             genesis_root: Digest::ZERO,
             height: 1,
             epoch: 2,
@@ -375,18 +403,9 @@ mod tests {
             da_root: domain_hash(b"DA", &[b"1"]),
             fast_path_root: Digest::ZERO,
             inclusion_list_root: Digest::ZERO,
-            proof: ResearchHashProof::prove_placeholder(
-                Digest::ZERO,
-                domain_hash(b"WIT", &[b"1"]),
-            ),
+            proof: ResearchHashProof::prove_placeholder(Digest::ZERO, domain_hash(b"WIT", &[b"1"])),
         };
-        let cp = ChainProof {
-            proof: ResearchHashProof::prove_placeholder(
-                cp.statement_digest(),
-                domain_hash(b"WIT", &[b"1"]),
-            ),
-            ..cp
-        };
+        cp.proof = ResearchHashProof::prove_placeholder(cp.statement_digest(), domain_hash(b"WIT", &[b"1"]));
         let hdr = cp.header_hash();
         let msg = bft_vote_message(&cid, 1, 0, BftPhase::Finalize, &hdr, &cp.state_root);
         let votes = vec![
@@ -406,30 +425,15 @@ mod tests {
             total_weight: 300,
             signed_weight: 300,
         };
-        let checkpoint = TrustedCheckpoint {
-            epoch: 2,
-            committee: committee.clone(),
-            max_epoch_age: 1,
-        };
+        let checkpoint = TrustedCheckpoint { epoch: 2, committee: committee.clone(), max_epoch_age: 1 };
         verify_light_client(&cid, &cp, &cert, &checkpoint, &ResearchHashBackend).unwrap();
 
-        // Stale checkpoint rejected (guards against long-range forgery).
-        let stale = TrustedCheckpoint {
-            epoch: 0,
-            committee: committee.clone(),
-            max_epoch_age: 1,
-        };
+        let stale = TrustedCheckpoint { epoch: 0, committee: committee.clone(), max_epoch_age: 1 };
         assert_eq!(
             verify_light_client(&cid, &cp, &cert, &stale, &ResearchHashBackend),
             Err(ProofError::StaleCheckpoint)
         );
-
-        // 2/3 exact (not > 2/3) quorum rejected.
-        let exact_two_thirds = FinalityCert {
-            votes: votes[..2].to_vec(),
-            signed_weight: 200,
-            ..cert.clone()
-        };
+        let exact_two_thirds = FinalityCert { votes: votes[..2].to_vec(), signed_weight: 200, ..cert.clone() };
         assert_eq!(
             verify_light_client(&cid, &cp, &exact_two_thirds, &checkpoint, &ResearchHashBackend),
             Err(ProofError::InsufficientQuorum)

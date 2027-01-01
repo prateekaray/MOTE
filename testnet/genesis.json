@@ -23,10 +23,10 @@
     { "name": "Genesis MOTE/USDC pool", "share_pct": 5, "terms": "Seeds liquidity", "can_vote_at_genesis": true }
   ],
   "invariants": {
-    "TokenConservation": "78de663d0c94222f95287e4481b7bd6d72a09a75f2fe6626d34fadc3ea4e9d4b",
-    "PoolInvariant": "a259b5886ba27ef0b721c40adb712537054c90483cc9bdcb2b06a8716fc2eb47",
+    "TokenConservation": "31d6c6fb6387912986912c878febecac2843be9b2da5c639d6535d5f8e46d24d",
+    "PoolInvariant": "469521d771ea17f6e1c7d87bb2a27e2d76cf78939aa6c52d87c20ce2d958dbe0",
     "Vesting": "02317b6d6839fbc8f09a9e88d78a3a17d8dbf1de8629745a38f91c9a9c611745",
-    "BondWindow": "70d9121ede53bc94ddefdffbcf380aebc5d581f6faa0a108d960ad0654e30d3f"
+    "BondWindow": "f75b6ba992d01a55a019e19d49aa67f27dba494e2a725ae2859565d172273fb2"
   },
   "launch_stage": "public-testnet-draft",
   "privacy_claim": false

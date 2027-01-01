@@ -16,17 +16,15 @@ structure TokenTransition where
   serviceFee : Nat
   priorSupply : Nat
   nextSupply : Nat
-  isAssetInvariant : Bool
 deriving DecidableEq, Repr
 
 /-- Valid token transition: exact conservation, supply cap respected,
-    and minting/burning permitted only by the asset's own invariant. -/
+    and supply decreases exactly by the protocol-enforced burned base fee. -/
 def TokenConservation (t : TokenTransition) : Prop :=
   t.priorSupply ≤ MaxSupplyUnits ∧
   t.nextSupply ≤ MaxSupplyUnits ∧
   t.inputTotal = t.outputTotal + t.baseFeeBurned + t.serviceFee ∧
-  t.nextSupply + t.baseFeeBurned = t.priorSupply ∧
-  (t.baseFeeBurned > 0 → t.isAssetInvariant = true)
+  t.nextSupply + t.baseFeeBurned = t.priorSupply
 
 theorem transfer_never_exceeds_supply_cap
     (t : TokenTransition) (h : TokenConservation t) :
@@ -36,13 +34,13 @@ theorem transfer_never_exceeds_supply_cap
 theorem base_fee_burn_reduces_supply
     (t : TokenTransition) (h : TokenConservation t) :
     t.nextSupply ≤ t.priorSupply := by
-  have := h.2.2.2.1
+  have := h.2.2.2
   omega
 
 theorem transfer_without_burn_preserves_supply
     (t : TokenTransition) (h : TokenConservation t) (hzero : t.baseFeeBurned = 0) :
     t.nextSupply = t.priorSupply := by
-  have := h.2.2.2.1
+  have := h.2.2.2
   omega
 
 end Mote

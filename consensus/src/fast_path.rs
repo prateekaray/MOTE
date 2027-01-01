@@ -1,28 +1,36 @@
 //! Owned-object fast path based on consistent broadcast (FastPay [5]) (§6).
 //!
 //! Each validator signs **at most one spend per `(object_id, version)`**.
-//! Signatures from `> 2/3` of bonded weight form a [`FastPathCert`].
-//! No global order is needed, though a quorum IS required (a >1/3 coalition can stall it).
-//! Conflicting owner spends lock that object until the epoch ends.
-//! Certificates are checkpointed into the ordered chain so they survive validator-set changes.
+//! Signatures from `> 2/3` of bonded weight form a [`FastPathCert`] bound to `epoch`
+//! and `committee_root`. Conflicting owner spends lock that object until the epoch ends.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use mote_kernel::hash::{domain_hash, Digest};
-use mote_kernel::proof::{committee_root, gt_two_thirds, CommitteeMember};
+use mote_kernel::proof::{checked_total_weight, committee_root, gt_two_thirds, CommitteeMember};
 use mote_kernel::slh_dsa::{verify_slh, SlhKeypair, SlhSignature};
 
-/// Canonical signing message for a validator's fast-path approval of one owned spend.
+/// Canonical signing message for a validator's fast-path approval bound to `epoch` and `committee_root`.
 pub fn fast_path_vote_message(
     chain_id_hash: &Digest,
+    epoch: u64,
+    committee_root: &Digest,
     object_id: &Digest,
     version: u64,
     tx_id: &Digest,
 ) -> Digest {
+    let e = epoch.to_le_bytes();
     let v = version.to_le_bytes();
     domain_hash(
         b"MOTE:V3:FASTPAY_VOTE",
-        &[chain_id_hash.as_bytes(), object_id.as_bytes(), &v, tx_id.as_bytes()],
+        &[
+            chain_id_hash.as_bytes(),
+            &e,
+            committee_root.as_bytes(),
+            object_id.as_bytes(),
+            &v,
+            tx_id.as_bytes(),
+        ],
     )
 }
 
@@ -31,6 +39,8 @@ pub fn fast_path_vote_message(
 pub struct FastPathCert {
     /// Chain ID digest.
     pub chain_id_hash: Digest,
+    /// Epoch in which this certificate was formed.
+    pub epoch: u64,
     /// Spent owned object ID.
     pub object_id: Digest,
     /// Consumed object version.
@@ -48,12 +58,14 @@ pub struct FastPathCert {
 }
 
 impl FastPathCert {
-    /// Digest used to checkpoint this certificate into ordered blocks & inclusion lists.
+    /// Digest binding `chain_id`, `epoch`, `committee_root`, `object_id`, `version`, and `tx_id`.
     pub fn digest(&self) -> Digest {
         domain_hash(
             b"MOTE:V3:FASTPAY_CERT",
             &[
                 self.chain_id_hash.as_bytes(),
+                &self.epoch.to_le_bytes(),
+                self.committee_root.as_bytes(),
                 self.object_id.as_bytes(),
                 &self.version.to_le_bytes(),
                 self.tx_id.as_bytes(),
@@ -62,17 +74,27 @@ impl FastPathCert {
     }
 
     /// Verifies every vote signature, uniqueness, committee membership, and strict `> 2/3` quorum.
-    pub fn verify(&self, expected_chain_id: &Digest, committee: &[CommitteeMember]) -> bool {
+    pub fn verify(&self, expected_chain_id: &Digest, expected_epoch: u64, committee: &[CommitteeMember]) -> bool {
         if &self.chain_id_hash != expected_chain_id
+            || self.epoch != expected_epoch
             || self.committee_root != committee_root(committee)
         {
             return false;
         }
-        let actual_total: u128 = committee.iter().map(|m| m.weight).sum();
+        let Some(actual_total) = checked_total_weight(committee) else {
+            return false;
+        };
         if actual_total == 0 || actual_total != self.total_weight {
             return false;
         }
-        let msg = fast_path_vote_message(expected_chain_id, &self.object_id, self.version, &self.tx_id);
+        let msg = fast_path_vote_message(
+            expected_chain_id,
+            self.epoch,
+            &self.committee_root,
+            &self.object_id,
+            self.version,
+            &self.tx_id,
+        );
         let mut seen = BTreeSet::new();
         let mut signed = 0u128;
         for (vid, sig) in &self.votes {
@@ -85,7 +107,10 @@ impl FastPathCert {
             if verify_slh(&m.public_key, msg.as_bytes(), sig).is_err() {
                 return false;
             }
-            signed = signed.saturating_add(m.weight);
+            let Some(next_signed) = signed.checked_add(m.weight) else {
+                return false;
+            };
+            signed = next_signed;
         }
         signed == self.signed_weight && gt_two_thirds(signed, actual_total)
     }
@@ -103,18 +128,20 @@ pub enum FastPathError {
 /// Validator-local consistent-broadcast state tracking signed owned spends and conflict locks.
 #[derive(Default, Clone, Debug)]
 pub struct FastPathState {
-    /// `(object_id, version) -> first approved tx_id`.
-    pub signed_spends: BTreeMap<(Digest, u64), Digest>,
-    /// Objects locked until `current_epoch` ends due to conflicting owner spends.
+    /// `(object_id, version) -> (first approved tx_id, epoch)`.
+    pub signed_spends: BTreeMap<(Digest, u64), (Digest, u64)>,
+    /// Objects locked until `lock_epoch` ends due to conflicting owner spends.
     pub locked_objects: BTreeMap<Digest, u64>,
 }
 
 impl FastPathState {
     /// Approves `tx_id` for `(object_id, version)` if unlocked and non-conflicting.
     /// Conflicting spend attempts lock `object_id` until `epoch` ends (§6).
+    #[allow(clippy::too_many_arguments)]
     pub fn approve_spend(
         &mut self,
         chain_id_hash: &Digest,
+        committee_root: &Digest,
         signer: &SlhKeypair,
         object_id: Digest,
         version: u64,
@@ -128,16 +155,23 @@ impl FastPathState {
             self.locked_objects.remove(&object_id);
         }
         let key = (object_id, version);
-        if let Some(&existing_tx) = self.signed_spends.get(&key) {
+        if let Some(&(existing_tx, _)) = self.signed_spends.get(&key) {
             if existing_tx != tx_id {
                 self.locked_objects.insert(object_id, epoch);
                 return Err(FastPathError::ConflictLockedUntilEpochEnd);
             }
         } else {
-            self.signed_spends.insert(key, tx_id);
+            self.signed_spends.insert(key, (tx_id, epoch));
         }
-        let msg = fast_path_vote_message(chain_id_hash, &object_id, version, &tx_id);
+        let msg = fast_path_vote_message(chain_id_hash, epoch, committee_root, &object_id, version, &tx_id);
         Ok(signer.sign(msg.as_bytes()))
+    }
+
+    /// Rolls over to `new_epoch`, clearing expired conflict locks and old-epoch spend records
+    /// so unlocked objects can be transacted again (§6).
+    pub fn advance_epoch(&mut self, new_epoch: u64) {
+        self.locked_objects.retain(|_, &mut lock_epoch| lock_epoch >= new_epoch);
+        self.signed_spends.retain(|_, &mut (_, spend_epoch)| spend_epoch >= new_epoch);
     }
 }
 
@@ -155,17 +189,14 @@ mod tests {
     use mote_kernel::hash::chain_id_hash;
 
     #[test]
-    fn fast_path_forms_quorum_cert_and_locks_on_conflicting_spend() {
+    fn fast_path_binds_epoch_and_committee_root_and_unlocks_on_epoch_rollover() {
         let cid = chain_id_hash("mote-v0.3-devnet");
         let kps: Vec<SlhKeypair> = (0..3).map(|i| SlhKeypair::from_seed([i + 30; 32])).collect();
         let committee: Vec<CommitteeMember> = kps
             .iter()
-            .map(|k| CommitteeMember {
-                id: k.key_hash(),
-                public_key: k.public_key(),
-                weight: 100,
-            })
+            .map(|k| CommitteeMember { id: k.key_hash(), public_key: k.public_key(), weight: 100 })
             .collect();
+        let croot = committee_root(&committee);
         let obj = domain_hash(b"OBJ", &[b"owned-1"]);
         let tx1 = domain_hash(b"TX", &[b"1"]);
         let tx2 = domain_hash(b"TX", &[b"2"]);
@@ -175,31 +206,37 @@ mod tests {
             .iter()
             .zip(states.iter_mut())
             .map(|(kp, st)| {
-                let sig = st.approve_spend(&cid, kp, obj, 0, tx1, 1).unwrap();
+                let sig = st.approve_spend(&cid, &croot, kp, obj, 0, tx1, 1).unwrap();
                 (kp.key_hash(), sig)
             })
             .collect();
 
         let cert = FastPathCert {
             chain_id_hash: cid,
+            epoch: 1,
             object_id: obj,
             version: 0,
             tx_id: tx1,
-            committee_root: committee_root(&committee),
+            committee_root: croot,
             votes,
             total_weight: 300,
             signed_weight: 300,
         };
-        assert!(cert.verify(&cid, &committee));
+        assert!(cert.verify(&cid, 1, &committee));
+        assert!(!cert.verify(&cid, 2, &committee)); // wrong epoch rejected
 
-        // Conflicting spend locks object until epoch ends.
+        // Conflicting spend locks object for epoch 1.
         assert_eq!(
-            states[0].approve_spend(&cid, &kps[0], obj, 0, tx2, 1),
+            states[0].approve_spend(&cid, &croot, &kps[0], obj, 0, tx2, 1),
             Err(FastPathError::ConflictLockedUntilEpochEnd)
         );
         assert_eq!(
-            states[0].approve_spend(&cid, &kps[0], obj, 0, tx1, 1),
+            states[0].approve_spend(&cid, &croot, &kps[0], obj, 0, tx1, 1),
             Err(FastPathError::ObjectLocked)
         );
+
+        // Epoch rollover clears expired locks and old-epoch spend entries.
+        states[0].advance_epoch(2);
+        assert!(states[0].approve_spend(&cid, &croot, &kps[0], obj, 0, tx2, 2).is_ok());
     }
 }

@@ -8,7 +8,9 @@
 use std::collections::BTreeSet;
 
 use mote_kernel::hash::{domain_hash, Digest};
-use mote_kernel::proof::{committee_root, gt_two_thirds, BftPhase, CommitteeMember, FinalityCert};
+use mote_kernel::proof::{
+    checked_total_weight, committee_root, gt_two_thirds, BftPhase, CommitteeMember, FinalityCert,
+};
 use mote_kernel::slh_dsa::{verify_slh, SlhKeypair, SlhSignature};
 
 /// Unpredictable, weight-proportional leader sampling seeded by `epoch_rand` (§6).
@@ -20,7 +22,7 @@ pub fn select_leader(
 ) -> Option<Digest> {
     let mut active: Vec<&CommitteeMember> = committee.iter().filter(|m| m.weight > 0).collect();
     active.sort_by_key(|m| m.id);
-    let total: u128 = active.iter().map(|m| m.weight).sum();
+    let total = checked_total_weight(committee)?;
     if total == 0 {
         return None;
     }
@@ -33,7 +35,7 @@ pub fn select_leader(
     let target = u128::from_le_bytes(raw) % total;
     let mut acc = 0u128;
     for m in active {
-        acc = acc.saturating_add(m.weight);
+        acc = acc.checked_add(m.weight)?;
         if target < acc {
             return Some(m.id);
         }
@@ -92,7 +94,9 @@ impl TimeoutCert {
         if &self.chain_id_hash != expected_chain_id {
             return false;
         }
-        let total: u128 = committee.iter().map(|m| m.weight).sum();
+        let Some(total) = checked_total_weight(committee) else {
+            return false;
+        };
         let msg = timeout_sign_message(expected_chain_id, self.height, self.view);
         let mut seen = BTreeSet::new();
         let mut signed = 0u128;
@@ -106,7 +110,10 @@ impl TimeoutCert {
             if verify_slh(&m.public_key, msg.as_bytes(), sig).is_err() {
                 return false;
             }
-            signed = signed.saturating_add(m.weight);
+            let Some(next) = signed.checked_add(m.weight) else {
+                return false;
+            };
+            signed = next;
         }
         gt_two_thirds(signed, total)
     }
@@ -141,7 +148,7 @@ pub fn run_bft_round(
             signed_weight = signed_weight.saturating_add(m.weight);
         }
     }
-    let total_weight: u128 = committee.iter().map(|m| m.weight).sum();
+    let total_weight = checked_total_weight(committee).unwrap_or(0);
     FinalityCert {
         chain_id_hash: *chain_id_hash,
         height,
@@ -187,11 +194,8 @@ mod tests {
             view: 0,
             votes: vec![(committee[0].id, kps[0].sign(tmsg.as_bytes()))],
         };
-        assert!(tc.verify(&cid, &committee)); // 900/1000 > 2/3
-        let weak_tc = TimeoutCert {
-            votes: vec![(committee[1].id, kps[1].sign(tmsg.as_bytes()))],
-            ..tc
-        };
-        assert!(!weak_tc.verify(&cid, &committee)); // 50/1000
+        assert!(tc.verify(&cid, &committee));
+        let weak_tc = TimeoutCert { votes: vec![(committee[1].id, kps[1].sign(tmsg.as_bytes()))], ..tc };
+        assert!(!weak_tc.verify(&cid, &committee));
     }
 }

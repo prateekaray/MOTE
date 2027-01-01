@@ -505,12 +505,33 @@ impl SlhPublicKey {
 }
 
 /// Stateless hash-based secret key — contains no mutable leaf counter.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SlhSecretKey {
     sk_seed: Node,
     sk_prf: Node,
     pk_seed: Node,
     pk_root: Node,
+}
+
+impl core::fmt::Debug for SlhSecretKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("SlhSecretKey")
+            .field("sk_seed", &"[REDACTED]")
+            .field("sk_prf", &"[REDACTED]")
+            .field("pk_seed", &hex_encode(&self.pk_seed))
+            .field("pk_root", &hex_encode(&self.pk_root))
+            .finish()
+    }
+}
+
+impl Drop for SlhSecretKey {
+    fn drop(&mut self) {
+        self.sk_seed.fill(0);
+        self.sk_prf.fill(0);
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        let _ = core::hint::black_box(&self.sk_seed);
+        let _ = core::hint::black_box(&self.sk_prf);
+    }
 }
 
 impl SlhSecretKey {
@@ -814,5 +835,17 @@ mod tests {
         assert!(verify_slh(&kp1.public_key(), b"authentic", &bad_sig).is_err());
 
         assert!(SlhSignature::from_bytes(&tampered[..tampered.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn slh_secret_key_debug_is_redacted() {
+        let kp = SlhKeypair::from_seed([0xabu8; 32]);
+        let secret_bytes = kp.secret_bytes();
+        let sk_seed_hex = hex_encode(&secret_bytes[..SLH_N]);
+        let sk_prf_hex = hex_encode(&secret_bytes[SLH_N..2 * SLH_N]);
+        let dbg = format!("{kp:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains(&sk_seed_hex));
+        assert!(!dbg.contains(&sk_prf_hex));
     }
 }

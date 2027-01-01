@@ -1,14 +1,23 @@
 //! Token supply cap, two-part fees, genesis allocation, and security budget math (§9, §10).
-//!
-//! - Total supply is capped at **1,000,000,000 MOTE**.
-//! - Each fee splits into:
-//!   - **Base fee:** demand-priced and **burned** (makes block stuffing costly; adds zero voting weight).
-//!   - **Service fee:** split among bonders, folders, and storage nodes (pre-benchmark draft split).
-//! - Genesis allocations (§10): 55% Community, 15% Protocol insurance reserve (cannot bond),
-//!   15% Future core contributors (1y cliff + 4y linear), 10% Founder (1y cliff + 4y linear),
-//!   5% Genesis MOTE/USDC pool.
 
 use mote_kernel::invariant::{MAX_SUPPLY_MOTE, MAX_SUPPLY_UNITS, ONE_MOTE};
+
+/// Error returned by economics configuration checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EconomicsError {
+    /// Service fee split basis points did not sum exactly to `10_000`.
+    InvalidFeeSplit,
+}
+
+impl core::fmt::Display for EconomicsError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::InvalidFeeSplit => write!(f, "service fee split bps must sum to 10000"),
+        }
+    }
+}
+
+impl std::error::Error for EconomicsError {}
 
 /// Configurable pre-benchmark service-fee split (must sum to `10_000` bps).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -32,6 +41,21 @@ impl Default for ServiceFeeSplit {
     }
 }
 
+impl ServiceFeeSplit {
+    /// Validates that all three shares sum to exactly `10_000` bps without overflowing.
+    pub fn validate(&self) -> Result<(), EconomicsError> {
+        let sum = self
+            .bonders_bps
+            .checked_add(self.folders_bps)
+            .and_then(|v| v.checked_add(self.storage_bps))
+            .ok_or(EconomicsError::InvalidFeeSplit)?;
+        if sum != 10_000 {
+            return Err(EconomicsError::InvalidFeeSplit);
+        }
+        Ok(())
+    }
+}
+
 /// Concrete result of distributing a two-part fee.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct FeeDistribution {
@@ -45,17 +69,22 @@ pub struct FeeDistribution {
     pub to_storage: u128,
 }
 
-/// Distributes `(base_fee, service_fee)` exactly without losing dust.
-pub fn distribute_fees(base_fee: u128, service_fee: u128, split: ServiceFeeSplit) -> FeeDistribution {
+/// Distributes `(base_fee, service_fee)` strictly validating `split` sums to `10_000` bps.
+pub fn distribute_fees(
+    base_fee: u128,
+    service_fee: u128,
+    split: ServiceFeeSplit,
+) -> Result<FeeDistribution, EconomicsError> {
+    split.validate()?;
     let to_folders = service_fee.saturating_mul(split.folders_bps) / 10_000;
     let to_storage = service_fee.saturating_mul(split.storage_bps) / 10_000;
     let to_bonders = service_fee.saturating_sub(to_folders.saturating_add(to_storage));
-    FeeDistribution {
+    Ok(FeeDistribution {
         base_burned: base_fee,
         to_bonders,
         to_folders,
         to_storage,
-    }
+    })
 }
 
 /// Canonical §10 genesis allocation row.
@@ -129,8 +158,7 @@ pub fn sustainable_bond_value(annual_bonder_revenue: u128, required_return_bps: 
     annual_bonder_revenue.saturating_mul(10_000) / required_return_bps
 }
 
-/// Marginal bond additions needed by an outsider against honest bond `B` (§9):
-/// `~0.5 * B` to exceed 1/3 (stall) and `~2 * B` to exceed 2/3 (control).
+/// Marginal bond additions needed by an outsider against honest bond `B` (§9).
 pub fn outsider_attack_cost(honest_bond: u128) -> (u128, u128) {
     (honest_bond / 2, honest_bond.saturating_mul(2))
 }
@@ -153,18 +181,20 @@ mod tests {
         assert_eq!(pct, 100);
         assert_eq!(units, MAX_SUPPLY_UNITS);
         assert_eq!(MAX_SUPPLY_MOTE, 1_000_000_000);
-        // Reserve and unvested allocations cannot vote.
         assert!(!rows[1].can_vote_at_genesis);
         assert!(!rows[2].can_vote_at_genesis);
         assert!(!rows[3].can_vote_at_genesis);
     }
 
     #[test]
-    fn fee_split_and_security_budget_match_whitepaper_example() {
-        let dist = distribute_fees(1_000, 1_000, ServiceFeeSplit::default());
+    fn fee_split_validates_sum_and_matches_whitepaper_example() {
+        let dist = distribute_fees(1_000, 1_000, ServiceFeeSplit::default()).unwrap();
         assert_eq!(dist.base_burned, 1_000);
         assert_eq!(dist.to_bonders + dist.to_folders + dist.to_storage, 1_000);
-        // $100M / 2.5% (250 bps) = $4B
+
+        let bad_split = ServiceFeeSplit { bonders_bps: 7_000, folders_bps: 2_500, storage_bps: 1_500 };
+        assert_eq!(distribute_fees(0, 1_000, bad_split), Err(EconomicsError::InvalidFeeSplit));
+
         assert_eq!(sustainable_bond_value(100_000_000, 250), 4_000_000_000);
         assert_eq!(outsider_attack_cost(4_000_000_000), (2_000_000_000, 8_000_000_000));
     }

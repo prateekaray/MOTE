@@ -1,8 +1,11 @@
 //! Data Availability Sampling (DAS) and witness-serving storage view (§5).
 //!
 //! Blocks publish erasure-coded state changes committed under a single Merkle `da_root`.
-//! Validators verify a sample threshold against `da_root` **before** casting BFT votes.
+//! Validators verify exact expected sample indices and Merkle depth against `da_root`
+//! **before** casting BFT votes.
 //! Note: sampling proves data was published, not long-term archival retention.
+
+use std::collections::BTreeSet;
 
 use crate::erasure::{erasure_decode, erasure_encode, DaError};
 use mote_kernel::hash::{blake3_hash, domain_hash, Digest, MerkleProof, MerkleTree};
@@ -14,6 +17,8 @@ pub struct DaBlob {
     pub data_shards: usize,
     /// Parity shard count (`m`).
     pub parity_shards: usize,
+    /// Merkle tree depth committing the shards.
+    pub tree_depth: usize,
     /// Merkle root committing to all `k + m` shards (`da_root` in block header).
     pub da_root: Digest,
     /// All encoded shards (`len == k + m`).
@@ -46,8 +51,9 @@ impl DaBlob {
     ) -> Result<Self, DaError> {
         let shards = erasure_encode(state_changes, data_shards, parity_shards)?;
         let depth = (shards.len().next_power_of_two()).trailing_zeros() as usize;
-        let depth = depth.max(1);
-        let mut tree = MerkleTree::new(depth).map_err(|_| DaError::InvalidParams("tree depth"))?;
+        let tree_depth = depth.max(1);
+        let mut tree =
+            MerkleTree::new(tree_depth).map_err(|_| DaError::InvalidParams("tree depth"))?;
         for (i, s) in shards.iter().enumerate() {
             tree.update(i as u64, shard_digest(i, s))
                 .map_err(|_| DaError::InvalidParams("leaf insert"))?;
@@ -56,6 +62,7 @@ impl DaBlob {
         Ok(Self {
             data_shards,
             parity_shards,
+            tree_depth,
             da_root,
             shards,
             tree,
@@ -96,11 +103,14 @@ pub fn select_sample_indices(
     let mut out = Vec::with_capacity(sample_count.min(total_shards));
     let mut ctr: u64 = 0;
     while out.len() < sample_count && out.len() < total_shards {
-        let seed = blake3_hash(&[
-            validator_id.as_bytes().as_slice(),
-            da_root.as_bytes().as_slice(),
-            &ctr.to_le_bytes(),
-        ].concat());
+        let seed = blake3_hash(
+            &[
+                validator_id.as_bytes().as_slice(),
+                da_root.as_bytes().as_slice(),
+                &ctr.to_le_bytes(),
+            ]
+            .concat(),
+        );
         let mut b = [0u8; 8];
         b.copy_from_slice(&seed.0[..8]);
         let idx = (u64::from_le_bytes(b) as usize) % total_shards;
@@ -112,22 +122,27 @@ pub fn select_sample_indices(
     out
 }
 
-/// Verifies `samples` against `expected_da_root` before a validator may vote in BFT (§5).
+/// Verifies that `samples` cover the exact `expected_indices` set and match
+/// `expected_da_root` at exact Merkle `expected_depth` before voting (§5).
 pub fn verify_das_samples(
     expected_da_root: &Digest,
+    expected_depth: usize,
+    expected_indices: &[usize],
     samples: &[DaSample],
-    min_samples: usize,
 ) -> Result<(), DaError> {
-    if samples.len() < min_samples {
+    let expected_set: BTreeSet<usize> = expected_indices.iter().copied().collect();
+    if expected_set.len() != expected_indices.len() || samples.len() != expected_set.len() {
         return Err(DaError::InsufficientSamples);
     }
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen = BTreeSet::new();
     for s in samples {
-        if !seen.insert(s.index) {
+        if !seen.insert(s.index) || !expected_set.contains(&s.index) {
             return Err(DaError::InvalidSample);
         }
         let d = shard_digest(s.index, &s.shard);
-        if s.proof.leaf_index != s.index as u64 || !s.proof.verify(&d, expected_da_root) {
+        if s.proof.leaf_index != s.index as u64
+            || !s.proof.verify_with_depth(expected_depth, &d, expected_da_root)
+        {
             return Err(DaError::InvalidSample);
         }
     }
@@ -140,32 +155,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn erasure_recovers_from_any_k_shards_and_das_rejects_tampered_shard() {
+    fn erasure_dedups_and_das_enforces_exact_indices_and_depth() {
         let payload = b"mote-v0.3-state-changes:pool-swap-object-1->object-2";
         let blob = DaBlob::publish(payload, 4, 4).unwrap();
         assert_eq!(blob.shards.len(), 8);
 
-        // Recover using only parity shards (4,5,6,7) — all 4 data shards dropped!
-        let only_parity: Vec<(usize, Vec<u8>)> = (4..8)
-            .map(|i| (i, blob.shards[i].clone()))
-            .collect();
-        let recovered = DaBlob::reconstruct(&only_parity, 4, 4).unwrap();
-        assert_eq!(recovered, payload);
+        // Duplicate shard entries in a larger pool must be deduplicated cleanly.
+        let with_dups = vec![
+            (4, blob.shards[4].clone()),
+            (4, blob.shards[4].clone()),
+            (5, blob.shards[5].clone()),
+            (6, blob.shards[6].clone()),
+            (7, blob.shards[7].clone()),
+        ];
+        assert_eq!(DaBlob::reconstruct(&with_dups, 4, 4).unwrap(), payload);
 
-        // Fewer than k shards fails.
+        let only_parity: Vec<(usize, Vec<u8>)> =
+            (4..8).map(|i| (i, blob.shards[i].clone())).collect();
+        assert_eq!(DaBlob::reconstruct(&only_parity, 4, 4).unwrap(), payload);
         assert!(DaBlob::reconstruct(&only_parity[..3], 4, 4).is_err());
 
-        // DAS verification succeeds on honest samples.
+        // DAS verification succeeds on exact expected indices and depth.
         let vid = domain_hash(b"VAL", &[b"1"]);
         let idxs = select_sample_indices(&vid, &blob.da_root, 8, 3);
         let samples: Vec<DaSample> = idxs.iter().map(|&i| blob.sample(i).unwrap()).collect();
-        verify_das_samples(&blob.da_root, &samples, 3).unwrap();
+        verify_das_samples(&blob.da_root, blob.tree_depth, &idxs, &samples).unwrap();
+
+        // Wrong depth rejected.
+        assert_eq!(
+            verify_das_samples(&blob.da_root, blob.tree_depth + 1, &idxs, &samples),
+            Err(DaError::InvalidSample)
+        );
+
+        // Substituted shard index not in expected_indices rejected.
+        let other_idx = (0..8).find(|i| !idxs.contains(i)).unwrap();
+        let mut wrong_set = samples.clone();
+        wrong_set[0] = blob.sample(other_idx).unwrap();
+        assert_eq!(
+            verify_das_samples(&blob.da_root, blob.tree_depth, &idxs, &wrong_set),
+            Err(DaError::InvalidSample)
+        );
 
         // Tampered shard fails DAS check.
         let mut bad = samples.clone();
         bad[0].shard[0] ^= 0xff;
         assert_eq!(
-            verify_das_samples(&blob.da_root, &bad, 3),
+            verify_das_samples(&blob.da_root, blob.tree_depth, &idxs, &bad),
             Err(DaError::InvalidSample)
         );
     }

@@ -376,9 +376,9 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     }
     let mut diff = 0u8;
     for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+        diff = core::hint::black_box(diff | (x ^ y));
     }
-    diff == 0
+    core::hint::black_box(diff) == 0
 }
 
 /// Domain-separated hash over an arbitrary list of byte slices.
@@ -425,7 +425,7 @@ impl Digest {
         Ok(Self(out))
     }
 
-    /// Truncated 8-hex-char display prefix.
+    /// Truncated 12-hex-char display prefix.
     pub fn short_hex(&self) -> String {
         let full = self.to_hex();
         full.chars().take(12).collect()
