@@ -4,65 +4,51 @@ version = 4
 
 [[package]]
 name = "mote-cli"
-version = "0.2.0-testnet"
+version = "0.3.0-draft"
 dependencies = [
  "mote-consensus",
+ "mote-da",
  "mote-kernel",
  "mote-network",
  "mote-prover",
- "mote-rpc",
  "mote-storage",
 ]
 
 [[package]]
 name = "mote-consensus"
-version = "0.2.0-testnet"
+version = "0.3.0-draft"
 dependencies = [
  "mote-kernel",
- "mote-prover",
+]
+
+[[package]]
+name = "mote-da"
+version = "0.3.0-draft"
+dependencies = [
+ "mote-kernel",
 ]
 
 [[package]]
 name = "mote-kernel"
-version = "0.2.0-testnet"
+version = "0.3.0-draft"
 
 [[package]]
 name = "mote-network"
-version = "0.2.0-testnet"
+version = "0.3.0-draft"
 dependencies = [
- "mote-consensus",
  "mote-kernel",
- "mote-prover",
 ]
 
 [[package]]
 name = "mote-prover"
-version = "0.2.0-testnet"
+version = "0.3.0-draft"
 dependencies = [
  "mote-kernel",
-]
-
-[[package]]
-name = "mote-rpc"
-version = "0.2.0-testnet"
-dependencies = [
- "mote-kernel",
- "mote-storage",
 ]
 
 [[package]]
 name = "mote-storage"
-version = "0.2.0-testnet"
+version = "0.3.0-draft"
 dependencies = [
- "mote-consensus",
  "mote-kernel",
-]
-
-[[package]]
-name = "mote-wasm"
-version = "0.2.0-testnet"
-dependencies = [
- "mote-consensus",
- "mote-kernel",
- "mote-prover",
 ]

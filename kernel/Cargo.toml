@@ -3,7 +3,7 @@ name = "mote-kernel"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Minimal post-quantum verifier kernel for the Mote protocol (BLAKE3, WOTS+/MSS, predicates, Goldilocks STARK/FRI verifier)"
+description = "Minimal v0.3 invariant-first, hash-based validity kernel (BLAKE3, stateless SLH-DSA research scheme, conservation & pool invariants)"
 
 [lints]
 workspace = true

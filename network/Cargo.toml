@@ -3,12 +3,10 @@ name = "mote-network"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "P2P gossip mesh, multiaddr parsing, authenticated framing, and /mote/sync/v1 stateless sync for Mote"
+description = "Bounded v0.3 wire framing and allowlisted localhost TCP transport (prototype — not TLS/Noise/QUIC)"
 
 [dependencies]
 mote-kernel = { path = "../kernel" }
-mote-prover = { path = "../prover" }
-mote-consensus = { path = "../consensus" }
 
 [lints]
 workspace = true

@@ -1,15 +1,9 @@
 import Lake
 open Lake DSL
 
-package «mote-invariants» where
-  leanOptions := #[
-    ⟨`autoImplicit, false⟩
-  ]
+package «mote» where
+  version := v!"0.3.0"
 
 @[default_target]
-lean_lib Mote where
+lean_lib «Mote» where
   roots := #[`Mote]
-
-@[default_target]
-lean_lib OutflowCircuitBreaker where
-  roots := #[`OutflowCircuitBreaker]

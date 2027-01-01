@@ -494,7 +494,7 @@ pub fn hex_encode(bytes: &[u8]) -> String {
 /// Decodes a hexadecimal string into raw bytes.
 pub fn hex_decode(s: &str) -> Result<Vec<u8>, HashError> {
     let bytes = s.as_bytes();
-    if !bytes.len().is_multiple_of(2) {
+    if bytes.len() & 1 != 0 {
         return Err(HashError::InvalidHex);
     }
     let mut out = Vec::with_capacity(bytes.len() / 2);
@@ -517,134 +517,15 @@ fn hex_nibble(b: u8) -> Result<u8, HashError> {
     }
 }
 
-/// Cryptographic nullifier preventing double-spends across causal and shared paths.
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug, Default)]
-pub struct Nullifier(pub Digest);
+/// Default chain identifier for the v0.3 draft testnet.
+pub const DEFAULT_CHAIN_ID: &str = "mote-v0.3-devnet";
 
-impl Nullifier {
-    /// Derives a deterministic v2 nullifier from ownership mode, owner public-key hash,
-    /// object id, and monotonic object version.
-    pub fn derive_v2(
-        ownership: OwnershipMode,
-        owner_pk_hash: &Digest,
-        object_id: &Digest,
-        version: u64,
-    ) -> Self {
-        let mode = [ownership.to_u8()];
-        let ver = version.to_le_bytes();
-        Self(domain_hash(
-            b"MOTE:NULL:V2",
-            &[&mode, owner_pk_hash.as_bytes(), object_id.as_bytes(), &ver],
-        ))
-    }
-
-    /// Derives the canonical nullifier directly from a [`StateObject`].
-    ///
-    /// Uses `object.owner` (rather than an arbitrary caller key) so two different traders
-    /// targeting the same shared object version always map to the same nullifier.
-    pub fn derive_for_object(object: &StateObject) -> Self {
-        Self::derive_v2(object.ownership, &object.owner, &object.id, object.version)
-    }
-
-    /// Legacy v2 helper defaulting to `Owned` mode (call [`Self::derive_for_object`] when available).
-    pub fn derive(owner_pk_hash: &Digest, object_id: &Digest, version: u64) -> Self {
-        Self::derive_v2(OwnershipMode::Owned, owner_pk_hash, object_id, version)
-    }
-
-    /// Returns the underlying digest.
-    pub fn digest(&self) -> Digest {
-        self.0
-    }
-}
-
-/// Ownership domain determining whether a transition uses the causal fast-path or Folders.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[repr(u8)]
-pub enum OwnershipMode {
-    /// Single-owner object; settles in 1-round causal broadcast.
-    Owned = 0,
-    /// Two-party bilateral object; settles in 1-round causal broadcast.
-    Bilateral = 1,
-    /// Contended shared object (e.g., AMM pool); ordered by Folders.
-    Shared = 2,
-}
-
-impl OwnershipMode {
-    /// Returns `true` if this object bypasses global Folder consensus.
-    pub fn uses_fast_path(self) -> bool {
-        matches!(self, Self::Owned | Self::Bilateral)
-    }
-
-    /// Encodes mode as a single byte.
-    pub fn to_u8(self) -> u8 {
-        self as u8
-    }
-
-    /// Decodes mode from a single byte.
-    pub fn from_u8(v: u8) -> Option<Self> {
-        match v {
-            0 => Some(Self::Owned),
-            1 => Some(Self::Bilateral),
-            2 => Some(Self::Shared),
-            _ => None,
-        }
-    }
-}
-
-/// Canonical default chain identifier (`mote-testnet-0`).
-pub const DEFAULT_CHAIN_ID: &str = "mote-testnet-0";
-
-/// Computes a canonical domain-separated 32-byte hash for a protocol `chain_id`.
+/// Domain-separated hash binding messages and signatures to a specific chain ID.
 pub fn chain_id_hash(chain_id: &str) -> Digest {
-    domain_hash(b"MOTE:CHAIN_ID:V1", &[chain_id.as_bytes()])
+    domain_hash(b"MOTE:V3:CHAIN_ID", &[chain_id.as_bytes()])
 }
 
-/// A stateless object held locally by users/agents and committed inside `StateRoot`.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct StateObject {
-    /// Stable object identifier.
-    pub id: Digest,
-    /// 32-byte hash of the owning post-quantum public key.
-    pub owner: Digest,
-    /// Required counterparty public-key hash (`Some` iff `ownership == Bilateral`).
-    pub counterparty: Option<Digest>,
-    /// Numeric identifier of the governing invariant predicate.
-    pub invariant_id: u32,
-    /// Consensus path classification.
-    pub ownership: OwnershipMode,
-    /// Monotonic object version counter.
-    pub version: u64,
-    /// Canonical encoded invariant payload bytes.
-    pub payload: Vec<u8>,
-}
-
-impl StateObject {
-    /// Computes the canonical 32-byte BLAKE3 commitment for this object (`MOTE:OBJ:V2`).
-    pub fn commitment(&self) -> Digest {
-        let inv = self.invariant_id.to_le_bytes();
-        let mode = [self.ownership.to_u8()];
-        let ver = self.version.to_le_bytes();
-        let (cp_tag, cp_bytes): ([u8; 1], &[u8]) = match &self.counterparty {
-            Some(cp) => ([1], cp.as_bytes()),
-            None => ([0], &[]),
-        };
-        domain_hash(
-            b"MOTE:OBJ:V2",
-            &[
-                self.id.as_bytes(),
-                self.owner.as_bytes(),
-                &cp_tag,
-                cp_bytes,
-                &inv,
-                &mode,
-                &ver,
-                &self.payload,
-            ],
-        )
-    }
-}
-
-/// Computes a Merkle leaf hash bound to its slot index.
+/// Domain-separated Merkle leaf hash binding `index` and `value`.
 pub fn merkle_leaf_hash(index: u64, value: &Digest) -> Digest {
     let idx = index.to_le_bytes();
     domain_hash(b"MOTE:LEAF:V1", &[&idx, value.as_bytes()])

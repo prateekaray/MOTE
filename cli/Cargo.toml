@@ -3,7 +3,7 @@ name = "mote-cli"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "CLI developer tool, Testnet-0 P2P node, faucet/bond client, and adversarial simulator for Mote"
+description = "Mote v0.3 CLI: keygen, init, check, demo, simulate"
 
 [[bin]]
 name = "mote"
@@ -12,10 +12,10 @@ path = "src/main.rs"
 [dependencies]
 mote-kernel = { path = "../kernel" }
 mote-prover = { path = "../prover" }
+mote-da = { path = "../da" }
 mote-consensus = { path = "../consensus" }
-mote-network = { path = "../network" }
 mote-storage = { path = "../storage" }
-mote-rpc = { path = "../rpc" }
+mote-network = { path = "../network" }
 
 [lints]
 workspace = true

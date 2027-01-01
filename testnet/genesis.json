@@ -1,25 +1,33 @@
 {
-  "chain_id": "mote-testnet-0",
-  "version": "0.2.0-testnet",
-  "genesis_state_root": "d7da7e005e33f34c49f627e0f20eb4156b9231d9bdb621f22eeca53137b09721",
-  "pool_owner_pk_hash": "c6821f95c057f52b277ce90ce7b79d822164ee6508ea3fa6feba10475d122847",
-  "amm_reserve_x": 10000000,
-  "amm_reserve_y": 20000000,
-  "amm_fee_bps": 30,
-  "amm_lp_shares": 1000000,
-  "kappa": 70,
-  "epoch_length_slots": 10,
-  "lp_cooldown_epochs": 1,
-  "faucet_tmote_amount": 10000,
-  "faucet_lp_amount": 5000,
-  "faucet_cooldown_secs": 60,
-  "whitelisted_invariants": {
-    "TokenConservation": "df47b4e9bed4a0b4182a578f9d1a6a9c13074d282a357e30e1bf29eb10ff0c00",
-    "AmmConstantProduct": "0e3049dd58fc8cbf79c56911f132f06229e3fcf0bfe6bd6558b17504bf6deeed",
-    "LpCooldownBond": "6190ffecb4f43e79eb65a6e7203ffad8b42e57987134152eca083cd6649e95c7"
+  "chain_id": "mote-v0.3-devnet",
+  "version": "0.3.0-draft",
+  "supply_cap_mote": 1000000000,
+  "base_units_per_mote": 1000000,
+  "unbonding_days": 28,
+  "evidence_window_days": 21,
+  "lp_weight_cap_fraction": "1/3",
+  "lp_haircut_bps": 2000,
+  "operator_first_loss_bps": 1000,
+  "fees_add_voting_weight": false,
+  "automatic_omission_slashing": false,
+  "service_fee_split_bps_draft": {
+    "bonders": 6000,
+    "folders": 2500,
+    "storage_nodes": 1500
   },
-  "validators": [],
-  "bootnodes": [
-    "/ip4/127.0.0.1/tcp/9000"
-  ]
+  "allocations": [
+    { "name": "Community (subsidies, bounties, grants)", "share_pct": 55, "terms": "Released over 8-10 years by a published schedule", "can_vote_at_genesis": false },
+    { "name": "Protocol insurance reserve", "share_pct": 15, "terms": "Release only under fixed rules; cannot bond", "can_vote_at_genesis": false },
+    { "name": "Future core contributors", "share_pct": 15, "terms": "1-year cliff, then 4-year linear vest", "can_vote_at_genesis": false },
+    { "name": "Founder", "share_pct": 10, "terms": "1-year cliff, then 4-year linear vest", "can_vote_at_genesis": false },
+    { "name": "Genesis MOTE/USDC pool", "share_pct": 5, "terms": "Seeds liquidity", "can_vote_at_genesis": true }
+  ],
+  "invariants": {
+    "TokenConservation": "78de663d0c94222f95287e4481b7bd6d72a09a75f2fe6626d34fadc3ea4e9d4b",
+    "PoolInvariant": "a259b5886ba27ef0b721c40adb712537054c90483cc9bdcb2b06a8716fc2eb47",
+    "Vesting": "02317b6d6839fbc8f09a9e88d78a3a17d8dbf1de8629745a38f91c9a9c611745",
+    "BondWindow": "70d9121ede53bc94ddefdffbcf380aebc5d581f6faa0a108d960ad0654e30d3f"
+  },
+  "launch_stage": "public-testnet-draft",
+  "privacy_claim": false
 }

@@ -3,18 +3,17 @@ resolver = "2"
 members = [
     "kernel",
     "prover",
+    "da",
     "consensus",
-    "network",
     "storage",
-    "rpc",
+    "network",
     "cli",
-    "wasm",
 ]
 
 [workspace.package]
-version = "0.2.0-testnet"
+version = "0.3.0-draft"
 edition = "2021"
-license = "MIT OR Apache-2.0"
+license = "Apache-2.0"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

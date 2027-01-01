@@ -1,0 +1,12 @@
+[package]
+name = "mote-da"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Data availability: systematic Reed-Solomon GF(256) erasure coding and sampling before BFT voting (§5)"
+
+[dependencies]
+mote-kernel = { path = "../kernel" }
+
+[lints]
+workspace = true

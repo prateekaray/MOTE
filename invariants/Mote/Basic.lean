@@ -1,77 +1,59 @@
-/-
-  Mote.Basic — Core StateObject, Nullifier, and Invariant types.
-  Pure Lean 4 core (zero external dependencies, zero sorry axioms).
+/-!
+  Mote v0.3 — Core state object and conservation types (§2).
+  Draft specification aligned with `docs/Mote_v0.3_Invariant-First_Post-Quantum_Settlement.pdf`.
+  Note: Lean 4 (`lake`) is not run in this environment; verify with `lake build` in CI.
 -/
 
 namespace Mote
 
-/-- Canonical 256-bit hash digest represented as a natural number bounded by 2^256. -/
-structure Digest where
-  val : Nat
-  deriving Repr, DecidableEq
+abbrev Digest := Nat
+abbrev AssetId := Nat
 
-/-- Ownership domain determining consensus path (fast-path vs. Folder ordering). -/
-inductive OwnershipMode where
-  | owned
-  | bilateral
+inductive Ownership where
+  | owned (owner : Digest)
   | shared
-  deriving Repr, DecidableEq
+deriving DecidableEq, Repr
 
-/-- Registered protocol invariant identifiers matching `mote_kernel::predicate::InvariantId`. -/
-inductive InvariantId where
-  | tokenConservation
-  | ammConstantProduct
-  | lpCooldownBond
-  deriving Repr, DecidableEq
-
-/-- Numeric identifier matching Rust serialization. -/
-def InvariantId.toNat : InvariantId → Nat
-  | .tokenConservation => 1
-  | .ammConstantProduct => 2
-  | .lpCooldownBond => 3
-
-/-- Cryptographic nullifier preventing double-spends on causal and shared paths. -/
-structure Nullifier where
-  digest : Digest
-  deriving Repr, DecidableEq
-
-/-- Core stateless object committed inside the 32-byte global StateRoot Merkle accumulator. -/
-structure StateObject (α : Type) where
+structure VersionedObject where
   id : Digest
-  owner : Digest
-  invariantId : InvariantId
-  ownership : OwnershipMode
   version : Nat
-  payload : α
-  deriving Repr
+  invariantId : Digest
+  ownership : Ownership
+deriving DecidableEq, Repr
 
-/-- Declarative invariant specification pairing a state type with its transition law. -/
-structure InvariantSpec (α : Type) where
-  id : InvariantId
-  wellFormed : α → Prop
-  validTransition : α → α → Prop
+/-- Per-asset balance equation for a single atomic transition (§2.1). -/
+structure AssetFlow where
+  asset : AssetId
+  inputSum : Nat
+  outputSum : Nat
+  declaredFee : Nat
+  minted : Nat
+  burned : Nat
+deriving DecidableEq, Repr
 
-/-- A nullifier set admits a new nullifier iff it has not already been spent. -/
-def isFreshNullifier (spent : List Nullifier) (n : Nullifier) : Prop :=
-  n ∉ spent
+/-- Conservation: inputs + minted = outputs + declaredFee + burned.
+    Only an asset's own invariant may set `minted > 0` or `burned > 0`. -/
+def AssetConserved (f : AssetFlow) (authorizedMintBurn : Bool) : Prop :=
+  f.inputSum + f.minted = f.outputSum + f.declaredFee + f.burned ∧
+  ((f.minted > 0 ∨ f.burned > 0) → authorizedMintBurn = true)
 
-/-- Spending a fresh nullifier strictly preserves uniqueness of the spent list. -/
-theorem spending_fresh_preserves_nodup
-    (spent : List Nullifier) (n : Nullifier)
-    (hFresh : isFreshNullifier spent n)
-    (hNodup : spent.Nodup) :
-    (n :: spent).Nodup := by
-  exact List.nodup_cons.mpr ⟨hFresh, hNodup⟩
+theorem unauthorized_transition_cannot_mint_or_burn
+    (f : AssetFlow) (h : AssetConserved f false) :
+    f.minted = 0 ∧ f.burned = 0 := by
+  have hmb := h.2
+  constructor
+  · by_cases hm : f.minted > 0
+    · exfalso; have := hmb (Or.inl hm); cases this
+    · omega
+  · by_cases hb : f.burned > 0
+    · exfalso; have := hmb (Or.inr hb); cases this
+    · omega
 
-/-- Only owned and bilateral objects are eligible for the consensusless fast-path. -/
-def OwnershipMode.usesFastPath : OwnershipMode → Bool
-  | .owned => true
-  | .bilateral => true
-  | .shared => false
-
-/-- Shared objects never bypass global Folder ordering. -/
-theorem shared_never_uses_fast_path :
-    OwnershipMode.shared.usesFastPath = false := by
-  rfl
+theorem conserved_no_mint_balances
+    (f : AssetFlow) (h : AssetConserved f false) :
+    f.inputSum = f.outputSum + f.declaredFee := by
+  have ⟨hm, hb⟩ := unauthorized_transition_cannot_mint_or_burn f h
+  have hc := h.1
+  omega
 
 end Mote

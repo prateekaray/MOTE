@@ -3,11 +3,10 @@ name = "mote-consensus"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
-description = "Proof-of-Folding (PoF) consensus engine: causal fast-path, Sybil-neutral weights, slashing, and 1-round PQ finality"
+description = "Mote v0.3 consensus: bond weights, two-round BFT, FastPay fast path, FOCIL inclusion lists, slashing, and economics (§6-§10)"
 
 [dependencies]
 mote-kernel = { path = "../kernel" }
-mote-prover = { path = "../prover" }
 
 [lints]
 workspace = true
